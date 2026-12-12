@@ -7,7 +7,7 @@
 - [Метод сверки](#method)
 - [Актуально](#status-open) — [TLS](#tls-ack), [классификация](#class-audit), [Discovery](#disc-generic), [Telegram](#tg-wss-fingerprint)
 - [Частично реализовано](#status-partial) — [браузерный TLS](#tls-client-proof), [IPv6](#disc-ipv6), [Discord](#disc-discord-role), [платформы](#plat-doh3)
-- [Реализовано](#status-done) — [TCP/TLS](#tls-multicut), [ранний выбор](#disc-group), [firewall](#plat-firewall), [NFQUEUE](#nfq-measure)
+- [Реализовано](#status-done) — [веб-панель](#panel-ui), [TCP/TLS](#tls-multicut), [ранний выбор](#disc-group), [firewall](#plat-firewall), [NFQUEUE](#nfq-measure)
 - [Требует проверки](#status-verify) — [полевая матрица](#verify-matrix), [видеосерверы и TCP](#verify-video-source), [PPE/FastNAT](#plat-ppe), [ресурсные замеры](#verify-nfq)
 - [Отклонено](#status-rejected) — [TCP-окно](#reject-wssize), [жёсткие бюджеты](#reject-budget), [широкое обобщение](#reject-unverified)
 
@@ -205,6 +205,12 @@ Backend проверяет применимость UID и отслеживае�
 <a id="status-done"></a>
 
 ## Реализовано
+
+<a id="panel-ui"></a>
+
+### PANEL-UI · Навигация, формы и актуальность диагностики
+
+Исправлено в `c7a3d5e` относительно `7ee6b34`. На телефоне поиск доступен в меню «Ещё», а ссылка «К содержимому» сохраняет раздел. В диалоге Workers запоздалый ответ больше не заменяет свежий список, при ошибке чтения сохранение заблокировано. При переходе в «Систему» через меню панель заново читает отчёт и сохраняет сообщение об отказе в управлении сбором после перерисовки. [Проверки панели](evidence.md#ev-panel-ui) · [Браузерный тест](../../crates/r2o-panel/tests/browser.cjs)
 
 <a id="tls-multicut"></a>
 
