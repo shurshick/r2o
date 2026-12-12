@@ -501,7 +501,7 @@
     this.filter = "";
     this.flash = null;
     this.workerDialog = null;
-    this.workerDomains = [];
+    this.workerDomains = null;
     this.screen = "now";
     this.screenTitle = "Обзор";
     this.screenKicker = "Пульт";
@@ -747,6 +747,9 @@
       more.hidden = !compact;
       tools.toggleAttribute("popover", compact);
       self.$(compact ? "nav-options" : "mast").appendChild(theme);
+      var search = self.$("command-open");
+      if (compact) tools.insertBefore(search, self.$("nav-options"));
+      else self.$("rail-version").before(search);
       fold(compact && saved("menuFolded", false));
       memory.open = mobile.matches ? saved("memoryMobile", false) : saved("memory", true);
     }
@@ -812,6 +815,12 @@
       var link = event.target.closest ? event.target.closest("a[href^='#']") : null;
       if (!link) return;
       var id = (link.getAttribute("href") || "").replace(/^#/, "");
+      if (id === "app") {
+        event.preventDefault();
+        self.$("app").focus({ preventScroll: true });
+        win.scrollTo(0, 0);
+        return;
+      }
       if (id === "families") id = "boxes";
       if (!valid[id]) return;
       event.preventDefault();
@@ -945,8 +954,13 @@
     this.commandList = list;
     var opener = this.$("command-open");
     if (opener) opener.addEventListener("click", function () { self.openCommand(); });
-    input.addEventListener("input", function () { self.renderCommand(input.value); });
+    this.$("command-close").addEventListener("click", function () { dialog.close(); });
+    input.addEventListener("input", function () {
+      self.commandIndex = 0;
+      self.renderCommand(input.value);
+    });
     input.addEventListener("keydown", function (event) {
+      if (event.isComposing) return;
       if (event.key === "ArrowDown") { event.preventDefault(); self.moveCommand(1); }
       else if (event.key === "ArrowUp") { event.preventDefault(); self.moveCommand(-1); }
       else if (event.key === "Enter") { event.preventDefault(); self.chooseCommand(); }
@@ -964,6 +978,8 @@
   App.prototype.openCommand = function () {
     var dialog = this.commandDialog, input = this.commandInput;
     if (!dialog || !input) return;
+    var tools = this.$("nav-tools");
+    if (tools.hasAttribute("popover")) tools.hidePopover();
     this.commandOpened = true;
     this.commandIndex = 0;
     input.value = "";
@@ -983,7 +999,7 @@
       { id: "telegram", title: "Telegram-прокси", meta: "Служба, маршруты DC1–DC5 и Workers", icon: "i-telegram" },
       { id: "warp", title: "WARP", meta: "Узлы Cloudflare и выборочная маршрутизация", icon: "i-warp" },
       { id: "updates", title: "Обновления", meta: "Выпуски, автообновление и заметки", icon: "i-updates" },
-      { id: "diagnostics", title: "Система", meta: "Движок, политики, доступ и диагностикаы", icon: "i-diagnostics" }
+      { id: "diagnostics", title: "Система", meta: "Движок, политики, доступ и диагностика", icon: "i-diagnostics" }
     ];
     maps.forEach(function (item) {
       if (item.id === "warp" && !self.warp?.installed()) return;
@@ -1043,9 +1059,11 @@
     if (this.commandIndex >= items.length) this.commandIndex = Math.max(0, items.length - 1);
     list.replaceChildren();
     if (empty) empty.hidden = items.length > 0;
+    list.hidden = !items.length;
+    this.commandInput.setAttribute("aria-expanded", String(!list.hidden));
     items.forEach(function (item, index) {
-      var button = el(doc, "button", "command-item");
-      button.type = "button";
+      var button = el(doc, "li", "command-item");
+      button.id = "command-option-" + index;
       button.setAttribute("role", "option");
       button.setAttribute("data-index", String(index));
       button.setAttribute("aria-selected", String(index === this.commandIndex));
@@ -1067,6 +1085,9 @@
   App.prototype.markCommand = function () {
     if (!this.commandList) return;
     var buttons = this.commandList.children;
+    var active = buttons[this.commandIndex];
+    if (active) this.commandInput.setAttribute("aria-activedescendant", active.id);
+    else this.commandInput.removeAttribute("aria-activedescendant");
     for (var i = 0; i < buttons.length; i++) {
       var selected = i === this.commandIndex;
       buttons[i].setAttribute("aria-selected", String(selected));
@@ -1179,7 +1200,7 @@
       } else { self.poll(); self.pollUpdates(); }
     });
     doc.addEventListener("keydown", function (e) {
-      if (doc.getElementById("supporter-gallery")?.open) return;
+      if (e.isComposing || e.defaultPrevented || doc.querySelector("dialog[open]")) return;
       if (e.key === "Escape" && self.armed) { self.armed = null; self.renderActions(); }
       if ((e.ctrlKey || e.metaKey) && (e.key === "k" || e.key === "K")) {
         e.preventDefault();
@@ -1243,6 +1264,10 @@
         self.failed = true;
         self.renderEngineStatus(self.m);
         if (self.m) self.renderNow(self.m);
+        else {
+          self.$("now-title").textContent = "Состояние неизвестно";
+          self.$("now-lede").textContent = "Ждём ответа панели…";
+        }
         self.renderRecipes(self.m);
         self.renderDnsProtection(self.m);
         self.renderMetaProtection(self.m);
@@ -2433,6 +2458,12 @@
     var addButton = dialog.querySelector("[data-worker-add]");
     var saveButton = dialog.querySelector("[data-worker-save]");
     var note = dialog.querySelector("[data-worker-note]");
+    if (!this.workerDomains) {
+      input.disabled = addButton.disabled = saveButton.disabled = true;
+      listNode.replaceChildren();
+      note.textContent = "";
+      return;
+    }
     var editable = !!(this.m && this.m.snap.controls_enabled) && !this.pending;
     input.disabled = !editable || this.workerDomains.length >= 8;
     addButton.disabled = !editable || this.workerDomains.length >= 8;
@@ -2481,9 +2512,13 @@
       input.spellcheck = false;
       input.placeholder = "my-worker.example.com";
       input.setAttribute("data-worker-input", "");
+      input.id = field.htmlFor = "tg-worker-domain";
+      input.autocapitalize = "none";
+      input.setAttribute("aria-describedby", "tg-worker-note tg-worker-message");
       field.appendChild(input);
       var targetsLabel = el(doc, "label", "tg-worker-field", "D2O_TG_5222_TARGETS · переменная Text в Cloudflare");
       var targets = el(doc, "input", "");
+      targets.id = targetsLabel.htmlFor = "tg-worker-targets";
       targets.readOnly = true;
       targets.setAttribute("data-worker-targets", "");
       targetsLabel.appendChild(targets);
@@ -2509,8 +2544,10 @@
       addButton.type = "button";
       addButton.setAttribute("data-worker-add", "");
       var note = el(doc, "p", "tg-worker-note", "");
+      note.id = "tg-worker-note";
       note.setAttribute("data-worker-note", "");
       var message = el(doc, "p", "tg-worker-message", "");
+      message.id = "tg-worker-message";
       message.setAttribute("aria-live", "polite");
       var cancel = el(doc, "button", "btn", "Отмена");
       cancel.type = "button";
@@ -2522,11 +2559,26 @@
       footer.append(cancel, save);
       dialog.append(heading, intro, listNode, field, addButton, note, targetsLabel, copy, targetsNote, message, footer);
       doc.body.appendChild(dialog);
+      dialog.addEventListener("close", function () {
+        if (!dialog.open) self.workerLoad?.abort();
+      });
+      input.addEventListener("input", function () {
+        if (input.hasAttribute("aria-invalid")) {
+          input.removeAttribute("aria-invalid");
+          message.textContent = "";
+        }
+      });
       function addDomain() {
+        if (input.disabled) return;
         var domain = normalizeWorkerInput(input.value);
-        if (!domain) { message.textContent = "Введите корректный домен, например my-worker.example.com."; return; }
-        if (self.workerDomains.indexOf(domain) >= 0) { message.textContent = "Этот домен уже добавлен."; return; }
+        if (!domain || self.workerDomains.includes(domain)) {
+          message.textContent = domain ? "Этот домен уже добавлен." : "Введите корректный домен, например my-worker.example.com.";
+          input.setAttribute("aria-invalid", "true");
+          input.focus();
+          return;
+        }
         if (self.workerDomains.length >= 8) { message.textContent = "Можно добавить не больше 8 доменов."; return; }
+        input.removeAttribute("aria-invalid");
         self.workerDomains.push(domain);
         input.value = "";
         message.textContent = "";
@@ -2535,7 +2587,7 @@
       }
       addButton.addEventListener("click", addDomain);
       input.addEventListener("keydown", function (event) {
-        if (event.key === "Enter") { event.preventDefault(); addDomain(); }
+        if (!event.isComposing && event.key === "Enter") { event.preventDefault(); addDomain(); }
       });
       cancel.addEventListener("click", function () { dialog.close(); });
       save.addEventListener("click", function () { self.saveTelegramWorkers(message); });
@@ -2548,11 +2600,19 @@
     copyButton.disabled = true;
     targetField.value = "";
     mapNote.textContent = "";
+    this.workerLoad?.abort();
+    var load = this.workerLoad = new AbortController();
+    this.workerDomains = null;
+    var field = dialog.querySelector("[data-worker-input]");
+    field.value = "";
+    field.removeAttribute("aria-invalid");
+    this.renderWorkerDialog();
     message.textContent = "Загружаем список…";
     if (typeof dialog.showModal === "function") dialog.showModal();
-    this.win.fetch("/api/telegram/workers", { cache: "no-store" })
+    this.win.fetch("/api/telegram/workers", { cache: "no-store", signal: load.signal })
       .then(function (reply) {
         return reply.json().then(function (body) {
+          if (load.signal.aborted || !dialog.open) return;
           if (!reply.ok || !Array.isArray(body.domains)) throw new Error(body.message || "Не удалось загрузить домены");
           self.workerDomains = body.domains.slice(0, 8);
           var map = body.tcp_5222;
@@ -2568,12 +2628,14 @@
           self.renderWorkerDialog();
         });
       })
-      .catch(function (error) { message.textContent = str(error && error.message) || "Не удалось загрузить список Workers."; });
+      .catch(function (error) {
+        if (!load.signal.aborted && dialog.open) message.textContent = str(error && error.message) || "Не удалось загрузить список Workers.";
+      });
   };
 
   App.prototype.saveTelegramWorkers = function (message) {
     var self = this;
-    if (this.pending || !(this.m && this.m.snap.controls_enabled)) return;
+    if (!this.workerDomains || this.pending || !(this.m && this.m.snap.controls_enabled)) return;
     this.pending = "telegram-workers";
     this.renderTelegram(this.m, true);
     this.renderWorkerDialog();
@@ -2623,6 +2685,7 @@
     var form = el(doc, "form", "tg-proxy-form");
     var modeField = el(doc, "label", "tg-proxy-mode", "Источники доменов");
     var mode = el(doc, "select", "");
+    mode.id = modeField.htmlFor = "tg-proxy-mode";
     mode.name = "mode";
     Object.keys(CF_PROXY_MODES).forEach(function (value) {
       var option = el(doc, "option", "", CF_PROXY_MODES[value]);
@@ -2643,6 +2706,7 @@
     var publicEmpty = el(doc, "p", "tg-worker-empty", "Публичный список пока недоступен.");
     publicSection.append(publicTitle, publicList, publicEmpty);
     var message = el(doc, "p", "tg-proxy-result", "Загружаем настройки…");
+    message.id = "tg-proxy-result";
     message.setAttribute("role", "status");
     message.setAttribute("aria-live", "polite");
     var footer = el(doc, "div", "tg-worker-footer");
@@ -2748,7 +2812,14 @@
         updateButtons();
         addDomain.focus();
       });
-      input.addEventListener("input", updateButtons);
+      input.addEventListener("input", function () {
+        if (input.hasAttribute("aria-invalid")) {
+          input.removeAttribute("aria-invalid");
+          input.removeAttribute("aria-describedby");
+          setMessage("");
+        }
+        updateButtons();
+      });
       return input;
     }
     function renderPublic() {
@@ -2794,12 +2865,18 @@
     dialog.addEventListener("close", function () { self.proxyDialog = null; dialog.remove(); });
     form.addEventListener("submit", function (event) {
       event.preventDefault();
-      if (!settings || !configured() || checking) return;
+      if (!settings || !configured() || checking || saving) return;
       var domains = [];
       for (var i = 0; i < rows.length; i++) {
         var input = rows[i].input;
         var domain = normalizeProxyInput(input.value);
-        if (!domain) { setMessage("Введите домен без схемы, порта и пути.", "bad"); input.focus(); return; }
+        if (!domain) {
+          input.setAttribute("aria-invalid", "true");
+          input.setAttribute("aria-describedby", message.id);
+          setMessage("Введите домен без схемы, порта и пути.", "bad");
+          input.focus();
+          return;
+        }
         if (domains.indexOf(domain) < 0) domains.push(domain);
       }
       saving = true;
@@ -6694,7 +6771,11 @@
       note.textContent = data.enabled ? "Разрешены сети · " + (data.networks || "").split("\n").join(", ") : "Доступ из других сетей выключен";
     }
     function validate() { confirm.disabled = busy || !risk.checked || !networks.value.trim(); }
-    networks.oninput = risk.onchange = validate;
+    networks.oninput = function () {
+      get("access-error").textContent = "";
+      validate();
+    };
+    risk.onchange = validate;
     toggle.onchange = async function () {
       if (toggle.checked) {
         toggle.checked = false;
@@ -6702,6 +6783,7 @@
         form.hidden = false;
         get("access-result").hidden = true;
         get("access-error").textContent = "";
+        dialog.setAttribute("aria-describedby", "access-warning");
         get("access-heading").textContent = "Разрешить удалённое управление?";
         validate();
         dialog.showModal();
@@ -6725,17 +6807,26 @@
       event.preventDefault();
       if (busy || !risk.checked || !networks.value.trim()) return;
       busy = true;
+      get("access-error").textContent = "";
+      networks.readOnly = risk.disabled = true;
       validate();
       try {
         var data = await api("access", { networks: networks.value.trim(), accept_risk: true });
         render(data);
         form.hidden = true;
+        dialog.setAttribute("aria-describedby", "access-instructions");
         get("access-heading").textContent = "Удалённый доступ включён";
         get("access-result").hidden = false;
         get("access-key").value = data.key;
+        get("access-key").focus();
         get("access-key").select();
-      } catch (err) { get("access-error").textContent = err.message; }
-      finally { busy = false; validate(); }
+      } catch (err) {
+        get("access-error").textContent = err.message;
+        networks.focus();
+      } finally {
+        networks.readOnly = risk.disabled = busy = false;
+        validate();
+      }
     };
     get("legacy-off").onclick = async function () {
       try { await api("keendns", { disable: true }); this.hidden = true; }

@@ -6,6 +6,11 @@
   --warp-card-padding: clamp(14px, 2vw, 21px);
   container: warp / inline-size;
 }
+:root[data-theme="light"] #warp {
+  --warp-accent: var(--acc-2);
+  --warp-wash: var(--bronze-wash);
+  --warp-line: var(--bronze-line);
+}
 #warp:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--warp-gap); }
 .warp-hero {
   position: relative; isolation: isolate; overflow: hidden;
@@ -112,7 +117,7 @@
   border: 1px solid var(--line); border-radius: 8px; margin: 0;
   padding: 8px 12px; color: var(--ink-2); background: var(--surface-deep);
 }
-.warp-message[data-tone="bad"] { color: #d99a9a; border-color: var(--bad-line); }
+.warp-message[data-tone="bad"] { color: var(--bad); border-color: var(--bad-line); }
 .warp-scan { display: flex; flex-direction: column; background: linear-gradient(110deg, var(--warp-wash), transparent 64%), var(--surface); }
 .warp-scan .warp-metrics { flex: 1; }
 .warp-scan-options { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; margin-block-start: 8px; }
@@ -267,7 +272,7 @@
 .warp-game-toggle input:checked { background: var(--warp-wash); border-color: var(--warp-line); }
 .warp-game-toggle input:checked::before { transform: translateX(14px); background: var(--warp-accent); }
 .warp-game-footer { padding-inline: var(--warp-card-padding); }
-.warp-game-footer [data-tone="bad"] { color: #d99a9a; }
+.warp-game-footer [data-tone="bad"] { color: var(--bad); }
 @media (prefers-reduced-motion: reduce) {
   .warp-game-entry, .warp-game-toggle input::before, .warp-node-choice { transition: none; }
 }

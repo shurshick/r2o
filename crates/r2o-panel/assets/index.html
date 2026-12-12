@@ -128,15 +128,15 @@
         </div>
       </div>
     </nav>
-    <button id="nav-restore" type="button" class="btn" aria-label="Развернуть меню" hidden>
+    <button id="nav-restore" type="button" class="btn" aria-label="Меню · развернуть" hidden>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>Меню
     </button>
 
     <div class="rail-foot">
-      <button class="rail-search" id="command-open" type="button" aria-haspopup="dialog" aria-controls="command">
+      <button class="rail-search" id="command-open" type="button" aria-keyshortcuts="Control+k Meta+k" aria-haspopup="dialog" aria-controls="command">
         <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-search"></use></svg>
         <span>Поиск</span>
-        <kbd>Ctrl K</kbd>
+        <kbd aria-hidden="true">Ctrl K</kbd>
       </button>
       <div class="rail-version" id="rail-version">R2O</div>
     </div>
@@ -151,7 +151,7 @@
         </button>
         <div class="mast-context">
           <span class="mast-kicker" id="screen-kicker">Пульт</span>
-          <span class="mast-title" id="screen-title">Обзор</span>
+          <h1 class="mast-title" id="screen-title">Обзор</h1>
         </div>
         <span class="mast-host" id="host"></span>
       </div>
@@ -168,7 +168,7 @@
     <div class="notice" id="notice" role="status" aria-live="polite" hidden></div>
 
     <main id="app">
-      <section class="sheet screen-now" id="now" data-screen="now" data-title="Обзор" data-kicker="Пульт" aria-labelledby="now-title">
+      <section class="sheet screen-now" id="now" data-screen="now" data-title="Обзор" data-kicker="Пульт" aria-label="Обзор">
         <section class="status-panel" id="status-panel" data-tone="idle" aria-labelledby="now-title">
           <div class="discovery-head">
             <canvas class="pixel-trail" width="1" height="1" aria-hidden="true"></canvas>
@@ -178,14 +178,14 @@
             </div>
             <div class="discovery-copy">
               <span class="eyebrow"><svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-diagnostics"/></svg>Discovery</span>
-              <h1 class="statement" id="now-title">Получаем состояние…</h1>
+              <h2 class="statement" id="now-title">Получаем состояние…</h2>
               <p class="lede" id="now-lede"></p>
             </div>
             <button type="button" class="signal-toggle" hidden aria-label="Анимация волны" aria-pressed="true" title="Приостановить анимацию">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h3v14H7zM14 5h3v14h-3z"/><path d="M7 4v16l13-8z"/></svg>
             </button>
           </div>
-          <div class="overview-metrics" id="overview-metrics" aria-label="Показатели Discovery"></div>
+          <div class="overview-metrics" id="overview-metrics" role="group" aria-label="Показатели Discovery"></div>
         </section>
 
         <div class="resource-grid">
@@ -283,7 +283,7 @@
             </section>
           </div>
           <aside class="overview-side">
-            <div class="service-stack" id="overview-services" aria-label="Сервисы R2O"></div>
+            <div class="service-stack" id="overview-services" role="group" aria-label="Сервисы R2O"></div>
             <section class="card overview-lists" aria-labelledby="overview-lists-title">
               <header class="card-head">
                 <h2 id="overview-lists-title"><svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-dns"/></svg>База IP</h2>
@@ -462,7 +462,7 @@
 
       <section class="sheet" id="telegram" data-screen="telegram" data-title="Telegram-прокси" data-short-title="Telegram" data-kicker="Сервисы" aria-labelledby="telegram-title">
         <h2 class="visually-hidden" id="telegram-title">Telegram-прокси</h2>
-        <div class="tg-proxy" id="telegram-body"></div>
+        <div class="tg-proxy" id="telegram-body"><p class="empty" role="status">Ждём данные Telegram…</p></div>
       </section>
 
       <section class="sheet" id="warp" data-screen="warp" data-title="WARP" data-kicker="Сервисы" data-unavailable aria-labelledby="warp-title" hidden></section>
@@ -477,7 +477,7 @@
               <span class="release-wave"></span>
             </div>
             <div class="upd-text update-status">
-              <h3 id="update-state" role="status">Обновления ещё не проверялись</h3>
+              <h3 id="update-state" aria-live="polite" aria-atomic="true">Обновления ещё не проверялись</h3>
               <p class="upd-meta"><span class="update-installed">Установлено <span id="update-current" class="mono">—</span></span><span class="upd-sep" aria-hidden="true"> · </span><span id="update-checked">проверка при открытии панели</span></p>
               <p id="update-reason" hidden></p>
             </div>
@@ -642,7 +642,7 @@
                 <summary>Подробности процесса</summary>
                 <dl id="diagnostic-process-facts" class="diag-facts"></dl>
                 <p id="diagnostic-process-coverage" class="diag-history-note"></p>
-                <div class="table-scroll" hidden>
+                <div class="table-scroll" role="region" aria-label="Занятость таблиц процесса" tabindex="0" hidden>
                   <table class="diag-memory">
                     <thead><tr><th scope="col">Таблица</th><th scope="col">Занято</th><th scope="col">Ёмкость</th></tr></thead>
                     <tbody id="diagnostic-process-tables"></tbody>
@@ -672,7 +672,7 @@
               <div class="diag-more-grid">
                 <section class="diag-card diag-process-panel" aria-labelledby="diagnostic-process-title">
                   <h4 id="diagnostic-process-title">Память процессов</h4>
-                  <div class="table-scroll">
+                  <div class="table-scroll" role="region" aria-label="Таблица памяти процессов" tabindex="0">
                     <table class="diag-memory"><thead><tr><th scope="col">Процесс</th><th scope="col">RSS</th><th scope="col">RssAnon</th><th scope="col">Изменение RSS</th></tr></thead><tbody id="diagnostic-processes"></tbody></table>
                   </div>
                   <p id="diagnostic-process-note" class="diag-history-note">Изменение считается от первого сохранённого снимка процесса.</p>
@@ -817,13 +817,14 @@
   <div class="command-shell">
     <div class="command-head">
       <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-search"></use></svg>
-      <input id="command-input" type="search" placeholder="Перейти в раздел или найти цель…" autocomplete="off" spellcheck="false" aria-labelledby="command-title">
-      <kbd>Esc</kbd>
+      <input id="command-input" type="search" role="combobox" aria-controls="command-list"
+             aria-autocomplete="list" aria-expanded="false" placeholder="Поиск по панели…" autocomplete="off" spellcheck="false" aria-labelledby="command-title">
+      <button id="command-close" type="button"><kbd>Esc</kbd><span class="visually-hidden"> Закрыть поиск</span></button>
     </div>
-    <div class="command-body">
+    <div class="command-body" tabindex="0" role="region" aria-label="Список команд">
       <p class="command-label" id="command-title">Навигация и цели</p>
       <ul class="command-list" id="command-list" role="listbox" aria-label="Результаты поиска"></ul>
-      <p class="command-empty" id="command-empty" hidden>Ничего не найдено. Попробуйте домен, адрес или название раздела.</p>
+      <p class="command-empty" id="command-empty" role="status" hidden>Ничего не найдено. Попробуйте домен, адрес или название раздела.</p>
     </div>
     <div class="command-foot">
       <span><kbd>↑</kbd><kbd>↓</kbd> выбрать</span>
@@ -838,9 +839,9 @@
   <form id="access-form">
     <p id="access-warning" class="tg-worker-intro">Владелец ключа из разрешённой сети сможет менять настройки и запускать обновления. HTTP не шифрует ключ. Подключайтесь через защищённый туннель. Не публикуйте порт в интернете.</p>
     <label class="tg-worker-field" for="access-networks">IP или подсети клиентов VPN, по одному на строку
-      <textarea id="access-networks" rows="3" placeholder="10.8.0.2&#10;fd42:abcd::/64" spellcheck="false" maxlength="2048" required></textarea>
+      <textarea id="access-networks" aria-describedby="access-error" rows="3" placeholder="10.8.0.2&#10;fd42:abcd::/64" spellcheck="false" maxlength="2048" required></textarea>
     </label>
-    <label class="risk-check"><input type="checkbox" id="access-risk" required>Я понимаю риски и принимаю ответственность за удалённый доступ к роутеру.</label>
+    <label class="risk-check" for="access-risk"><input type="checkbox" id="access-risk" required>Я понимаю риски и принимаю ответственность за удалённый доступ к роутеру.</label>
     <p id="access-error" role="alert"></p>
     <div class="tg-worker-footer">
       <button class="btn" type="button" id="access-cancel">Отмена</button>
@@ -848,8 +849,8 @@
     </div>
   </form>
   <div id="access-result" hidden>
-    <p class="tg-worker-intro">Сохраните ключ для входа. Он показывается один раз. Чтобы заменить ключ, выключите доступ и включите его заново.</p>
-    <label class="tg-worker-field">Ключ доступа<input id="access-key" readonly autocomplete="off"></label>
+    <p class="tg-worker-intro" id="access-instructions">Сохраните ключ для входа. Он показывается один раз. Чтобы заменить ключ, выключите доступ и включите его заново.</p>
+    <label class="tg-worker-field" for="access-key">Ключ доступа<input id="access-key" readonly autocomplete="off"></label>
     <button class="btn" type="button" id="access-close">Готово</button>
   </div>
 </dialog>

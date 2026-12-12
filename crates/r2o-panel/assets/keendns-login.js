@@ -20,6 +20,7 @@ if (location.protocol === "https:" || location.hostname.startsWith("[") || /^[0-
       location.replace("/");
     } catch (error) {
       message.textContent = error.message || "Не удалось войти";
+      password.focus();
       password.select();
       submit.disabled = false;
     }

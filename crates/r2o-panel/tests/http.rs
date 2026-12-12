@@ -1531,7 +1531,6 @@ fn cf_proxy_modes_keep_saved_domains_and_worker_settings() {
     );
 }
 
-#[cfg(unix)]
 fn proxy_post(config: &Config, path: &str, body: &str) -> r2o_panel::server::Response {
     let raw = format!(
         "POST {path} HTTP/1.1\r\nHost: router.local\r\nOrigin: http://router.local\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",

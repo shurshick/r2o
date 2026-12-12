@@ -180,7 +180,7 @@
         heap_live: number(proc.heap_live_bytes), heap_peak: number(proc.heap_peak_bytes),
         catalog: number(sample && sample.catalog_bytes), http: number(sample && sample.http_bytes),
         snapshot: number(sample && sample.snapshot_bytes), tracked_tcp: null, tracked_quic: null, tracked_tls: null,
-        status: null, errno: null
+        tasks: null, workers_live: null, status: null, errno: null
       };
     });
     var detail = detailsFor(report), latest = detail && detail.latest;
@@ -820,6 +820,7 @@
     var range = params.get("diag-period") === "24" ? 24 : 2;
     eventFilter.value = params.get("diag-outcomes") === "unconfirmed" ? "unconfirmed" : "all";
     var enabled, paused = false, failed = false, busy = false, currentReport = {}, chart, selectedAt;
+    var controlError = "";
     var reportBytes = null, poll, request, pendingSince = 0, resizeFrame;
     var plotSize = { width: 320, height: 240 };
     var drawnAt;
@@ -905,7 +906,7 @@
       var changed = state.textContent !== labels[phase][0];
       setText(doc, "diagnostic-state", labels[phase][0]);
       if (changed && root.R2oPanelMotion) root.R2oPanelMotion.reveal(state);
-      setText(doc, "diagnostic-status", labels[phase][1]);
+      setText(doc, "diagnostic-status", [labels[phase][1], controlError].filter(Boolean).join(" "));
       state.dataset.enabled = String(enabled === true);
       state.dataset.phase = phase;
       collector.dataset.sync = String(busy || !!request);
@@ -963,6 +964,7 @@
     function controlCollection(action) {
       if (busy || enabled === undefined) return;
       busy = true;
+      controlError = "";
       root.clearTimeout(poll);
       renderState();
       Promise.resolve(request).then(function () {
@@ -981,7 +983,8 @@
         redraw();
         return refresh();
       }).catch(function (error) {
-        setText(doc, "diagnostic-status", error.message === "403" ? "Управление сбором недоступно в этой панели." : "Не удалось изменить состояние сбора.");
+        controlError = error.message === "403" ? "Управление сбором недоступно в этой панели."
+          : action === "clear" ? "Не удалось очистить историю диагностики." : "Не удалось изменить состояние сбора.";
       }).finally(function () {
         busy = false;
         renderState();
@@ -1056,12 +1059,13 @@
     graph.addEventListener("pointerleave", function () {
       if (!cursor.hidden && hoverIndex !== undefined) cursorAt(Number(slider.value));
     });
-    refreshButton.addEventListener("click", refresh);
+    refreshButton.addEventListener("click", function () { controlError = ""; refresh(); });
     function wake() {
       root.clearTimeout(poll);
       if (visible() && !busy) refresh();
     }
-    root.addEventListener("hashchange", function () { root.setTimeout(wake, 0); });
+    // Переход через pushState не вызывает hashchange. Следим за видимостью самого раздела.
+    new root.MutationObserver(wake).observe(doc.getElementById("diagnostics"), { attributeFilter: ["hidden"] });
     doc.addEventListener("visibilitychange", wake);
     doc.addEventListener("r2o:memory-process", function (event) {
       var process = doc.getElementById("diagnostic-memory-process");
@@ -1084,7 +1088,7 @@
         }
       });
     }).observe(plot);
-    refresh();
+    wake();
   }
   if (root.document.readyState === "loading") root.document.addEventListener("DOMContentLoaded", boot); else boot();
 })(typeof window !== "undefined" ? window : this);

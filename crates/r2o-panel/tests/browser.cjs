@@ -100,6 +100,106 @@ async function waitFor(read, description, attempts = 200) {
   throw new Error(`Истекло время ожидания: ${description}`);
 }
 
+async function verifyPanelInteraction(call, evaluate, press) {
+  await call("Emulation.setDeviceMetricsOverride", { width: 320, height: 640, deviceScaleFactor: 1, mobile: true });
+  await waitFor(() => evaluate("!document.querySelector('#nav-more').hidden"), "мобильное меню");
+  await evaluate("document.querySelector('#nav-more').click(); document.querySelector('[data-nav=updates]').click()");
+  await evaluate("document.querySelector('.skip').focus()");
+  await press("Enter", 13);
+  assert.deepEqual(await evaluate("[location.hash, document.activeElement.id, document.querySelector('#updates').hidden]"),
+    ["#updates", "app", false], "ссылка пропускает меню и сохраняет открытый раздел");
+
+  await evaluate("document.querySelector('#nav-more').click(); document.querySelector('#command-open').click()");
+  assert.equal(await evaluate(`(() => {
+    const list = document.querySelector(".command-body");
+    return document.activeElement.id === "command-input" && !document.querySelector("#nav-tools").matches(":popover-open")
+      && list.scrollWidth <= list.clientWidth;
+  })()`), true, "поиск помещается на телефоне");
+  await press("ArrowDown", 40);
+  assert.equal(await evaluate(`document.querySelector("#command-input").getAttribute("aria-activedescendant") ===
+    document.querySelector("#command-list [aria-selected=true]").id`), true);
+  await evaluate(`(() => {
+    const input = document.querySelector("#command-input");
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true }));
+    input.value = "no-matches-for-this-command";
+    input.dispatchEvent(new Event("input"));
+  })()`);
+  assert.equal(await evaluate(`document.querySelector("#command").open && !document.querySelector("#command-empty").hidden &&
+    !document.querySelector("#command-input").hasAttribute("aria-activedescendant")`), true);
+  await evaluate("document.querySelector('#command-close').click()");
+  assert.equal(await evaluate("document.querySelector('#command').open"), false);
+  await call("Emulation.clearDeviceMetricsOverride");
+  await evaluate("document.querySelector('[data-nav=telegram]').click()");
+  await waitFor(() => evaluate("!!document.querySelector('[data-control=telegram-workers]:enabled')"), "настройки Workers");
+  // Обе загрузки управляются тестом. Первая завершается после повторного открытия.
+  await evaluate(`(() => {
+    const original = window.fetch;
+    const pending = [];
+    window.fetch = (url, opts) => url === "/api/telegram/workers"
+      ? new Promise(resolve => pending.push(resolve)) : original(url, opts);
+    window.workerTest = { pending, original };
+    document.querySelector("[data-control=telegram-workers]").click();
+  })()`);
+  try {
+    assert.equal(await evaluate("document.querySelector('[data-worker-save]').disabled"), true);
+    await evaluate(`(() => {
+      const dialog = document.querySelector('[aria-labelledby="tg-worker-title"]');
+      dialog.close();
+      document.querySelector("[data-control=telegram-workers]").click();
+      workerTest.pending[1](Response.json({ domains: ["new.example"] }));
+    })()`);
+    await waitFor(() => evaluate("!document.querySelector('[data-worker-save]').disabled"), "свежий список загружен");
+    await evaluate('workerTest.pending[0](Response.json({domains:["old.example"]}))');
+    await evaluate("new Promise(resolve => setTimeout(resolve, 0))");
+    assert.match(await evaluate("document.querySelector('[data-worker-list]').textContent"), /^new\.example/);
+    await evaluate(`(() => {
+      document.querySelector("[data-worker-add]").click();
+      document.dispatchEvent(new KeyboardEvent("keydown", { ctrlKey: true, key: "k" }));
+    })()`);
+    assert.equal(await evaluate(`!document.querySelector("#command").open &&
+      document.activeElement.matches("[data-worker-input][aria-invalid=true]")`), true);
+    await evaluate(`(() => {
+      document.querySelector('[aria-labelledby="tg-worker-title"]').close();
+      document.querySelector("[data-control=telegram-workers]").click();
+      workerTest.pending[2](Response.json({ message: "Нет данных" }, { status: 503 }));
+    })()`);
+    await waitFor(() => evaluate("document.querySelector('#tg-worker-message').textContent === 'Нет данных'"), "ошибка загрузки Workers");
+    assert.equal(await evaluate(`document.querySelector("[data-worker-save]").disabled &&
+      !document.querySelector("[data-worker-list]").childElementCount`), true, "после ошибки нельзя записать прошлый список");
+  } finally {
+    await evaluate(`window.fetch = workerTest.original; delete window.workerTest;
+      document.querySelector('[aria-labelledby="tg-worker-title"]').close()`);
+  }
+  await evaluate(`(() => {
+    window.diagTest = { original: window.fetch, reports: 0 };
+    window.fetch = (url, opts) => {
+      if (url === "/api/diagnostics?report") {
+        diagTest.reports++;
+        return Promise.resolve(Response.json({ enabled: false, samples: [], events: [] }));
+      }
+      if (url === "/api/diagnostics?enable") return Promise.resolve(new Response("", { status: 403 }));
+      return diagTest.original(url, opts);
+    };
+  })()`);
+  try {
+    for (const visit of [1, 2]) {
+      await evaluate("document.querySelector('[data-nav=diagnostics]').click()");
+      await waitFor(() => evaluate(`diagTest.reports === ${visit} &&
+        document.querySelector('#diagnostic-state').dataset.phase === 'off' &&
+        !document.querySelector('#diagnostic-toggle').disabled`), "свежий отчёт при переходе из меню");
+      if (visit === 1) await evaluate("document.querySelector('[data-nav=now]').click()");
+    }
+    await evaluate("document.querySelector('#diagnostic-toggle').click()");
+    await waitFor(() => evaluate(`!document.querySelector('#diagnostic-toggle').disabled &&
+      document.querySelector('#diagnostic-status').textContent.includes('Управление сбором недоступно')`),
+      "после перерисовки видна ошибка управления диагностикой");
+  } finally {
+    await evaluate(`window.fetch = diagTest.original; delete window.diagTest;
+      document.querySelector('[data-nav=now]').click()`);
+  }
+  console.log("Навигация, поиск, повторное открытие Workers и отказ диагностики проверены");
+}
+
 async function main() {
   await verifyUpdatePollingMatchesD2oIdleCadence();
   const voiceStages = [
@@ -495,6 +595,8 @@ esac
   await call("Page.navigate", { url: `http://localhost:${port}/` });
   await waitFor(() => evaluate("document.readyState === 'complete' && !!document.querySelector('#app')"), "загрузка страницы R2O");
   await evaluate("document.fonts.ready.then(() => true)");
+  await waitFor(() => evaluate("!!document.querySelector('#telegram-body')?.dataset.state"), "первый снимок панели");
+  await verifyPanelInteraction(call, evaluate, press);
   await evaluate("document.querySelector('[data-nav=diagnostics]').click()");
   await waitFor(() => evaluate("!document.querySelector('#warp-install').hidden"), "установка WARP доступна в диагностике");
   assert.equal(await evaluate("document.querySelector('#warp-nav') === null"), true, "без установленного пакета раздел WARP отсутствует");
@@ -1225,6 +1327,8 @@ esac
   fs.writeFileSync(path.join(diagDir, "report.json"), JSON.stringify(diag), {mode: 0o600});
   await waitFor(() => evaluate("document.querySelector('#diagnostic-state').dataset.phase === 'ready'"), "первый отчёт появляется после короткого опроса");
   assert.equal(await evaluate("document.querySelector('#diagnostic-data').hidden"), false, "появились данные");
+  assert.doesNotMatch(await evaluate("document.querySelector('#diagnostic-workers-trend').textContent"), /undefined/);
+  assert.equal(await evaluate("document.querySelector('.diag-process-panel .table-scroll').tabIndex"), 0);
   assert.equal(await evaluate("document.querySelector('#diagnostic-memory-chart').getBoundingClientRect().height > 0"), true, "график виден после первого отчёта");
   assert.equal(await evaluate(`(() => {
     const process = document.querySelector('#diagnostic-memory-process');
@@ -2158,5 +2262,5 @@ main()
       child.kill("SIGTERM");
       await exited;
     }
-    fs.rmSync(work, { recursive: true, force: true });
+    fs.rmSync(work, { recursive: true, force: true, maxRetries: 4 });
   });

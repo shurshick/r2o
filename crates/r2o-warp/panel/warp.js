@@ -815,6 +815,8 @@ class WarpPanel {
     const choices = this.$("warp-node-choices");
     if (this.endpointKey !== key) {
       this.endpointKey = key;
+      // В режиме просмотра все радиокнопки выключены, прокрутка остаётся доступной.
+      choices.tabIndex = controls ? -1 : 0;
       const shown = sortRows(rows.filter(row => !query || [
         row.endpoint.address, row.node, row.node_city, row.node_country, row.exit?.country,
         countryName(row.node_country), countryName(row.exit?.country)
