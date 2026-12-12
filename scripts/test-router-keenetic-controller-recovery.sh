@@ -86,6 +86,13 @@ test -S "$RUN/r2o-datapath4.sock"
 "$R2O_TEST_CONTROLLER" 45 &
 old_controller=$!
 printf '%s\n' "$old_controller" > "$RUN/r2o-controller.pid"
+# Wait for exec before SIGTERM. A forked shell can still be handling the
+# signal with its inherited trap, outliving the 45-second datapath fixture.
+for _ in $(seq 1 50); do
+    [ "$(readlink "/proc/$old_controller/exe" 2>/dev/null || true)" != "$R2O_TEST_CONTROLLER" ] || break
+    sleep 0.1
+done
+test "$(readlink "/proc/$old_controller/exe")" = "$R2O_TEST_CONTROLLER"
 kill -TERM "$old_controller"
 wait "$old_controller" 2>/dev/null || true
 

@@ -3,7 +3,7 @@ use super::*;
 pub(super) const PATH: &str = "/api/panel/policies";
 
 pub(super) fn handle(config: &Config, req: &Request<'_>, stream: Option<&TcpStream>) -> Response {
-    if !config.keenetic {
+    if !cfg!(feature = "keenetic") || !config.keenetic {
         return text_response(404, "not found\n");
     }
     if !config.control_enabled || !warp::panel_host(config, req, stream) || req.query_present {

@@ -1915,6 +1915,11 @@ esac
     let good = r#"{"mode":"exclude","ids":"A_4,@default"}"#;
     assert_eq!(proxy_post(&config, path, good).status, 404);
     config.keenetic = true;
+    if !cfg!(feature = "keenetic") {
+        assert_eq!(proxy_post(&config, path, good).status, 404);
+        assert_eq!(fs::read_to_string(&config.config_path).unwrap(), original);
+        return;
+    }
     for invalid in ["", "A;B", "A\nMARK=1", "unknown", "A,missing"] {
         let reply = proxy_post(
             &config,

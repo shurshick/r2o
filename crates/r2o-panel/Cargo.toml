@@ -7,7 +7,9 @@ description = "HTTP-панель управления r2o"
 
 [features]
 default = ["keendns"]
-keendns = ["dep:pbkdf2"]
+# Only the dedicated OpenWrt MIPSEL build omits the Keenetic adapter.
+keenetic = []
+keendns = ["keenetic", "dep:pbkdf2"]
 
 [dependencies]
 qrcodegen = "1.8"

@@ -28,7 +28,7 @@ fn build_config() -> Config {
     config.version = RELEASE_TITLE.to_owned();
     config.commit = COMMIT.to_owned();
     config.built = BUILT.to_owned();
-    #[cfg(feature = "keendns")]
+    #[cfg(feature = "keenetic")]
     {
         config.keenetic =
             std::env::var_os("R2O_PANEL_PLATFORM").is_some_and(|platform| platform == "keenetic");
