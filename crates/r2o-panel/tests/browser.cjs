@@ -1074,10 +1074,20 @@ esac
     const shot = await call("Page.captureScreenshot", { format: "png" });
     fs.writeFileSync(path.join(captureDir, "system-access.png"), Buffer.from(shot.data, "base64"));
   }
-  await evaluate("document.querySelector('#access-cancel').click()");
-  await waitFor(() => evaluate("!document.querySelector('#access-dialog').open"), "отмена предупреждения");
+  // The close event is queued. Reopen immediately, then wait for the old
+  // event so that a late form.reset() cannot erase the new network.
+  await evaluate(`new Promise(resolve => {
+    const dialog = document.querySelector("#access-dialog");
+    dialog.addEventListener("close", () => resolve(true), { once: true });
+    document.querySelector("#access-cancel").click();
+    document.querySelector("#access-switch").click();
+    const ranges = document.querySelector("#access-networks");
+    ranges.value = "10.77.0.2/32";
+    ranges.dispatchEvent(new Event("input"));
+  })`);
   assert.equal(fs.existsSync(path.join(managerRoot, "state/panel-access.json")), false);
-  await evaluate("document.querySelector('#access-switch').click(); const ranges = document.querySelector('#access-networks'); ranges.value = '10.77.0.2/32'; ranges.dispatchEvent(new Event('input'))");
+  assert.equal(await evaluate("document.querySelector('#access-dialog').open"), true);
+  assert.equal(await evaluate("document.querySelector('#access-networks').value"), "10.77.0.2/32");
   assert.equal(await evaluate("document.querySelector('#access-confirm').disabled"), true);
   await evaluate("document.querySelector('#access-risk').click(); document.querySelector('#access-confirm').click()");
   await waitFor(() => evaluate("document.querySelector('#access-key').value.length === 48 && document.querySelector('#access-switch').checked"), "ключ для сети VPN");

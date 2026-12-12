@@ -6648,7 +6648,12 @@
       finally { toggle.disabled = busy = false; }
     };
     dialog.oncancel = function (event) { if (busy) event.preventDefault(); };
-    dialog.onclose = function () { get("access-key").value = ""; form.reset(); toggle.focus(); };
+    dialog.onclose = function () {
+      if (dialog.open) return;
+      get("access-key").value = "";
+      form.reset();
+      toggle.focus();
+    };
     get("access-close").onclick = get("access-cancel").onclick = function () { if (!busy) dialog.close(); };
     form.onsubmit = async function (event) {
       event.preventDefault();
