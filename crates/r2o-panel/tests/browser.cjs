@@ -470,6 +470,28 @@ esac
 
   await call("Page.enable");
   await call("Runtime.enable");
+  async function checkNavigation(width, warpInstalled) {
+    const result = await evaluate(`(() => {
+      const mobile = matchMedia("(max-width: 760px)").matches;
+      const nav = document.querySelector(".index");
+      const links = [...nav.querySelectorAll("a, #nav-more")].filter(el => el.getClientRects().length);
+      return {
+        links: links.map(el => el.dataset.nav || "more"),
+        fits: document.documentElement.scrollWidth <= innerWidth && links.every(el => {
+          const r = el.getBoundingClientRect();
+          return r.width >= (mobile ? 48 : 44) && r.height >= (mobile ? 48 : 44)
+            && r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && el.scrollWidth <= r.width + .5;
+        }),
+        aligned: !mobile || (new Set(links.map(el => el.offsetTop)).size === 1
+          && document.querySelector(".rail").offsetHeight <= 64 && document.querySelector(".mast").offsetHeight <= 76)
+      };
+    })()`);
+    const destinations = ["now", "boxes", "telegram"];
+    if (warpInstalled) destinations.push("warp");
+    destinations.push(...(width <= 760 ? ["more"] : ["updates", "diagnostics"]));
+    assert.deepEqual(result, { links: destinations, fits: true, aligned: true }, `навигация и шапка на ${width} px`);
+  }
+
   await call("Page.navigate", { url: `http://localhost:${port}/` });
   await waitFor(() => evaluate("document.readyState === 'complete' && !!document.querySelector('#app')"), "загрузка страницы R2O");
   await evaluate("document.fonts.ready.then(() => true)");
@@ -533,6 +555,32 @@ esac
   await waitFor(() => evaluate("!document.querySelector('#warp').hidden && document.querySelectorAll('#warp-rows tr').length === 3"),
     "показаны результаты WARP");
   assert.equal(await evaluate("!!document.querySelector('#warp-nav')"), true, "после установки появился раздел WARP");
+  await call("Emulation.setDeviceMetricsOverride", { width: 320, height: 740, deviceScaleFactor: 1, mobile: true });
+  await waitFor(() => evaluate("document.querySelector('#theme-toggle').closest('#nav-options') !== null"), "мобильное меню с WARP");
+  await checkNavigation(320, true);
+  await evaluate("document.querySelector('[data-nav=now]').click()");
+  await waitFor(() => evaluate(`(() => {
+    const memory = document.querySelector("#overview-memory");
+    return !memory.open && memory.offsetHeight <= 68 && /[КМГ]иБ/.test(memory.querySelector("#memory-brief").textContent)
+      && !memory.querySelector(".memory-body").checkVisibility();
+  })()`), "по умолчанию видна только сводка RSS");
+  await call("Emulation.setSafeAreaInsetsOverride", { insets: { bottom: 34, bottomMax: 34 } });
+  assert.equal(await evaluate("innerHeight - document.querySelector('.rail').getBoundingClientRect().bottom"), 34,
+    "нижнее меню учитывает системный отступ один раз");
+  await call("Emulation.setSafeAreaInsetsOverride", { insets: {} });
+  await evaluate("document.querySelector('.memory-head').click()");
+  await waitFor(() => evaluate("localStorage.getItem('r2o.ui.memoryMobile') === '1'"), "сохранён выбор детализации памяти");
+  assert.equal(await evaluate(`(() => {
+    const list = document.querySelector("#memory-components");
+    const rows = [...list.querySelectorAll("a")];
+    return rows.length >= 5 && list.offsetWidth === list.parentNode.clientWidth
+      && rows.every(el => el.offsetHeight >= 48 && el.scrollWidth <= el.clientWidth)
+      && list.querySelector("[data-memory=warp] a").offsetWidth > 0;
+  })()`), true, "процессы занимают всю ширину и доступны для нажатия");
+  await evaluate("document.querySelector('#memory-components [data-memory=warp] a').click()");
+  await waitFor(() => evaluate("!document.querySelector('#warp').hidden"), "из памяти можно перейти к модулю");
+  await call("Emulation.clearDeviceMetricsOverride");
+  await waitFor(() => evaluate("document.querySelector('#mast #theme-toggle') !== null"), "возврат к боковой навигации");
   assert.deepEqual(await evaluate("[...document.querySelectorAll('#warp-rows tr:first-child td')].map(cell => cell.textContent)"),
     ["FRAГермания", "Нидерланды104.28.15.23", "Подтверждён", "16 мс", "60 мс", "5 %", "33 %", "4 Мбит/с"]);
   await waitFor(() => evaluate("performance.getEntriesByType('resource').some(entry => entry.name.endsWith('/warp-flags.webp'))"),
@@ -1020,9 +1068,31 @@ esac
   await call("Emulation.setEmulatedMedia", { features: [] });
   for (const width of [320, 390, 768, 1024]) {
     await call("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 1, mobile: false });
-    assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll('.index a')].every(el => { const rect = el.getBoundingClientRect(); return rect.width >= 44 && rect.right <= innerWidth && rect.bottom <= innerHeight; })"), true, `обзор и навигация помещаются на экране ${width} px`);
+    await waitFor(() => evaluate(`document.querySelector('#nav-more').hidden === ${width > 760}`), "вид навигации");
+    await checkNavigation(width, false);
   }
   await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+  await waitFor(() => evaluate("!document.querySelector('#nav-more').hidden"), "мобильное меню без WARP");
+  assert.equal(await evaluate("document.querySelector('#overview-memory').open"), true, "после поворота сохранён выбор памяти");
+  await evaluate("document.querySelector('.memory-head').click()");
+  await waitFor(() => evaluate("localStorage.getItem('r2o.ui.memoryMobile') === '0'"), "на телефоне можно снова свернуть память");
+  await evaluate("document.querySelector('#nav-more').click()");
+  const popover = "document.querySelector('#nav-tools').matches(':popover-open')";
+  assert.equal(await evaluate(`(() => {
+    const tools = document.querySelector("#nav-tools");
+    const r = tools.getBoundingClientRect();
+    return ${popover} && r.left >= 0 && r.right <= innerWidth && r.bottom <= document.querySelector(".rail").getBoundingClientRect().top
+      && [...tools.querySelectorAll("a, button")].every(el => el.offsetWidth >= 48 && el.offsetHeight >= 48);
+  })()`), true, "система, обновления, сворачивание и тема доступны в меню");
+  await press("Escape", 27);
+  await waitFor(() => evaluate("!" + popover), "Escape закрывает меню");
+  await evaluate("document.querySelector('#nav-more').click(); document.querySelector('#nav-fold').click()");
+  assert.equal(await evaluate("document.querySelector('.index').hidden && document.querySelector('#nav-restore').offsetHeight >= 48"), true);
+  await evaluate("document.querySelector('#nav-restore').click()");
+  await checkNavigation(390, false);
+  await evaluate("document.querySelector('#nav-more').click(); document.querySelector('[data-nav=updates]').click()");
+  assert.equal(await evaluate("!" + popover + " && !document.querySelector('#updates').hidden"), true, "выбор раздела закрывает меню");
+  await evaluate("document.querySelector('[data-nav=now]').click()");
   assert.equal(await evaluate(`document.querySelectorAll('#dns-protection-list > li')[1]
     .querySelector('.dns-service-body').getClientRects().length`), 0, "на телефоне параметры DNS скрыты при загрузке");
   await evaluate("document.querySelectorAll('#dns-protection-list > li')[1].querySelector('summary').click()");
@@ -1456,11 +1526,10 @@ esac
     await delay(100);
     const layout = await evaluate(`(() => ({
       overflow: document.documentElement.scrollWidth > innerWidth,
-      nav: [...document.querySelectorAll('.index a')].every((link) => link.getClientRects().length > 0),
       mast: document.querySelector('.mast').getBoundingClientRect().width > 0
     }))()`);
     assert.equal(layout.overflow, false, `${name}: нет горизонтальной прокрутки`);
-    assert.equal(layout.nav, true, `${name}: пункты навигации видны`);
+    await checkNavigation(width, false);
     assert.equal(layout.mast, true, `${name}: шапка панели отображается`);
 
     if (captureDir && [320, 1280].includes(width)) {

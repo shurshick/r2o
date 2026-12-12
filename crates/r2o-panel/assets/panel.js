@@ -722,6 +722,54 @@
     } else { win.addEventListener("resize", update); }
   };
 
+  /* Поворот экрана восстанавливает раскладку без копий ссылок и переключателя темы. */
+  App.prototype.initLayout = function () {
+    var self = this, win = this.win, mobile = win.matchMedia("(max-width: 760px)");
+    var memory = this.$("overview-memory"), theme = this.$("theme-toggle");
+    var more = this.$("nav-more"), tools = this.$("nav-tools"), restore = this.$("nav-restore");
+    var prefs = {};
+    function saved(key, fallback) {
+      if (!(key in prefs)) {
+        try { prefs[key] = win.localStorage.getItem("r2o.ui." + key); } catch (_) {}
+      }
+      return prefs[key] == null ? fallback : prefs[key] === "1";
+    }
+    function save(key, value) {
+      prefs[key] = value ? "1" : "0";
+      try { win.localStorage.setItem("r2o.ui." + key, prefs[key]); } catch (_) {}
+    }
+    function fold(value) {
+      more.closest("nav").hidden = value;
+      restore.hidden = !value;
+    }
+    function layout() {
+      var compact = mobile.matches && !!tools.showPopover;
+      more.hidden = !compact;
+      tools.toggleAttribute("popover", compact);
+      self.$(compact ? "nav-options" : "mast").appendChild(theme);
+      fold(compact && saved("menuFolded", false));
+      memory.open = mobile.matches ? saved("memoryMobile", false) : saved("memory", true);
+    }
+    layout();
+    mobile.addEventListener("change", layout);
+    memory.addEventListener("toggle", function () {
+      var key = mobile.matches ? "memoryMobile" : "memory";
+      if (memory.open !== saved(key, !mobile.matches)) save(key, memory.open);
+      if (self.m) self.renderOverviewMemory(self.m);
+    });
+    this.$("nav-fold").addEventListener("click", function () {
+      tools.hidePopover();
+      fold(true);
+      save("menuFolded", true);
+      restore.focus();
+    });
+    restore.addEventListener("click", function () {
+      fold(false);
+      save("menuFolded", false);
+      more.focus();
+    });
+  };
+
   /* Экраны вместо длинной ленты: один активный раздел, глубокие ссылки
      сохраняются в hash, а рабочие данные продолжают обновляться во всех. */
   App.prototype.initRouter = function () {
@@ -792,6 +840,8 @@
     var screen = this.validScreens[id];
     var previous = this.screen;
     var changed = previous !== id || options.instant;
+    var tools = this.$("nav-tools");
+    if (tools.hasAttribute("popover")) tools.hidePopover();
     var oldLink = doc.querySelector(".index a[aria-current='page']");
     var origin = oldLink && oldLink.getBoundingClientRect();
     var navX = oldLink ? parseFloat(oldLink.style.getPropertyValue("--motion-x")) || 0 : 0;
@@ -810,7 +860,11 @@
     });
     var kicker = this.$("screen-kicker"), title = this.$("screen-title");
     if (kicker) kicker.textContent = this.screenKicker;
-    if (title) title.textContent = this.screenTitle;
+    if (title) {
+      var short = screen.dataset.shortTitle;
+      if (short) title.replaceChildren(short, el(doc, "span", "", this.screenTitle.slice(short.length)));
+      else title.textContent = this.screenTitle;
+    }
     this.updateTitle();
     if (options.fromHash !== true && win.location.hash !== "#" + id && win.history && win.history.pushState) {
       win.history.pushState(null, "", "#" + id);
@@ -835,7 +889,7 @@
     if (Motion.on() && !options.instant) {
       var g = Motion.g;
       var link = doc.querySelector(".index a[aria-current='page']");
-      if (link && origin && oldLink !== link) {
+      if (link && origin && origin.width && link.offsetWidth && oldLink !== link) {
         var dest = link.getBoundingClientRect();
         link.setAttribute("data-nav-motion", "");
         this.navMotion = Motion.track(g.fromTo(link, {
@@ -1138,6 +1192,7 @@
         input.focus();
       }
     });
+    this.initLayout();
     this.initRouter();
     if (this.$("warp-install")) this.warp = new WarpPackage(this);
     this.initCommand();
@@ -1602,10 +1657,17 @@
     var doc = this.doc, target = this.$("memory-components"), stack = this.$("memory-stack");
     if (!target || !stack) return;
     var report = m && m.snap.memory, components = list(report && report.components);
+    var total = this.failed ? null : num(report && report.total_rss_bytes);
+    if (!this.$("overview-memory").open) {
+      var brief = this.$("memory-brief");
+      var label = total === null ? "—" : memoryBytes(total);
+      if (total !== null && !report.complete) label = "≈ " + label;
+      if (brief.textContent !== label) brief.textContent = label;
+      return;
+    }
     var key = JSON.stringify([this.failed, report]);
     if (this.memoryKey === key) return;
     this.memoryKey = key;
-    var total = this.failed ? null : num(report && report.total_rss_bytes);
     var noteText = this.failed ? "Связь с панелью прервана." : total === null ? "Данные о памяти процессов недоступны."
       : (report.complete ? "" : "Показан доступный RSS. ") + "Общие страницы могут учитываться несколько раз.";
     var note = this.$("memory-note");
@@ -1858,8 +1920,12 @@
     var stateKey = label + "|" + detail;
     if (text.__r2oKey !== stateKey) {
       text.__r2oKey = stateKey;
-      if (detail) text.replaceChildren(this.doc.createTextNode(label + " "), el(this.doc, "small", "", detail));
-      else text.textContent = label;
+      if (detail) {
+        var prefix = "Движок ";
+        var suffix = el(this.doc, "small", "", detail);
+        if (label.startsWith(prefix)) text.replaceChildren(el(this.doc, "span", "", prefix), label.slice(prefix.length) + " ", suffix);
+        else text.replaceChildren(label + " ", suffix);
+      } else text.textContent = label;
     }
   };
 

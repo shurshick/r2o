@@ -2,7 +2,7 @@
 <html lang="ru">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#0a0d0f">
   <title>R2O — панель управления</title>
@@ -108,7 +108,11 @@
           </a>
         </template>
       </div>
-      <div class="index-group">
+      <button id="nav-more" type="button" popovertarget="nav-tools" hidden>
+        <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h.1m6.9 0h.1m6.9 0h.1" stroke-width="4"/></svg>
+        Ещё
+      </button>
+      <div class="index-group" id="nav-tools">
         <span class="index-label">Система</span>
         <a href="#updates" data-nav="updates" title="Обновления">
           <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-updates"></use></svg>
@@ -119,8 +123,14 @@
           <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-diagnostics"></use></svg>
           <span class="nav-label"><span class="nav-full">Система</span><span class="nav-short">Система</span></span>
         </a>
+        <div id="nav-options">
+          <button type="button" class="btn" id="nav-fold">Свернуть меню</button>
+        </div>
       </div>
     </nav>
+    <button id="nav-restore" type="button" class="btn" aria-label="Развернуть меню" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>Меню
+    </button>
 
     <div class="rail-foot">
       <button class="rail-search" id="command-open" type="button" aria-haspopup="dialog" aria-controls="command">
@@ -145,7 +155,7 @@
         </div>
         <span class="mast-host" id="host"></span>
       </div>
-      <div class="mast-state" id="engine-state" role="status">
+      <div class="mast-state" id="engine-state" role="status" aria-label="Состояние движка">
         <span class="lamp" data-tone="idle" aria-hidden="true"></span>
         <span class="mast-state-text">Получаем состояние…</span>
       </div>
@@ -215,11 +225,12 @@
             <p class="discovery-capacity-note" id="discovery-limit-note" hidden></p>
           </section>
 
-          <section class="card overview-memory" id="overview-memory" aria-labelledby="overview-memory-title">
-            <a class="resource-heading memory-head" href="#diagnostics" data-memory-process="" title="Открыть диагностику памяти">
+          <details class="card overview-memory" id="overview-memory" open>
+            <summary class="resource-heading memory-head">
               <h2 id="overview-memory-title"><svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-memory"/></svg>Память R2O</h2>
-              <svg class="memory-link-arrow" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-arrow"/></svg>
-            </a>
+              <strong id="memory-brief" title="Сумма RSS">—</strong>
+              <svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chevron"/></svg>
+            </summary>
             <div class="memory-body">
               <a class="memory-summary-link" href="#diagnostics" data-memory-process="" title="Открыть диагностику памяти">
                 <svg class="memory-ring" viewBox="0 0 160 160" aria-hidden="true">
@@ -231,7 +242,7 @@
               <ul class="memory-components" id="memory-components" aria-label="Память процессов R2O"></ul>
             </div>
             <p class="memory-note" id="memory-note" role="status">Ожидаем данные процессов.</p>
-          </section>
+          </details>
         </div>
 
         <div class="overview-grid">
@@ -449,7 +460,7 @@
         </details>
       </section>
 
-      <section class="sheet" id="telegram" data-screen="telegram" data-title="Telegram-прокси" data-kicker="Сервисы" aria-labelledby="telegram-title">
+      <section class="sheet" id="telegram" data-screen="telegram" data-title="Telegram-прокси" data-short-title="Telegram" data-kicker="Сервисы" aria-labelledby="telegram-title">
         <h2 class="visually-hidden" id="telegram-title">Telegram-прокси</h2>
         <div class="tg-proxy" id="telegram-body"></div>
       </section>
