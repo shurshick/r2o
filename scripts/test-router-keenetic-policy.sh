@@ -1,5 +1,5 @@
 #!/bin/sh
-# B53: KEENETIC_POLICY -> ndmc policy mark -> --only-mark.
+# Совместимость с одиночным выбором и снимки NDM для нескольких политик.
 set -eu
 
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
@@ -14,6 +14,7 @@ trap cleanup EXIT HUP INT TERM
 mkdir -p "$TEMP/bin"
 cat > "$TEMP/bin/ndmc" <<'EOF'
 #!/bin/sh
+if [ -n "${NDM_FIXTURE:-}" ]; then printf '%s\n' "$NDM_FIXTURE"; exit 0; fi
 cat <<'OUT'
 policy, name = Policy0, description = Guest:
     mark: 1234
@@ -44,10 +45,32 @@ mark=$(r2o_keenetic_policy_mark Office)
 [ -z "$(r2o_keenetic_policy_mark Duplicate)" ] || { echo "ambiguous description returned a mark" >&2; exit 1; }
 [ -z "$(r2o_keenetic_policy_mark Missing)" ] || { echo "missing policy returned a mark" >&2; exit 1; }
 
-# Та же трансляция, что в S99r2o: найдено -> 0xMARK/0xffffffff, не найдено -> none.
-case "$(r2o_keenetic_policy_mark Policy0)" in
-    ''|*[!0-9a-fA-F]*) echo "valid policy rejected" >&2; exit 1 ;;
-    *) only_mark="0x$(r2o_keenetic_policy_mark Policy0)/0xffffffff" ;;
-esac
-[ "$only_mark" = "0x1234/0xffffffff" ] || { echo "only-mark: $only_mark" >&2; exit 1; }
-echo "KEENETIC_POLICY извлекает метку политики и формирует --only-mark"
+echo 'Адаптер читает метки NDM по ID и однозначному описанию'
+
+# Полный путь через --platform с тем же адаптером, в том числе без локального RCI.
+[ -n "${R2O_DATAPATH_BIN:-}" ] || exit 0
+cat >"$TEMP/bin/curl" <<'EOF_CURL'
+#!/bin/sh
+[ -n "${RCI_FIXTURE:-}" ] || exit 7
+printf '%s\n200' "$RCI_FIXTURE"
+EOF_CURL
+chmod 0755 "$TEMP/bin/curl"
+mkdir -p "$TEMP/run"
+export R2O_PLATFORM=keenetic R2O_DIR="$TEMP" R2O_RUN_DIR="$TEMP/run"
+export R2O_CONFIG="$TEMP/config"
+printf "KEENETIC_POLICY='Office'\n" >"$TEMP/config"
+snapshot=$(sh "$ROOT/router/r2o-firewall.sh" policies)
+printf '%s\n' "$snapshot" | grep -q '"selected":\["Policy1"\]'
+snapshot=$(sh "$ROOT/router/r2o-firewall.sh" policies exclude 'Policy1,Policy3,@default')
+printf '%s\n' "$snapshot" | grep -q '"mode":"exclude"'
+printf '%s\n' "$snapshot" | grep -q '"selected":\["Policy1","Policy3","@default"\]'
+if sh "$ROOT/router/r2o-firewall.sh" policies include Missing 2>/dev/null; then exit 1; fi
+if NDM_FIXTURE='Ошибка NDM' sh "$ROOT/router/r2o-firewall.sh" policies include @default 2>/dev/null; then exit 1; fi
+export RCI_FIXTURE='{"policy":[{"name":"Custom77","description":"Дома и в офисе","mark":"0xff0000af"}]}'
+snapshot=$(sh "$ROOT/router/r2o-firewall.sh" policies)
+printf '%s\n' "$snapshot" | grep -q '"missing":true'
+printf '%s\n' "$snapshot" | grep -q '"title":"Дома и в офисе"'
+printf "ONLY_MARK=0x44\n" >>"$TEMP/config"
+if sh "$ROOT/router/r2o-firewall.sh" policies include Custom77 2>/dev/null; then exit 1; fi
+if R2O_PLATFORM=openwrt sh "$ROOT/router/r2o-firewall.sh" policies 2>/dev/null; then exit 1; fi
+echo 'Снимки NDM и RCI, множественный выбор и защита ONLY_MARK проверены'

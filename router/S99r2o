@@ -3,7 +3,7 @@ SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 
 PATH=/opt/sbin:/opt/bin:/opt/usr/sbin:/opt/usr/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
-[ ! -r "$SCRIPT_DIR/r2o-policy-mark.sh" ] || . "$SCRIPT_DIR/r2o-policy-mark.sh"
+export R2O_POLICY_HELPER="$SCRIPT_DIR/r2o-policy-mark.sh"
 
 ROOT=${R2O_DIR:-/opt/r2o}
 
@@ -61,6 +61,7 @@ PROBE_MARK=${PROBE_MARK:-46}
 MEASURE_MARK=${MEASURE_MARK:-47}
 ONLY_MARK=${ONLY_MARK:-}
 KEENETIC_POLICY=${KEENETIC_POLICY:-}
+KEENETIC_POLICY_MODE=${KEENETIC_POLICY_MODE:-}
 IPV6_ENABLED=${IPV6_ENABLED:-1}
 # Аварийный и тестовый запуск старым раздельным способом. По умолчанию
 # работает объединённый процесс; R2O_SPLIT_RUNTIME=1 возвращает split.
@@ -116,6 +117,7 @@ PROBE_MARK=${PROBE_MARK:-46}
 MEASURE_MARK=${MEASURE_MARK:-47}
 ONLY_MARK=${ONLY_MARK:-}
 KEENETIC_POLICY=${KEENETIC_POLICY:-}
+KEENETIC_POLICY_MODE=${KEENETIC_POLICY_MODE:-}
 IPV6_ENABLED=${IPV6_ENABLED:-1}
 # Аварийный и тестовый запуск старым раздельным способом. По умолчанию
 # работает объединённый процесс; R2O_SPLIT_RUNTIME=1 возвращает split.
@@ -350,24 +352,9 @@ ONLY_MARK=$(r2o_normalize_only_mark "$ONLY_MARK") || die "неверный ONLY_
 CONTROLLER_MARK=$PROBE_MARK
 [ "$CONTROLLER_MARK" != 0 ] || CONTROLLER_MARK=$MARK
 
-# Метку политики Keenetic запрашиваем только перед запуском datapath.
-# NDM hook, heal и status не должны создавать сессию ndmc.
-resolve_keenetic_policy_mark() {
-    [ -z "$ONLY_MARK" ] && [ -n "${KEENETIC_POLICY:-}" ] || return 0
-    command -v r2o_keenetic_policy_mark >/dev/null 2>&1 || return 0
-    keenetic_mark=$(r2o_keenetic_policy_mark "$KEENETIC_POLICY")
-    case "$keenetic_mark" in
-        ''|*[!0-9a-fA-F]*)
-            ONLY_MARK=none
-            echo "r2o: ВНИМАНИЕ: политика Keenetic «$KEENETIC_POLICY» не найдена (ndmc show ip policy) — устройства не обрабатываются; проверьте KEENETIC_POLICY в $CONF" >&2
-            ;;
-        *)
-            ONLY_MARK="0x$keenetic_mark/0xffffffff"
-            echo "r2o: только политика Keenetic «$KEENETIC_POLICY» (метка 0x$keenetic_mark); остальные устройства идут как без R2O" >&2
-            ;;
-    esac
-    ONLY_MARK=$(r2o_normalize_only_mark "$ONLY_MARK") || die "неверный ONLY_MARK"
-}
+# Ручной ONLY_MARK по-прежнему приоритетен. Снимки политик обновляет
+# штатный монитор маршрутов datapath, без опроса NDM в netfilter-hook.
+export KEENETIC_POLICY KEENETIC_POLICY_MODE
 
 prepare_dirs() {
     [ ! -L "$RUN" ] || die "каталог run не должен быть ссылкой"
@@ -785,7 +772,6 @@ engine_start_locked() {
         return 0
     fi
     engine_stop_locked || return 1
-    resolve_keenetic_policy_mark
     if [ "$SPLIT_RUNTIME" = 1 ]; then
         say "R2O_SPLIT_RUNTIME=1 — используется раздельный режим"
     elif start_engine_merged "$CONTROLLER_MARK"; then
@@ -803,6 +789,12 @@ engine_start_locked() {
     fi
     r2o_usb_rps_action start || true
     say "datapath запущен раздельно: IPv4 очередь $QUEUE4, IPv6 $([ "$IPV6_ENABLED_RUNTIME" = 1 ] && echo "$QUEUE6" || echo выключен), режим $MODE"
+}
+
+policies_apply_locked() {
+    # Не включать вручную остановленный движок при изменении выбора.
+    [ "$MODE" != off ] && engine_components_running || return 0
+    engine_stop_locked && engine_start_locked
 }
 
 settings_restart() {
@@ -1689,6 +1681,8 @@ case "${1:-}" in
         engine_stop && engine_start && ensure_openwrt_supervisor
         ;;
     settings-restart) settings_restart ;;
+    policies) exec "$FIREWALL" "$@" ;;
+    policies-apply) engine_action policies_apply_locked ;;
     reapply)
         reapply
         ;;

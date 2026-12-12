@@ -3,14 +3,14 @@ const password = document.getElementById("keendns-login-password");
 const message = document.getElementById("keendns-login-message");
 const submit = form.querySelector("button");
 
-if (location.protocol === "https:") {
+if (location.protocol === "https:" || location.hostname.startsWith("[") || /^[0-9.]+$/.test(location.hostname)) {
   submit.disabled = false;
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     submit.disabled = true;
-    message.textContent = "Проверяем пароль…";
+    message.textContent = "Проверяем доступ…";
     try {
-      const response = await fetch("/api/panel/keendns/login", {
+      const response = await fetch("/api/panel/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ password: password.value })

@@ -435,13 +435,28 @@ pub enum R2oPolicyCheck {
     Unavailable,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PolicyFilter {
+    Mask(R2oRoutePolicy),
+    Keenetic(std::sync::Arc<[u32]>),
+}
+
+impl PolicyFilter {
+    fn accepts(&self, mark: Option<u32>) -> bool {
+        match self {
+            Self::Mask(policy) => mark.is_some_and(|m| policy.r2o_matches(m)),
+            Self::Keenetic(marks) => marks.binary_search(&mark.unwrap_or(0)).is_ok(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct R2oRouteGate {
     r2o_rules_v4: Option<Vec<R2oFwSelector>>,
     r2o_rules_v6: Option<Vec<R2oFwSelector>>,
     r2o_default_ifindices_v4: Option<Vec<u32>>,
     r2o_default_ifindices_v6: Option<Vec<u32>>,
-    r2o_policy: Option<R2oRoutePolicy>,
+    r2o_policy: Option<PolicyFilter>,
     r2o_context: [Option<Vec<R2oRouteRuleContext>>; 2],
 }
 
@@ -629,7 +644,16 @@ impl R2oRouteGate {
 
     /// Включает ограничение выбранной политикой или отключает его значением `None`.
     pub fn r2o_set_policy(&mut self, policy: Option<R2oRoutePolicy>) {
-        self.r2o_policy = policy;
+        self.r2o_policy = policy.map(PolicyFilter::Mask);
+    }
+
+    pub fn set_keenetic_marks(&mut self, marks: std::sync::Arc<[u32]>) -> bool {
+        let next = Some(PolicyFilter::Keenetic(marks));
+        if self.r2o_policy == next {
+            return false;
+        }
+        self.r2o_policy = next;
+        true
     }
 
     /// Проверяет, направляет ли метка поток по чужому правилу маршрутизации.
@@ -642,7 +666,8 @@ impl R2oRouteGate {
         }
         if self
             .r2o_policy
-            .is_some_and(|policy| policy.r2o_matches(mark))
+            .as_ref()
+            .is_some_and(|policy| policy.accepts(Some(mark)))
         {
             return false;
         }
@@ -686,25 +711,29 @@ impl R2oRouteGate {
     /// Возвращает метку потока, которую runtime должен передать обработчикам.
     pub fn r2o_route_mark(&self, packet: R2oRoutePacket) -> u32 {
         let mark = packet.mark.unwrap_or(0);
-        if packet.outbound && self.r2o_policy.is_some() {
-            let own = mark != 0 && (mark == packet.probe_mark || mark == packet.datapath_mark);
-            let selected = packet.mark.is_some_and(|value| {
-                self.r2o_policy
-                    .is_some_and(|policy| policy.r2o_matches(value))
-            });
-            if !own && !selected {
+        let own = mark != 0 && (mark == packet.probe_mark || mark == packet.datapath_mark);
+        if packet.outbound
+            && !own
+            && let Some(filter) = &self.r2o_policy
+        {
+            if mark == R2O_ROUTE_OTHER_DEV
+                || mark == R2O_ROUTE_OUTSIDE
+                || !filter.accepts(packet.mark)
+            {
                 return R2O_ROUTE_OUTSIDE;
             }
-        }
-
-        let client = self.r2o_client_mark(
-            packet.family,
-            packet.mark,
-            packet.probe_mark,
-            packet.datapath_mark,
-        );
-        if client != 0 {
-            return client;
+            // The selected mark belongs to NDM. Keep the egress check below,
+            // including VPN and Multi-WAN changes, without a second lookup.
+        } else {
+            let client = self.r2o_client_mark(
+                packet.family,
+                packet.mark,
+                packet.probe_mark,
+                packet.datapath_mark,
+            );
+            if client != 0 {
+                return client;
+            }
         }
 
         if !packet.outbound {
@@ -2476,6 +2505,53 @@ mod tests {
         assert!(gate.r2o_mark_is_routed(R2oRouteFamily::Ipv6, 0x1ff));
         assert!(!gate.r2o_mark_is_routed(R2oRouteFamily::Ipv6, 0x2ff));
         assert!(gate.r2o_mark_is_routed(R2oRouteFamily::Ipv4, R2O_ROUTE_OTHER_DEV));
+    }
+
+    #[test]
+    fn keenetic_selection_tracks_both_families_and_preserves_egress_guards() {
+        let mut gate = R2oRouteGate::default();
+        for family in [R2oRouteFamily::Ipv4, R2oRouteFamily::Ipv6] {
+            gate.r2o_set_rules(
+                family,
+                vec![R2oFwSelector {
+                    mark: 0x100,
+                    mask: 0xff00,
+                    family,
+                }],
+            );
+            gate.r2o_default_ifindices_v4 = Some(vec![3, 4]);
+            gate.r2o_default_ifindices_v6 = Some(vec![3, 4]);
+            assert!(gate.set_keenetic_marks(vec![0, 0x101, 0x106].into()));
+            assert!(!gate.set_keenetic_marks(vec![0, 0x101, 0x106].into()));
+            let pkt = |mark, out| R2oRoutePacket {
+                family,
+                ..r2o_packet(true, mark, Some(out))
+            };
+            for mark in [
+                None,
+                Some(0),
+                Some(0x101),
+                Some(0x106),
+                Some(0x2d),
+                Some(0x2e),
+            ] {
+                assert_eq!(gate.r2o_route_mark(pkt(mark, 3)), 0);
+                assert_eq!(gate.r2o_route_mark(pkt(mark, 4)), 0);
+            }
+            assert_eq!(
+                gate.r2o_route_mark(pkt(Some(0x106), 9)),
+                R2O_ROUTE_OTHER_DEV
+            );
+            for mark in [0x100, 0x108, 0x222] {
+                assert_eq!(gate.r2o_route_mark(pkt(Some(mark), 3)), R2O_ROUTE_OUTSIDE);
+            }
+            assert!(gate.set_keenetic_marks(vec![0x108].into()));
+            assert_eq!(gate.r2o_route_mark(pkt(None, 3)), R2O_ROUTE_OUTSIDE);
+            assert_eq!(gate.r2o_route_mark(pkt(Some(0x106), 3)), R2O_ROUTE_OUTSIDE);
+            assert_eq!(gate.r2o_route_mark(pkt(Some(0x108), 4)), 0);
+            assert!(gate.set_keenetic_marks(vec![].into()));
+            assert_eq!(gate.r2o_route_mark(pkt(Some(0x108), 3)), R2O_ROUTE_OUTSIDE);
+        }
     }
 
     #[test]

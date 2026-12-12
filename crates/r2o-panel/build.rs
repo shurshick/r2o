@@ -112,16 +112,12 @@ fn main() -> io::Result<()> {
         manifest,
         "fn embedded_asset(name: &str) -> Option<EmbeddedAsset> {{\n    Some(match name {{"
     )?;
-    let keendns = std::env::var_os("CARGO_FEATURE_KEENDNS").is_some();
     for path in assets {
         let name = path
             .strip_prefix(Path::new("assets"))
             .expect("ресурс находится в assets")
             .to_string_lossy()
             .replace('\\', "/");
-        if !keendns && name.starts_with("keendns-login.") {
-            continue;
-        }
         let mut bytes = fs::read(&path)?;
         if name == "index.html"
             && let Ok(release) = std::env::var("R2O_RELEASE_ID")

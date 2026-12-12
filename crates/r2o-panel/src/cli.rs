@@ -157,7 +157,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         redirect_logs(&path)?;
     }
     let listener = TcpListener::bind((listen_host, listen_port))?;
-    eprintln!("внимание: у панели нет аутентификации");
+    eprintln!("внимание: в доверенной локальной сети панель доступна без пароля");
     config.started_epoch = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
     config.control_enabled = true;
     println!(

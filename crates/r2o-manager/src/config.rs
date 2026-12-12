@@ -22,6 +22,8 @@ const DEFAULT_CONFIG_KEYS: &[&str] = &[
     "PROBE_MARK",
     "MEASURE_MARK",
     "ONLY_MARK",
+    "KEENETIC_POLICY",
+    "KEENETIC_POLICY_MODE",
     "AUTOUPDATE",
     "LOGMAX",
     "LOGKEEP",
@@ -435,6 +437,13 @@ fn validate_value(key: &str, value: &str, donor: bool) -> io::Result<()> {
         "CONNBYTES" | "VOICE_CONNBYTES" => valid_connbytes_window(value),
         "MARK" | "PROBE_MARK" | "MEASURE_MARK" => valid_mark(value),
         "ONLY_MARK" => valid_only_mark(value),
+        "KEENETIC_POLICY_MODE" => matches!(value, "" | "include" | "exclude"),
+        "KEENETIC_POLICY" => {
+            value.len() <= 1900
+                && value
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_.-,@".contains(&c))
+        }
         "R2O_GATE" => valid_gate_endpoint(value),
         "FW_BACKEND" => matches!(value, "auto" | "iptables" | "nft"),
         "PANEL_LISTEN" => valid_panel_listen(value),

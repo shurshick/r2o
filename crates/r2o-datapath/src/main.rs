@@ -1722,6 +1722,14 @@ mod app {
         }
         let router_runtime = std::env::var("R2O_PLATFORM_RUNTIME").as_deref() == Ok("1");
         let keenetic_runtime = router_runtime && r2o_datapath::platform::is_keenetic();
+        let mut policies = if keenetic_runtime && options.only_mark.is_none() {
+            r2o_datapath::platform::PolicyMonitor::configured()
+        } else {
+            None
+        };
+        if let Some(policy) = policies.as_mut() {
+            route_gate.set_keenetic_marks(policy.refresh());
+        }
         let raw_mark = options.mark;
         let check_effective_routes =
             router_runtime && r2o_datapath::platform::checks_effective_routes();
@@ -1781,7 +1789,10 @@ mod app {
                 while let Ok(request) = route_request_rx.recv() {
                     match request {
                         RouteRequest::Refresh(generation) => {
-                            let (_, status) = monitor.r2o_refresh_with_status(&mut worker_gate);
+                            let (_, mut status) = monitor.r2o_refresh_with_status(&mut worker_gate);
+                            if let Some(policy) = policies.as_mut() {
+                                status.changed |= worker_gate.set_keenetic_marks(policy.refresh());
+                            }
                             if send_route_snapshot
                                 .send((generation, worker_gate.clone(), status))
                                 .is_err()
@@ -6974,7 +6985,7 @@ mod app {
         let skipped = packet.payload.map_or(route_mark != 0, |bytes| {
             flows.r2o_skip_packet(bytes, route_mark, now)
         });
-        skipped.then_some(match route_mark {
+        (skipped || route_mark == R2O_ROUTE_OUTSIDE).then_some(match route_mark {
             R2O_ROUTE_OUTSIDE => RouteScopeSkip::Policy,
             R2O_ROUTE_OTHER_DEV => RouteScopeSkip::Egress,
             0 => RouteScopeSkip::KnownFlow,

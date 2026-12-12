@@ -816,6 +816,7 @@
       win.history.pushState(null, "", "#" + id);
     }
     if (!changed) return;
+    if (id === "diagnostics" && screen.refreshSystem) screen.refreshSystem();
     if (this.warp) this.warp.screenChanged();
     if (win.scrollTo) win.scrollTo(0, 0);
     if (options.fromHash === true) {
@@ -928,7 +929,7 @@
       { id: "telegram", title: "Telegram-прокси", meta: "Служба, маршруты DC1–DC5 и Workers", icon: "i-telegram" },
       { id: "warp", title: "WARP", meta: "Узлы Cloudflare и выборочная маршрутизация", icon: "i-warp" },
       { id: "updates", title: "Обновления", meta: "Выпуски, автообновление и заметки", icon: "i-updates" },
-      { id: "diagnostics", title: "Диагностика", meta: "Цепочка движка, память и подборы", icon: "i-diagnostics" }
+      { id: "diagnostics", title: "Система", meta: "Движок, политики, доступ и диагностикаы", icon: "i-diagnostics" }
     ];
     maps.forEach(function (item) {
       if (item.id === "warp" && !self.warp?.installed()) return;
@@ -1689,7 +1690,7 @@
         [
           { route: "telegram", icon: "i-telegram", title: "Telegram-прокси", note: info.note, state: info.word, tone: st === "connected" || st === "local" ? "live" : info.lamp === "bad" ? "bad" : info.lamp === "warn" ? "warn" : "" },
           { route: "updates", icon: "i-updates", title: "Обновления", note: updateState, state: newer ? "новая" : "проверка", tone: updateTone },
-          { route: "diagnostics", icon: "i-diagnostics", title: "Диагностика", note: broken ? count(broken, "звено", "звена", "звеньев") + " без подтверждения" : "все звенья на месте", state: broken ? "!" + broken : "ок", tone: broken ? "warn" : "ok" }
+          { route: "diagnostics", icon: "i-diagnostics", title: "Система", note: broken ? count(broken, "звено", "звена", "звеньев") + " без подтверждения" : "все звенья на месте", state: broken ? "!" + broken : "ок", tone: broken ? "warn" : "ok" }
         ].forEach(function (item) {
           var card = el(doc, "a", "service-card");
           card.href = "#" + item.route;
@@ -6602,70 +6603,130 @@
     sync();
   }
 
-  function initKeenDns(doc) {
-    var section = doc.getElementById("keendns-settings");
-    if (!section || !global.fetch) return;
-    var dialog = doc.getElementById("keendns-dialog");
-    var form = doc.getElementById("keendns-form");
-    var input = doc.getElementById("keendns-host");
-    var password = doc.getElementById("keendns-password");
-    var message = doc.getElementById("keendns-message");
-    var save = doc.getElementById("keendns-save");
-    var disable = doc.getElementById("keendns-disable");
-    var link = doc.getElementById("keendns-link");
-    var busy = false;
-    var path = "/api/panel/keendns";
-
-    function render(state) {
-      input.value = state.host || "";
-      disable.hidden = !state.enabled;
-      save.textContent = state.enabled ? "Сохранить новый пароль" : "Включить с паролем";
-      doc.getElementById("keendns-status").textContent = state.enabled ? "Доступ включён" : "Доступ выключен";
-      link.hidden = !state.enabled;
-      if (state.enabled) link.href = "https://" + state.host;
-      else link.removeAttribute("href");
-      section.hidden = false;
+  function initSystem(doc) {
+    var get = function (id) { return doc.getElementById(id); };
+    var access = get("system-access"), dialog = get("access-dialog");
+    if (!access || !dialog || !global.fetch) return;
+    var toggle = get("access-switch"), note = get("access-state"), form = get("access-form");
+    var risk = get("access-risk"), confirm = get("access-confirm"), networks = get("access-networks");
+    var policy = get("system-policies"), fields = get("policy-fields"), list = get("policy-list");
+    var mode = get("policy-mode"), save = get("policy-save"), status = get("policy-note");
+    var busy = false, loading = false;
+    async function api(path, body) {
+      var res = await global.fetch("/api/panel/" + path, body ?
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } :
+        { cache: "no-store" });
+      if (res.status === 404 || res.status === 403 && !body) return null;
+      var data = await res.json();
+      if (!res.ok) throw new Error(data.message || "Не удалось применить настройки");
+      return data;
     }
-
-    async function change(body) {
-      if (busy) return;
-      busy = save.disabled = disable.disabled = true;
-      message.textContent = "Сохраняем…";
-      try {
-        var reply = await global.fetch(path, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body)
-        });
-        var state = await reply.json();
-        if (!reply.ok) throw new Error(state.message || "Не удалось сохранить настройки");
-        render(state);
-        dialog.close();
-      } catch (error) {
-        message.textContent = error.message || "Не удалось сохранить настройки";
-      } finally {
-        busy = save.disabled = disable.disabled = false;
+    function render(data) {
+      access.hidden = false;
+      toggle.disabled = false;
+      toggle.checked = data.enabled;
+      note.textContent = data.enabled ? "Разрешены сети · " + (data.networks || "").split("\n").join(", ") : "Доступ из других сетей выключен";
+    }
+    function validate() { confirm.disabled = busy || !risk.checked || !networks.value.trim(); }
+    networks.oninput = risk.onchange = validate;
+    toggle.onchange = async function () {
+      if (toggle.checked) {
+        toggle.checked = false;
+        form.reset();
+        form.hidden = false;
+        get("access-result").hidden = true;
+        get("access-error").textContent = "";
+        get("access-heading").textContent = "Разрешить удалённое управление?";
+        validate();
+        dialog.showModal();
+        return;
       }
-    }
-
-    doc.getElementById("keendns-open").addEventListener("click", function () { dialog.showModal(); });
-    doc.getElementById("keendns-close").addEventListener("click", function () { if (!busy) dialog.close(); });
-    dialog.addEventListener("cancel", function (event) { if (busy) event.preventDefault(); });
-    dialog.addEventListener("close", function () { password.value = ""; message.textContent = ""; });
-    form.addEventListener("submit", function (event) {
+      toggle.checked = true;
+      toggle.disabled = busy = true;
+      try { render(await api("access", { disable: true })); }
+      catch (err) { note.textContent = err.message; }
+      finally { toggle.disabled = busy = false; }
+    };
+    dialog.oncancel = function (event) { if (busy) event.preventDefault(); };
+    dialog.onclose = function () { get("access-key").value = ""; form.reset(); toggle.focus(); };
+    get("access-close").onclick = get("access-cancel").onclick = function () { if (!busy) dialog.close(); };
+    form.onsubmit = async function (event) {
       event.preventDefault();
-      change({ host: input.value, password: password.value });
-    });
-    disable.addEventListener("click", function () { change({ disable: true }); });
-    global.fetch(path, { cache: "no-store" }).then(function (reply) {
-      return reply.ok ? reply.json() : null;
-    }).then(function (state) { if (state) render(state); }).catch(function () {});
+      if (busy || !risk.checked || !networks.value.trim()) return;
+      busy = true;
+      validate();
+      try {
+        var data = await api("access", { networks: networks.value.trim(), accept_risk: true });
+        render(data);
+        form.hidden = true;
+        get("access-heading").textContent = "Удалённый доступ включён";
+        get("access-result").hidden = false;
+        get("access-key").value = data.key;
+        get("access-key").select();
+      } catch (err) { get("access-error").textContent = err.message; }
+      finally { busy = false; validate(); }
+    };
+    get("legacy-off").onclick = async function () {
+      try { await api("keendns", { disable: true }); this.hidden = true; }
+      catch (err) { note.textContent = err.message; }
+    };
+    function selected() {
+      return Array.from(list.querySelectorAll("input:checked"), function (node) { return node.value; });
+    }
+    mode.onchange = list.onchange = function () {
+      list.hidden = mode.value === "all";
+      save.disabled = !list.hidden && !selected().length;
+    };
+    async function refresh(edit) {
+      if (loading) return;
+      loading = fields.disabled = get("policy-refresh").disabled = true;
+      status.textContent = "Читаем политики…";
+      try {
+        var data = await api("policies", edit);
+        if (!data) { policy.hidden = true; return; }
+        policy.hidden = false;
+        mode.value = data.mode;
+        list.replaceChildren();
+        data.policies.forEach(function (item) {
+          var row = doc.createElement("label"), box = doc.createElement("input");
+          box.type = "checkbox"; box.value = item.id; box.checked = data.selected.includes(item.id);
+          var name = item.title || (item.id === "@default" ? "По умолчанию" : item.id);
+          row.append(box, doc.createTextNode(name));
+          if (item.title && item.id !== "@default") {
+            var id = doc.createElement("small"); id.textContent = item.id; row.append(id);
+          }
+          list.append(row);
+        });
+        fields.disabled = data.manual;
+        mode.onchange();
+        status.textContent = data.manual ? "Приоритет у ONLY_MARK в конфигурации." :
+          data.missing ? "Выбранная политика недоступна. Обработка приостановлена. Проверьте выбор." :
+          edit ? "Сохранено. Применяем настройки движка…" : "Применение перезапустит работающий движок.";
+      } catch (err) { policy.hidden = false; status.textContent = err.message; }
+      finally { loading = get("policy-refresh").disabled = false; }
+    }
+    get("policy-refresh").onclick = function () { refresh(); };
+    save.onclick = function () { refresh({ mode: mode.value, ids: list.hidden ? "" : selected().join(",") }); };
+    get("diagnostics").refreshSystem = async function () {
+      if (busy || dialog.open) return;
+      try {
+        var data = await api("access");
+        if (data) {
+          render(data);
+          if (data.keenetic) {
+            var legacy = await api("keendns");
+            get("legacy-off").hidden = !legacy || !legacy.enabled;
+          } else return;
+        }
+      } catch (err) { access.hidden = false; note.textContent = err.message; }
+      refresh();
+    };
   }
 
   if (global && global.document && global.document.getElementById) {
     var boot = function () {
       var doc = global.document;
-      initKeenDns(doc);
+      initSystem(doc);
       doc.querySelectorAll(".panel-select:not([data-native-select])").forEach(function (select) { styleSelect(select, doc); });
       doc.querySelectorAll("button.brand, button.mast-brand").forEach(function (button) {
         button.addEventListener("click", async function () {

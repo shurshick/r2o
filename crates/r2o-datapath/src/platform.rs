@@ -18,6 +18,7 @@ mod keenetic;
 mod linux;
 mod nft;
 
+pub use keenetic::policies::PolicyMonitor;
 pub use keenetic::{RciRead, read_dns_status_rci, read_log_rci};
 
 type Result<T> = io::Result<T>;
@@ -1129,6 +1130,9 @@ fn invoke_before(
 }
 
 pub fn cli(args: &[String]) -> Result<()> {
+    if args.first().is_some_and(|s| s == "policies") {
+        return keenetic::policies::panel(&args[1..]);
+    }
     if args.first().is_some_and(|arg| arg == "list-rules") {
         return match args {
             [_, family, table] if matches!(table.as_str(), "nat" | "filter") => {

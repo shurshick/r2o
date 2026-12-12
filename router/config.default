@@ -20,6 +20,11 @@ MARK=45
 PROBE_MARK=46
 MEASURE_MARK=47
 ONLY_MARK=
+# Keenetic. Пустые значения сохраняют штатный режим. ONLY_MARK имеет приоритет.
+# KEENETIC_POLICY_MODE=include или exclude, KEENETIC_POLICY=Office,Guest,@default
+# Без режима можно указать один ID или уникальное описание в кавычках.
+KEENETIC_POLICY_MODE=
+KEENETIC_POLICY=
 AUTOUPDATE=1
 LOGMAX=65536
 LOGKEEP=32768

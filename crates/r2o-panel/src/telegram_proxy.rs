@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::{
     ActionError, CONTROL_TIMEOUT, Config, Request, Response, TELEGRAM_BODY_MAX, WORKER_CONFIG_MAX,
-    config_key_bytes, handle_request, json_response, r2o_write_config_atomically,
+    config_key_bytes, handle_request_at, json_error, json_response, r2o_write_config_atomically,
     read_regular_file, read_regular_file_with_metadata, read_telegram_socket, same_origin,
     start_action_command_with_setup, strip_config_quotes, text_response,
 };
@@ -112,10 +112,6 @@ fn dedup(domains: impl IntoIterator<Item = String>) -> Vec<String> {
     result
 }
 
-fn error(status: u16, message: &str) -> Response {
-    json_response(status, &json!({"ok":false,"message":message}))
-}
-
 pub(super) fn handle(config: &Config, request: &Request<'_>) -> Response {
     if request.method == "GET" && request.path == SETTINGS_PATH {
         return match read_regular_file(&config.config_path, WORKER_CONFIG_MAX)
@@ -123,14 +119,14 @@ pub(super) fn handle(config: &Config, request: &Request<'_>) -> Response {
             .and_then(|raw| Settings::read(&raw))
         {
             Ok(settings) => json_response(200, &settings.json()),
-            Err(_) => error(500, "Не удалось прочитать настройки CF Proxy"),
+            Err(_) => json_error(500, "Не удалось прочитать настройки CF Proxy"),
         };
     }
     if request.method != "POST" {
         return text_response(405, "method not allowed\n");
     }
     if !config.control_enabled || !same_origin(request) {
-        return error(403, "Действие доступно только с этой панели");
+        return json_error(403, "Действие доступно только с этой панели");
     }
     if !request.header("Content-Type").is_some_and(|value| {
         value
@@ -138,7 +134,7 @@ pub(super) fn handle(config: &Config, request: &Request<'_>) -> Response {
             .next()
             .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
     }) {
-        return error(415, "Ожидается JSON");
+        return json_error(415, "Ожидается JSON");
     }
     if request.header("Transfer-Encoding").is_some()
         || request.body.is_empty()
@@ -148,16 +144,16 @@ pub(super) fn handle(config: &Config, request: &Request<'_>) -> Response {
             .and_then(|n| n.parse::<usize>().ok())
             != Some(request.body.len())
     {
-        return error(400, "Некорректный запрос CF Proxy");
+        return json_error(400, "Некорректный запрос CF Proxy");
     }
     let Ok(body) = serde_json::from_slice::<Value>(request.body) else {
-        return error(400, "Некорректный JSON");
+        return json_error(400, "Некорректный JSON");
     };
     if request.path == CHECK_PATH {
         return check(config, &body);
     }
     let Ok(settings) = Settings::from_json(&body) else {
-        return error(
+        return json_error(
             400,
             "Проверьте режим и домены. Введите имена без схемы, порта и пути.",
         );
@@ -183,25 +179,25 @@ pub(super) fn handle(config: &Config, request: &Request<'_>) -> Response {
             202,
             &json!({"ok":true,"message":"Настройки сохранены. Обновляется локальный прокси."}),
         ),
-        Err(ActionError::Busy) => error(409, "Дождитесь завершения текущей команды"),
-        Err(ActionError::Start) => error(
+        Err(ActionError::Busy) => json_error(409, "Дождитесь завершения текущей команды"),
+        Err(ActionError::Start) => json_error(
             500,
             "Настройки сохранены, но прокси не удалось перезапустить",
         ),
-        Err(ActionError::ConfigWrite) => error(500, "Не удалось сохранить настройки CF Proxy"),
+        Err(ActionError::ConfigWrite) => json_error(500, "Не удалось сохранить настройки CF Proxy"),
     }
 }
 
 fn check(config: &Config, body: &Value) -> Response {
     let Some(domain) = body["domain"].as_str().and_then(normalize_proxy_domain) else {
-        return error(400, "Выберите корректный домен CF Proxy");
+        return json_error(400, "Выберите корректный домен CF Proxy");
     };
     if config
         .action
         .lock()
         .is_ok_and(|action| *action == "running")
     {
-        return error(409, "Дождитесь применения настроек");
+        return json_error(409, "Дождитесь применения настроек");
     }
     let request = format!("{PROXY_CHECK_REQUEST}{domain}\n");
     match read_telegram_socket(
@@ -218,9 +214,9 @@ fn check(config: &Config, body: &Value) -> Response {
             json_response(200, &report)
         }
         Some(report) if report["error"] == "diagnostics busy" => {
-            error(409, "Проверка Telegram уже выполняется")
+            json_error(409, "Проверка Telegram уже выполняется")
         }
-        _ => error(503, "Локальный прокси не вернул результат проверки домена"),
+        _ => json_error(503, "Локальный прокси не вернул результат проверки домена"),
     }
 }
 
@@ -242,7 +238,7 @@ pub(super) fn serve_check(
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        return error(409, "Проверка CF Proxy уже выполняется").send(stream);
+        return json_error(409, "Проверка CF Proxy уже выполняется").send(stream);
     }
     let guard = RunningCheck(config.telegram_proxy_check_running.clone());
     let mut stream = stream.try_clone()?;
@@ -252,7 +248,7 @@ pub(super) fn serve_check(
         .name("cf-proxy-check".into())
         .spawn(move || {
             let _guard = guard;
-            let _ = handle_request(&config, &raw).send(&mut stream);
+            let _ = handle_request_at(&config, &raw, Some(&stream)).send(&mut stream);
         })?;
     Ok(())
 }

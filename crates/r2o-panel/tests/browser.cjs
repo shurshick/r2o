@@ -1064,6 +1064,54 @@ esac
   await call("Emulation.clearDeviceMetricsOverride");
   await evaluate("location.hash = '#diagnostics'");
   await waitFor(() => evaluate("document.querySelector('#diagnostic-state')?.dataset.phase === 'off'"), "загрузка управления диагностикой");
+  await waitFor(() => evaluate("!document.querySelector('#system-access').hidden && !document.querySelector('#access-switch').disabled"), "доступ к настройкам из локальной сети");
+  assert.equal(await evaluate("document.querySelector('[data-nav=diagnostics] .nav-full').textContent"), "Система");
+  assert.equal(await evaluate("document.querySelector('#keendns-password')"), null);
+  assert.equal(await evaluate("document.querySelector('#access-switch').checked"), false);
+  await evaluate("document.querySelector('#access-switch').click()");
+  assert.equal(await evaluate("document.querySelector('#access-dialog').open && document.querySelector('#access-confirm').disabled"), true);
+  if (captureDir) {
+    const shot = await call("Page.captureScreenshot", { format: "png" });
+    fs.writeFileSync(path.join(captureDir, "system-access.png"), Buffer.from(shot.data, "base64"));
+  }
+  await evaluate("document.querySelector('#access-cancel').click()");
+  await waitFor(() => evaluate("!document.querySelector('#access-dialog').open"), "отмена предупреждения");
+  assert.equal(fs.existsSync(path.join(managerRoot, "state/panel-access.json")), false);
+  await evaluate("document.querySelector('#access-switch').click(); const ranges = document.querySelector('#access-networks'); ranges.value = '10.77.0.2/32'; ranges.dispatchEvent(new Event('input'))");
+  assert.equal(await evaluate("document.querySelector('#access-confirm').disabled"), true);
+  await evaluate("document.querySelector('#access-risk').click(); document.querySelector('#access-confirm').click()");
+  await waitFor(() => evaluate("document.querySelector('#access-key').value.length === 48 && document.querySelector('#access-switch').checked"), "ключ для сети VPN");
+  await evaluate("document.querySelector('#access-close').click()");
+  await waitFor(() => evaluate("!document.querySelector('#access-key').value"), "ключ удалён из формы");
+  await evaluate("document.querySelector('#access-switch').click()");
+  await waitFor(() => evaluate("!document.querySelector('#access-switch').checked && !document.querySelector('#access-switch').disabled"), "отключение доступа");
+  assert.equal(fs.readFileSync(path.join(managerRoot, "state/panel-access.json"), "utf8"), "null");
+  // The host fixture is OpenWrt. Supply the same read-only policy data
+  // as the Keenetic adapter and check that user titles stay plain text.
+  await evaluate(`(() => {
+    window.originalSystemFetch = window.fetch;
+    window.fetch = async (url, opts) => {
+      if (url !== "/api/panel/policies") return window.originalSystemFetch(url, opts);
+      const edit = opts.body && JSON.parse(opts.body);
+      if (edit) window.savedPolicies = edit;
+      return Response.json({mode: edit?.mode || "include", selected: edit ? edit.ids.split(",") : ["Office"],
+        policies: [{id:"@default",title:""},{id:"Office",title:"Офис <b>VPN</b>"}]});
+    };
+    document.querySelector("#policy-refresh").click();
+  })()`);
+  await waitFor(() => evaluate("document.querySelectorAll('#policy-list input').length === 2"), "политики Keenetic");
+  assert.equal(await evaluate("document.querySelector('#policy-list').textContent.includes('Офис <b>VPN</b>') && !document.querySelector('#policy-list b')"), true);
+  await evaluate(`(() => {
+    const mode = document.querySelector("#policy-mode");
+    mode.value = "exclude";
+    mode.dispatchEvent(new Event("change"));
+    document.querySelector("#policy-list input").click();
+    document.querySelector("#policy-save").click();
+  })()`);
+  await waitFor(() => evaluate("window.savedPolicies && !document.querySelector('#policy-refresh').disabled"), "сохранение выбора политик");
+  assert.deepEqual(await evaluate("window.savedPolicies"), { mode: "exclude", ids: "@default,Office" });
+  await evaluate("window.fetch = window.originalSystemFetch; delete window.originalSystemFetch; document.querySelector('#policy-refresh').click()");
+  await waitFor(() => evaluate("document.querySelector('#system-policies').hidden"), "в OpenWrt блок политик скрыт");
   assert.equal(await evaluate("(() => { const help = document.querySelector('#diagnostic-history-help'); return !!help && help.querySelector('summary')?.textContent.includes('Что сохраняется') && help.textContent.includes('120') && help.textContent.includes('64') && help.textContent.includes('домены и IP-адреса') && help.textContent.includes('никуда не отправляется'); })()"), true, "диагностика сообщает пределы истории и состав локального отчёта");
   await evaluate("document.querySelector('#diagnostic-toggle').click()");
   await waitFor(() => evaluate("document.querySelector('#diagnostic-state').dataset.enabled === 'true'"), "включение локальной диагностики");

@@ -7,18 +7,18 @@ description = "HTTP-панель управления r2o"
 
 [features]
 default = ["keendns"]
-keendns = ["dep:hex", "dep:pbkdf2", "dep:sha2", "dep:subtle"]
+keendns = ["dep:pbkdf2"]
 
 [dependencies]
 qrcodegen = "1.8"
-hex = { version = "0.4", optional = true }
+hex = "0.4"
 libc = "0.2"
 miniz_oxide = "0.9.1"
 pbkdf2 = { version = "0.12.2", optional = true }
 r2o-core = { package = "r2o-core", path = "../r2o-core" }
 serde_json = "1"
-sha2 = { version = "0.10.9", optional = true }
-subtle = { version = "2", optional = true }
+sha2 = "0.10.9"
+subtle = "2"
 time = { version = "0.3", features = ["formatting"] }
 
 [build-dependencies]

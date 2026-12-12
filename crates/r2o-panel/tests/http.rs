@@ -1889,3 +1889,106 @@ fn exclusions_validate_before_replacing_and_never_edit_ru_list() {
     assert_eq!(fs::read_to_string(&path).unwrap(), "");
     assert!(!ru.exists());
 }
+
+#[test]
+#[cfg(unix)]
+fn policies_use_stable_ids_and_preserve_unrelated_settings() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempDir::new();
+    let mut config = Config::default();
+    config.control_enabled = true;
+    config.panel_listen = "router.local".into();
+    config.manager_root = temp.0.clone();
+    config.service_path = temp.file("service.sh");
+    config.config_path = temp.file("config");
+    let original = "# VPN\nKEENETIC_POLICY='Старое имя'\nMARK=123\nPANEL_LISTEN=192.168.1.1:8090";
+    fs::write(&config.config_path, original).unwrap();
+    fs::write(&config.service_path,r#"#!/bin/sh
+case "$*" in
+    "policies exclude A_4,@default") echo '{"policies":[],"mode":"exclude","selected":["A_4","@default"]}' ;;
+    "policies-apply") exit 0 ;;
+    *) exit 1 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&config.service_path, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = "/api/panel/policies";
+    let good = r#"{"mode":"exclude","ids":"A_4,@default"}"#;
+    assert_eq!(proxy_post(&config, path, good).status, 404);
+    config.keenetic = true;
+    for invalid in ["", "A;B", "A\nMARK=1", "unknown", "A,missing"] {
+        let reply = proxy_post(
+            &config,
+            path,
+            &json!({"mode":"exclude","ids":invalid}).to_string(),
+        );
+        assert!(matches!(reply.status, 400 | 409));
+        assert_eq!(fs::read_to_string(&config.config_path).unwrap(), original);
+    }
+    assert_eq!(proxy_post(&config, path, good).status, 202);
+    assert_eq!(
+        fs::read_to_string(&config.config_path).unwrap(),
+        "# VPN\nMARK=123\nPANEL_LISTEN=192.168.1.1:8090\nKEENETIC_POLICY_MODE=exclude\nKEENETIC_POLICY=A_4,@default\n"
+    );
+    parse_config(&temp.file("config"), &mut config, &[]).unwrap();
+    assert_eq!(config.mark, "123");
+}
+
+#[test]
+fn remote_access_requires_explicit_consent_and_private_ranges() {
+    let temp = TempDir::new();
+    let mut config = Config::default();
+    config.manager_root = temp.0.clone();
+    config.panel_listen = "router.local".into();
+    config.control_enabled = true;
+    fs::create_dir(temp.file("state")).unwrap();
+    let path = "/api/panel/access";
+    let settings = temp.file("state/panel-access.json");
+    for params in [
+        json!({"networks":"10.0.0.1"}),
+        json!({"networks":"10.0.0.1","accept_risk":false}),
+    ] {
+        assert_eq!(proxy_post(&config, path, &params.to_string()).status, 403);
+    }
+    for bad in [
+        "",
+        "0.0.0.0/0",
+        "::/0",
+        "192.168.0.1/8",
+        "fd42::/6",
+        "192.0.2.1",
+        "localhost",
+        "172.16.0.1/8",
+        "10.1.1.1\n::1",
+    ] {
+        assert_eq!(
+            proxy_post(
+                &config,
+                path,
+                &json!({"networks":bad,"accept_risk":true}).to_string()
+            )
+            .status,
+            400
+        );
+    }
+    assert!(!settings.exists());
+    let reply = proxy_post(
+        &config,
+        path,
+        r#"{"networks":"10.1.0.0/24\nfd42::1","accept_risk":true}"#,
+    );
+    assert_eq!(reply.status, 200);
+    let value: Value = serde_json::from_slice(&reply.body).unwrap();
+    let key = value["key"].as_str().unwrap();
+    assert_eq!(key.len(), 48);
+    assert!(!fs::read_to_string(&settings).unwrap().contains(key));
+    let state = handle_request(
+        &config,
+        b"GET /api/panel/access HTTP/1.1\r\nHost: router.local\r\n\r\n",
+    );
+    let public: Value = serde_json::from_slice(&state.body).unwrap();
+    assert_eq!(public["enabled"], true);
+    assert!(public.get("key").is_none() && public.get("digest").is_none());
+    assert_eq!(handle_request(&config,b"GET /api/panel/access HTTP/1.1\r\nHost: router.local\r\nX-Forwarded-For: 192.168.1.1\r\n\r\n").status,403);
+    assert_eq!(proxy_post(&config, path, r#"{"disable":true}"#).status, 200);
+    assert_eq!(fs::read_to_string(settings).unwrap(), "null");
+}

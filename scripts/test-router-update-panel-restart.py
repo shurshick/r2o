@@ -74,7 +74,8 @@ def run(work, manager, panel, public):
     state.mkdir(exist_ok=True)
     config = root / "config"
     catalog = state / "catalog.json"
-    config.write_bytes(b"MODE=observe\n")
+    settings = b"MODE=observe\nKEENETIC_POLICY_MODE=exclude\nKEENETIC_POLICY=Office,@default\n"
+    config.write_bytes(settings)
     catalog.write_bytes(b'{"schema":1,"boxes":[],"note":"panel-restart-fixture"}\n')
     adapter = work / "adapter"
     assignments = {"MANAGER": manager, "ROOT": root, "WORK": work}
@@ -103,8 +104,10 @@ def run(work, manager, panel, public):
             "--state-dir", state, "--manager", root / "r2o-manager", "--manager-root", root,
             "--service", adapter]
 
-    def request(path, method="GET"):
-        req = urllib.request.Request(origin + path, method=method, headers={"Origin": origin})
+    def request(path, method="GET", body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(origin + path, method=method, data=data,
+                                     headers={"Origin": origin, "Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=1) as reply:
                 return reply.status, json.load(reply)
@@ -123,6 +126,11 @@ def run(work, manager, panel, public):
     updating = False
     try:
         wait_for(lambda: request("/api/status"), lambda reply: reply[0] == 200)
+        access_path = state / "panel-access.json"
+        code, access = request("/api/panel/access", "POST", {"networks": "10.8.0.2", "accept_risk": True})
+        assert code == 200 and access["enabled"]
+        saved_access = access_path.read_bytes()
+        assert access["key"].encode() not in saved_access
         assert request(f"/api/control/{action}", "POST")[0] == 202
         updating = True
         manager_pid = wait_for(lambda: int((work / "at-stop").read_text()), bool, 40)
@@ -140,7 +148,11 @@ def run(work, manager, panel, public):
         assert installed["current"] == expected and installed["previous"] is None, installed
         wait_for(lambda: list((root / "releases").iterdir()), lambda slots: [slot.name for slot in slots] == [expected])
         assert installed["last_ok"] and installed["history"][-1]["healthy"], installed
-        assert config.read_bytes() == b"MODE=observe\n"
+        assert config.read_bytes() == settings
+        assert access_path.read_bytes() == saved_access
+        code_access, active = request("/api/panel/access")
+        assert code_access == 200 and active["enabled"] and active["networks"] == "10.8.0.2"
+        assert "key" not in active and "digest" not in active
         assert catalog.read_bytes() == b'{"schema":1,"boxes":[],"note":"panel-restart-fixture"}\n'
         assert code == 409, (code, reply)
         assert len((work / "launches").read_text().splitlines()) == 1

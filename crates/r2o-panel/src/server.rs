@@ -32,9 +32,10 @@ static LAST_HEARTBEAT: Mutex<u64> = Mutex::new(0);
 
 #[path = "exclusions.rs"]
 mod exclusions;
+#[path = "policies.rs"]
+mod policies;
 #[path = "process_memory.rs"]
 mod process_memory;
-#[cfg(feature = "keendns")]
 #[path = "remote_access.rs"]
 mod remote_access;
 #[path = "telegram_proxy.rs"]
@@ -64,7 +65,6 @@ pub struct Config {
     pub telegram_stats_path: PathBuf,
     pub mode: String,
     pub panel_listen: String,
-    #[cfg(feature = "keendns")]
     pub keenetic: bool,
     pub version: String,
     pub commit: String,
@@ -98,7 +98,6 @@ pub struct Config {
     update_worker_running: Arc<AtomicBool>,
     action: Arc<Mutex<String>>,
     process_memory: Arc<Mutex<process_memory::Cache>>,
-    #[cfg(feature = "keendns")]
     remote_sessions: Arc<Mutex<remote_access::Sessions>>,
     warp_work: Arc<Mutex<warp::Work>>,
 }
@@ -126,7 +125,6 @@ impl Default for Config {
             telegram_stats_path: "/opt/r2o/state/telegram.stats.sock".into(),
             mode: "observe".into(),
             panel_listen: "127.0.0.1:8090".into(),
-            #[cfg(feature = "keendns")]
             keenetic: false,
             version: "dev".into(),
             commit: String::new(),
@@ -160,7 +158,6 @@ impl Default for Config {
             update_worker_running: Arc::new(AtomicBool::new(false)),
             action: Arc::new(Mutex::new("idle".into())),
             process_memory: Arc::new(Mutex::new(process_memory::Cache::default())),
-            #[cfg(feature = "keendns")]
             remote_sessions: Arc::new(Mutex::new(remote_access::Sessions::default())),
             warp_work: Arc::new(Mutex::new(warp::Work::default())),
         }
@@ -297,6 +294,7 @@ struct Request<'a> {
     headers: Vec<(&'a str, &'a str)>,
     body: &'a [u8],
     keendns_proxy: bool,
+    remote: bool,
 }
 
 impl<'a> Request<'a> {
@@ -339,6 +337,7 @@ impl<'a> Request<'a> {
             headers,
             body: &raw[end + 4..],
             keendns_proxy: false,
+            remote: false,
         })
     }
 
@@ -370,10 +369,7 @@ fn handle_request_at(config: &Config, raw: &[u8], stream: Option<&TcpStream>) ->
         Err(431) => return text_response(431, "request too large\n"),
         Err(_) => return text_response(400, "bad request\n"),
     };
-    #[cfg(feature = "keendns")]
-    return remote_access::route(config, request, stream);
-    #[cfg(not(feature = "keendns"))]
-    route_request(config, request, stream)
+    remote_access::route(config, request, stream)
 }
 
 fn route_request(config: &Config, request: Request<'_>, stream: Option<&TcpStream>) -> Response {
@@ -385,6 +381,9 @@ fn route_request(config: &Config, request: Request<'_>, stream: Option<&TcpStrea
     }
     if request.path == "/api/telegram/mtproto-link" {
         return telegram_mtproto_link(config, &request);
+    }
+    if request.path == policies::PATH {
+        return policies::handle(config, &request, stream);
     }
     if request.path == exclusions::PATH {
         return exclusions::handle(config, &request);
@@ -823,6 +822,13 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Result<Vec<u8>, u16>>
     let limit = match post_path {
         Some(exclusions::PATH) => exclusions::MAX_REQUEST,
         Some(
+            "/api/panel/access"
+            | "/api/panel/policies"
+            | "/api/panel/login"
+            | "/api/panel/keendns/login"
+            | "/api/panel/keendns",
+        ) => remote_access::MAX_BODY,
+        Some(
             "/api/telegram/workers" | telegram_proxy::SETTINGS_PATH | telegram_proxy::CHECK_PATH,
         ) => TELEGRAM_BODY_MAX,
         Some("/api/warp/configure") => warp::ROUTING_MAX,
@@ -886,6 +892,10 @@ fn json_response(status: u16, value: &Value) -> Response {
         "application/json; charset=utf-8",
         serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec()),
     )
+}
+
+fn json_error(status: u16, message: &str) -> Response {
+    json_response(status, &json!({"ok":false,"message":message}))
 }
 
 #[path = "diagnostic_export.rs"]
@@ -2307,33 +2317,27 @@ fn api_control_path(config: &Config, request: &Request<'_>, path: &str) -> Respo
         };
         ("meta-protection-product", label)
     } else {
-        return json_response(404, &json!({"ok":false,"message":"Неизвестная операция"}));
+        return json_error(404, "Неизвестная операция");
     };
     if !config.control_enabled || !same_origin(request) {
-        return json_response(
-            403,
-            &json!({"ok":false,"message":"Управление разрешено только с этой панели"}),
-        );
+        return json_error(403, "Управление разрешено только с этой панели");
     }
     if matches!(command, "engine-start" | "engine-restart") && config.mode == "off" {
-        return json_response(
+        return json_error(
             409,
-            &json!({"ok":false,"message":"В config задан MODE=off; сначала измените режим движка"}),
+            "В config задан MODE=off; сначала измените режим движка",
         );
     }
     let telegram_check = matches!(command, "telegram-check" | "telegram-check-extended");
     if (matches!(command, "telegram-enable" | "telegram-mtproto-enable") || telegram_check)
         && !telegram_config_flags(&config.config_path).1
     {
-        return json_response(
-            409,
-            &json!({"ok":false,"message":"Укажите TG_MODE=local в конфигурации Telegram"}),
-        );
+        return json_error(409, "Укажите TG_MODE=local в конфигурации Telegram");
     }
     if request.header("Transfer-Encoding").is_some()
         || request.header("Content-Length").is_some_and(|v| v != "0")
     {
-        return json_response(400, &json!({"ok":false,"message":"Тело запроса запрещено"}));
+        return json_error(400, "Тело запроса запрещено");
     }
     let manager_present = is_executable_file(&config.manager_path);
     let result = if let Some((product, state)) = meta_product {
@@ -2349,17 +2353,11 @@ fn api_control_path(config: &Config, request: &Request<'_>, path: &str) -> Respo
         if matches!(command, "update-install" | "update-rollback")
             && !is_executable_file(&config.service_path)
         {
-            return json_response(
-                409,
-                &json!({"ok":false,"message":"Недоступен адаптер роутера"}),
-            );
+            return json_error(409, "Недоступен адаптер роутера");
         }
         start_update_worker(config, command, selection)
     } else if selection.is_some() || matches!(command, "update-rollback" | "update-cancel") {
-        return json_response(
-            409,
-            &json!({"ok":false,"message":"Менеджер обновлений недоступен"}),
-        );
+        return json_error(409, "Менеджер обновлений недоступен");
     } else {
         start_service_action(config, command, &[])
     };
@@ -2368,18 +2366,10 @@ fn api_control_path(config: &Config, request: &Request<'_>, path: &str) -> Respo
             202,
             &json!({"ok":true,"action":label,"message":"Команда запущена"}),
         ),
-        Err(ActionError::Busy) => json_response(
-            409,
-            &json!({"ok":false,"message":"Предыдущая команда ещё выполняется"}),
-        ),
-        Err(ActionError::Start) => json_response(
-            500,
-            &json!({"ok":false,"message":"Команда службы завершилась ошибкой"}),
-        ),
-        Err(ActionError::ConfigWrite) => json_response(
-            500,
-            &json!({"ok":false,"message":"Команда службы завершилась ошибкой"}),
-        ),
+        Err(ActionError::Busy) => json_error(409, "Предыдущая команда ещё выполняется"),
+        Err(ActionError::Start | ActionError::ConfigWrite) => {
+            json_error(500, "Команда службы завершилась ошибкой")
+        }
     }
 }
 
@@ -2403,7 +2393,6 @@ fn same_origin(request: &Request<'_>) -> bool {
         .is_some_and(|authority| !authority.is_empty() && authority == host)
 }
 
-#[cfg(feature = "keendns")]
 fn local_proxy_connection(stream: &TcpStream) -> bool {
     let (Ok(peer), Ok(local)) = (stream.peer_addr(), stream.local_addr()) else {
         return false;
@@ -2712,32 +2701,20 @@ fn api_workers(config: &Config, request: &Request<'_>) -> Response {
                 200,
                 &json!({"domains":domains, "tcp_5222":worker_5222_targets(&config.state_dir)}),
             ),
-            Err(_) => json_response(
-                500,
-                &json!({"ok":false,"message":"Не удалось прочитать настройки Workers"}),
-            ),
+            Err(_) => json_error(500, "Не удалось прочитать настройки Workers"),
         };
     }
     if !config.control_enabled || !same_origin(request) {
-        return json_response(
-            403,
-            &json!({"ok":false,"message":"Изменять настройки можно только с этой панели"}),
-        );
+        return json_error(403, "Изменять настройки можно только с этой панели");
     }
     if !request.header("Content-Type").is_some_and(|s| {
         s.get(..16)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("application/json"))
     }) {
-        return json_response(
-            415,
-            &json!({"ok":false,"message":"Ожидается JSON со списком доменов"}),
-        );
+        return json_error(415, "Ожидается JSON со списком доменов");
     }
     if request.header("Transfer-Encoding").is_some() {
-        return json_response(
-            400,
-            &json!({"ok":false,"message":"Проверьте домены: до 8 имён без URL и пути"}),
-        );
+        return json_error(400, "Проверьте домены: до 8 имён без URL и пути");
     }
     let length = request.header("Content-Length").and_then(|s| {
         (!s.is_empty() && s.len() <= 4 && s.bytes().all(|byte| byte.is_ascii_digit()))
@@ -2746,18 +2723,12 @@ fn api_workers(config: &Config, request: &Request<'_>) -> Response {
     });
     if length.is_none_or(|n| n == 0 || n > TELEGRAM_BODY_MAX) || length != Some(request.body.len())
     {
-        return json_response(
-            400,
-            &json!({"ok":false,"message":"Проверьте домены: до 8 имён без URL и пути"}),
-        );
+        return json_error(400, "Проверьте домены: до 8 имён без URL и пути");
     }
     let domains = match worker_domains_from_json(request.body) {
         Ok(domains) => domains,
         Err(_) => {
-            return json_response(
-                400,
-                &json!({"ok":false,"message":"Проверьте домены: до 8 имён без URL и пути"}),
-            );
+            return json_error(400, "Проверьте домены: до 8 имён без URL и пути");
         }
     };
     let config_path = config.config_path.clone();
@@ -2781,18 +2752,12 @@ fn api_workers(config: &Config, request: &Request<'_>) -> Response {
             202,
             &json!({"ok":true,"message":"Настройки сохранены. Обновляется локальный прокси."}),
         ),
-        Err(ActionError::Busy) => json_response(
-            409,
-            &json!({"ok":false,"message":"Дождитесь завершения текущей команды"}),
-        ),
-        Err(ActionError::Start) => json_response(
+        Err(ActionError::Busy) => json_error(409, "Дождитесь завершения текущей команды"),
+        Err(ActionError::Start) => json_error(
             500,
-            &json!({"ok":false,"message":"Настройки сохранены, но прокси не удалось перезапустить"}),
+            "Настройки сохранены, но прокси не удалось перезапустить",
         ),
-        Err(ActionError::ConfigWrite) => json_response(
-            500,
-            &json!({"ok":false,"message":"Не удалось сохранить настройки Workers"}),
-        ),
+        Err(ActionError::ConfigWrite) => json_error(500, "Не удалось сохранить настройки Workers"),
     }
 }
 
@@ -3721,7 +3686,9 @@ mod http_tests {
             403
         );
         let enable = b"POST /api/panel/keendns HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nOrigin: http://127.0.0.1:8090\r\nContent-Type: application/json\r\n\r\n{\"host\":\"r2o.home.keenetic.pro\",\"password\":\"long-password-129\"}";
-        assert_eq!(handle_request(&config, enable).status, 200);
+        assert_eq!(handle_request(&config, enable).status, 403);
+        // Existing deployments retain their HTTPS-only password and session contract.
+        remote_access::legacy_fixture(&config);
         let record = fs::read_to_string(root.join("state/panel-keendns.json")).unwrap();
         assert!(!record.contains("long-password-129"));
         assert_eq!(handle_request(&config, remote).status, 403);
@@ -4405,6 +4372,8 @@ pub fn parse_config(
         "PROBE_MARK",
         "MEASURE_MARK",
         "ONLY_MARK",
+        "KEENETIC_POLICY_MODE",
+        "KEENETIC_POLICY",
         "FLOWS",
         "STATS_SEC",
         "HEAL_EVERY",
@@ -4450,6 +4419,8 @@ pub fn parse_config(
         "D2K_PPE_DEOFFLOAD",
     ];
     let ignored = [
+        "KEENETIC_POLICY_MODE",
+        "KEENETIC_POLICY",
         "CONTROL_SOCKET",
         "DECOY_SNI",
         "FLOWS",

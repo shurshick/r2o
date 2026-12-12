@@ -8,6 +8,10 @@ set -a
 [ ! -r "$CONF" ] || . "$CONF"
 set +a
 export R2O_DIR="$ROOT"
+if [ "${1:-}" = policies ] && [ -z "${R2O_POLICY_HELPER:-}" ]; then
+    R2O_POLICY_HELPER=$(dirname -- "$0")/r2o-policy-mark.sh
+    export R2O_POLICY_HELPER
+fi
 
 if [ -n "${R2O_DATAPATH_BIN:-}" ]; then
     exec "$R2O_DATAPATH_BIN" --platform "$@"

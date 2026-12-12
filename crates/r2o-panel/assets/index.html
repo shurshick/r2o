@@ -115,9 +115,9 @@
           <span class="nav-label"><span class="nav-full">Обновления</span><span class="nav-short">Обновл.</span></span>
           <b id="nav-updates"></b>
         </a>
-        <a href="#diagnostics" data-nav="diagnostics" title="Диагностика">
+        <a href="#diagnostics" data-nav="diagnostics" title="Система">
           <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-diagnostics"></use></svg>
-          <span class="nav-label"><span class="nav-full">Диагностика</span><span class="nav-short">Диагн.</span></span>
+          <span class="nav-label"><span class="nav-full">Система</span><span class="nav-short">Система</span></span>
         </a>
       </div>
     </nav>
@@ -531,8 +531,8 @@
         </div>
       </section>
 
-      <section class="sheet" id="diagnostics" data-screen="diagnostics" data-title="Диагностика" data-kicker="Система" aria-labelledby="diagnostics-title">
-        <h2 class="visually-hidden" id="diagnostics-title" tabindex="-1">Диагностика</h2>
+      <section class="sheet" id="diagnostics" data-screen="diagnostics" data-title="Система" data-kicker="Управление" aria-labelledby="diagnostics-title">
+        <h2 class="visually-hidden" id="diagnostics-title" tabindex="-1">Система</h2>
         <section class="diag-history" aria-labelledby="diagnostic-history-title">
           <header class="diag-collector">
             <div class="diag-history-head">
@@ -732,6 +732,32 @@
           </div>
         </section>
 
+        <details class="diag-more diag-engine-details panel-disclosure">
+          <summary>Движок и конфигурация</summary>
+          <div class="screen-head-meta" id="diagnostics-meta"></div>
+          <div id="diagnostics-body"></div>
+        </details>
+        <h3 class="sys-group">Сеть и модули</h3>
+        <section class="diag-history sys-policy" id="system-policies" aria-labelledby="policy-title" hidden>
+          <div class="diag-collector">
+            <div>
+              <h3 id="policy-title">Политики Keenetic</h3>
+              <p class="diag-history-note">Выберите, для каких устройств и сегментов работает R2O. Подключениями и маршрутами управляет KeeneticOS.</p>
+            </div>
+            <button type="button" class="btn" id="policy-refresh">Обновить список</button>
+            <fieldset id="policy-fields" disabled>
+              <legend class="visually-hidden">Применять R2O</legend>
+              <select id="policy-mode" class="panel-select" aria-label="Применять R2O" data-native-select>
+                <option value="all">Штатный режим</option>
+                <option value="include">Только выбранные</option>
+                <option value="exclude">Кроме выбранных</option>
+              </select>
+              <div id="policy-list" hidden></div>
+              <button type="button" class="btn" id="policy-save" data-variant="primary">Применить</button>
+            </fieldset>
+            <p class="diag-history-note" id="policy-note" role="status"></p>
+          </div>
+        </section>
         <section class="diag-history warp-package" aria-labelledby="warp-package-title">
           <div class="diag-collector">
             <div class="diag-history-head">
@@ -749,25 +775,19 @@
             </div>
           </div>
         </section>
-        <section class="diag-history" id="keendns-settings" aria-labelledby="keendns-settings-title" hidden>
+        <section class="diag-history sys-danger" id="system-access" aria-labelledby="access-title" hidden>
           <div class="diag-collector">
-            <div class="diag-history-head">
-              <div>
-                <h3 id="keendns-settings-title">Удалённый доступ</h3>
-                <p class="diag-history-note" id="keendns-status" role="status"></p>
-                <a id="keendns-link" hidden>Открыть панель через KeenDNS</a>
-              </div>
+            <div>
+              <h3 id="access-title">Опасные настройки</h3>
+              <label for="access-switch">Удалённый доступ к панели</label>
+              <p class="diag-history-note">Вход по ключу из доверенных сетей через SSTP, WireGuard, OpenVPN или другой защищённый канал.</p>
             </div>
-            <div class="diag-history-actions">
-              <button class="btn" id="keendns-open" type="button" aria-haspopup="dialog">Настроить KeenDNS</button>
-            </div>
+            <input id="access-switch" class="tg-mode-switch" type="checkbox" role="switch" aria-haspopup="dialog" disabled>
+            <p class="diag-history-note" id="access-state" role="status"></p>
+            <button type="button" class="btn" id="legacy-off" hidden>Отключить старый доступ KeenDNS</button>
           </div>
         </section>
-        <details class="diag-more diag-engine-details panel-disclosure">
-          <summary>Движок и конфигурация</summary>
-          <div class="screen-head-meta" id="diagnostics-meta"></div>
-          <div id="diagnostics-body"></div>
-        </details>
+
       </section>
 
       <footer class="foot">
@@ -802,21 +822,25 @@
   </div>
 </dialog>
 
-<dialog class="tg-worker-dialog tg-proxy-dialog" id="keendns-dialog" aria-labelledby="keendns-dialog-title">
-  <h2 id="keendns-dialog-title">Доступ через KeenDNS</h2>
-  <form class="keendns-form" id="keendns-form">
-    <label for="keendns-host">Домен HTTPS-приложения KeenDNS</label>
-    <input id="keendns-host" type="text" placeholder="r2o.example.keenetic.pro" required maxlength="253" autocomplete="off" autocapitalize="none" spellcheck="false">
-    <label for="keendns-password">Пароль панели</label>
-    <input id="keendns-password" type="password" required minlength="12" maxlength="128" autocomplete="new-password" aria-describedby="keendns-password-note">
-    <p id="keendns-password-note">Не менее 12 символов.</p>
-    <p id="keendns-message" role="status" aria-live="polite"></p>
+<dialog class="tg-worker-dialog sys-danger" id="access-dialog" aria-labelledby="access-heading" aria-describedby="access-warning">
+  <h2 id="access-heading">Разрешить удалённое управление?</h2>
+  <form id="access-form">
+    <p id="access-warning" class="tg-worker-intro">Владелец ключа из разрешённой сети сможет менять настройки и запускать обновления. HTTP не шифрует ключ. Подключайтесь через защищённый туннель. Не публикуйте порт в интернете.</p>
+    <label class="tg-worker-field" for="access-networks">IP или подсети клиентов VPN, по одному на строку
+      <textarea id="access-networks" rows="3" placeholder="10.8.0.2&#10;fd42:abcd::/64" spellcheck="false" maxlength="2048" required></textarea>
+    </label>
+    <label class="risk-check"><input type="checkbox" id="access-risk" required>Я понимаю риски и принимаю ответственность за удалённый доступ к роутеру.</label>
+    <p id="access-error" role="alert"></p>
     <div class="tg-worker-footer">
-      <button class="btn" data-variant="primary" id="keendns-save" type="submit">Включить с паролем</button>
-      <button class="btn" id="keendns-disable" type="button" hidden>Отключить</button>
-      <button class="btn" id="keendns-close" type="button">Закрыть</button>
+      <button class="btn" type="button" id="access-cancel">Отмена</button>
+      <button class="btn" type="submit" id="access-confirm" data-variant="danger" disabled>Включить доступ</button>
     </div>
   </form>
+  <div id="access-result" hidden>
+    <p class="tg-worker-intro">Сохраните ключ для входа. Он показывается один раз. Чтобы заменить ключ, выключите доступ и включите его заново.</p>
+    <label class="tg-worker-field">Ключ доступа<input id="access-key" readonly autocomplete="off"></label>
+    <button class="btn" type="button" id="access-close">Готово</button>
+  </div>
 </dialog>
 
 <dialog class="ask" id="ask" aria-labelledby="ask-title" aria-describedby="ask-text">

@@ -1,67 +1,64 @@
 #!/bin/sh
-# Извлечение метки политики Keenetic из `ndmc show ip policy`.
-# Идентификатор политики Keenetic имеет приоритет над уникальным описанием.
-
-r2o_keenetic_policy_mark() {
-    policy=$1
-    command -v ndmc >/dev/null 2>&1 || return 0
-    # Повторные старты и watchdog не должны открывать сессию NDM каждый раз.
-    # Кеш принадлежит каталогу run с правами 0700; TTL ограничивает устаревание
-    # после смены политики или перезагрузки.
-    cache_dir=${R2O_RUN_DIR:-}
-    cache_file=
-    if [ -n "$cache_dir" ] && [ -d "$cache_dir" ]; then
-        cache_file=$cache_dir/keenetic-policy.mark
-    fi
-    now=$(date +%s 2>/dev/null) || now=
+# Одна таблица для всех политик. Сохраняем ID отдельно от описания с пробелами.
+# Снимок живёт только в закрытом рабочем каталоге, никогда не исполняется как shell.
+r2o_keenetic_policy_list() (
+    command -v ndmc >/dev/null 2>&1 || exit 1
+    dir=${R2O_RUNTIME_DIR:-${R2O_RUN_DIR:-}}
+    cache=$dir/keenetic-policies.tsv
+    now=$(date +%s) || exit 1
     ttl=${R2O_KEENETIC_POLICY_TTL:-60}
     case "$ttl" in ''|*[!0-9]*) ttl=60 ;; esac
-    if [ -n "$cache_file" ] && [ -n "$now" ] && [ -r "$cache_file" ]; then
-        cached_policy=
-        cached_at=
-        cached_mark=
-        { read -r cached_policy cached_at cached_mark; } <"$cache_file" 2>/dev/null || true
-        case "$cached_at" in ''|*[!0-9]*) cached_at=0 ;; esac
-        if [ "$cached_policy" = "$policy" ] && [ "$ttl" -gt 0 ] &&
-            [ "$now" -ge "$cached_at" ] && [ $((now - cached_at)) -lt "$ttl" ]; then
-            printf '%s\n' "$cached_mark"
-            return 0
+    if [ -n "$dir" ] && [ ! -L "$dir" ] && [ ! -L "$cache" ] && [ -f "$cache" ] && [ "$ttl" -gt 0 ]; then
+        IFS= read -r at <"$cache" || at=
+        case "$at" in ''|*[!0-9]*) at=0 ;; esac
+        if [ "$now" -ge "$at" ] && [ $((now-at)) -lt "$ttl" ]; then
+            tail -n +2 "$cache"
+            exit $?
         fi
     fi
-    if [ "${R2O_NDM_TRACE:-}" = 1 ]; then
-        echo "r2o-ndmc: show ip policy" >&2
-    fi
-    policy_list=$(ndmc -c "show ip policy" 2>/dev/null) || return 0
-    mark=$(printf '%s\n' "$policy_list" | tr -d '\033' | awk -v want="$policy" '
+    [ "${R2O_NDM_TRACE:-}" != 1 ] || echo 'r2o-ndmc: show ip policy' >&2
+    raw=$(unset LD_PRELOAD LD_LIBRARY_PATH; ndmc -c "show ip policy" 2>/dev/null) || exit 1
+    rows=$(printf '%s\n' "$raw" | awk '
+        {gsub(/\033\[[0-9;]*m|\r/,"")}
         /policy, name = / {
-            line = $0; sub(/.*policy, name = /, "", line)
-            name = line; sub(/,.*/, "", name)
-            sub(/:[[:space:]]*$/, "", name); sub(/[[:space:]]+$/, "", name)
-            desc = ""
-            if (line ~ /description = /) {
-                desc = line; sub(/.*description = /, "", desc)
-                sub(/:[[:space:]]*$/, "", desc); sub(/[[:space:]]+$/, "", desc)
+            if (id != "") exit 1
+            sub(/^.*policy, name = /,"")
+            sub(/:[[:space:]]*$/,"")
+            id=$0; sub(/,.*/,"",id); sub(/[[:space:]]+$/,"",id)
+            desc=""
+            if (sub(/^[^,]*,[[:space:]]*description = /,"")) {
+                desc=$0; gsub(/[[:cntrl:]]/," ",desc)
             }
-            exact = (name == want)
-            bydesc = (desc == want)
+            if (id !~ /^[A-Za-z0-9_.-]+$/) exit 1
             next
         }
-        /^[[:space:]]*mark:/ {
-            if (exact) { id_count++; id_mark=$2 }
-            if (bydesc) { desc_count++; desc_mark=$2 }
-            exact=0; bydesc=0
+        id != "" && /^[[:space:]]*mark:/ {
+            mark=$2; sub(/^0[xX]/,"",mark)
+            if (mark !~ /^[[:xdigit:]]+$/ || length(mark)>8) exit 1
+            printf "%s\t%s\t%s\n",id,mark,desc
+            seen=1; id=""
         }
-        END {
-            if (id_count == 1) print id_mark
-            else if (id_count == 0 && desc_count == 1) print desc_mark
-        }')
-    if [ -n "$cache_file" ] && [ -n "$now" ]; then
-        cache_tmp=$cache_file.$$
-        if (umask 077; printf '%s %s %s\n' "$policy" "$now" "$mark" >"$cache_tmp") 2>/dev/null; then
-            mv -f "$cache_tmp" "$cache_file" 2>/dev/null || rm -f "$cache_tmp"
-        else
-            rm -f "$cache_tmp"
+        NF {nonempty=1}
+        END {if (id != "" || (nonempty && !seen)) exit 1}') || exit 1
+    if [ -n "$dir" ] && [ ! -L "$dir" ] && [ -d "$dir" ] && [ "$ttl" -gt 0 ]; then
+        umask 077
+        if printf '%s\n%s\n' "$now" "$rows" >"$cache.$$"; then
+            mv -f "$cache.$$" "$cache" || rm -f "$cache.$$"
         fi
     fi
-    printf '%s\n' "$mark"
+    printf '%s\n' "$rows"
+)
+
+# Совместимость с адаптерами, запрашивающими одну метку.
+r2o_keenetic_policy_mark() {
+    r2o_keenetic_policy_list | awk -F '\t' -v want="$1" '
+        $1==want {ids++; idmark=$2}
+        $3==want {names++; namedmark=$2}
+        END {if (ids==1) print idmark; else if (!ids && names==1) print namedmark}'
 }
+
+if [ "${1:-}" = --policy-snapshot ]; then
+    # У монитора маршрутов есть общий кеш для IPv4 и IPv6. Для ручного
+    # обновления из панели всегда читаем текущий снимок, без второго TTL.
+    R2O_KEENETIC_POLICY_TTL=0 r2o_keenetic_policy_list
+fi
