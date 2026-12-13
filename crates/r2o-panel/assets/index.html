@@ -804,13 +804,22 @@
         <section class="diag-history sys-danger" id="system-access" aria-labelledby="access-title" hidden>
           <div class="diag-collector">
             <div>
-              <h3 id="access-title">Опасные настройки</h3>
-              <label for="access-switch">Удалённый доступ к панели</label>
+              <h3 id="access-title">Удалённый доступ</h3>
+              <label for="access-switch">Только разрешённые IP и подсети</label>
               <p class="diag-history-note">Вход по ключу из доверенных сетей через SSTP, WireGuard, OpenVPN или другой защищённый канал.</p>
             </div>
             <input id="access-switch" class="tg-mode-switch" type="checkbox" role="switch" aria-haspopup="dialog" disabled>
             <p class="diag-history-note" id="access-state" role="status"></p>
             <button type="button" class="btn" id="legacy-off" hidden>Отключить старый доступ KeenDNS</button>
+          </div>
+          <div class="diag-collector sys-critical" role="group" aria-labelledby="external-title">
+            <div>
+              <h3 id="external-title">Критически опасные настройки</h3>
+              <label for="external-switch">Разрешить подключения из любых сетей</label>
+              <p class="diag-history-note">Для Cloudflare Tunnel, других обратных прокси и прямых подключений. Ключ R2O потребуется даже в локальной сети. Порты WAN останутся без изменений.</p>
+            </div>
+            <input id="external-switch" class="tg-mode-switch" type="checkbox" role="switch" aria-haspopup="dialog" aria-describedby="external-state" disabled>
+            <p class="diag-history-note" id="external-state" role="status"></p>
           </div>
         </section>
 
@@ -863,6 +872,23 @@
     <div class="tg-worker-footer">
       <button class="btn" type="button" id="rci-cancel">Отмена</button>
       <button class="btn" type="submit" id="rci-submit" data-variant="primary">Сохранить</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="tg-worker-dialog sys-danger sys-critical" id="external-dialog" aria-labelledby="external-heading" aria-describedby="external-warning">
+  <h2 id="external-heading">Разрешить вход из любых сетей?</h2>
+  <form id="external-form" autocomplete="off">
+    <p id="external-warning" class="tg-worker-intro"><strong>ВНИМАНИЕ!</strong> Панель управления может стать доступной из интернета. Несанкционированный доступ может привести к изменению настроек и нарушению работы оборудования.</p>
+    <p class="tg-worker-intro">Сохраните новый ключ R2O. Он потребуется и дома. Используйте HTTPS или защищённый туннель. HTTP передаёт ключ открытым текстом.</p>
+    <label class="risk-check" for="external-risk"><input type="checkbox" id="external-risk" required>Я принимаю все риски и ответственность за безопасность подключения.</label>
+    <label class="tg-worker-field" for="external-word">Введите слово ПОДТВЕРЖДАЮ
+      <input id="external-word" type="text" required autocomplete="off" spellcheck="false" autocapitalize="characters" aria-describedby="external-error">
+    </label>
+    <p id="external-error" role="alert"></p>
+    <div class="tg-worker-footer">
+      <button class="btn" type="button" id="external-cancel" autofocus>Отмена</button>
+      <button class="btn" type="submit" id="external-confirm" data-variant="danger" disabled>Разрешить вход</button>
     </div>
   </form>
 </dialog>

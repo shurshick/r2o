@@ -1314,6 +1314,7 @@ esac
   assert.equal(await evaluate("document.querySelector('#access-confirm').disabled"), true);
   await evaluate("document.querySelector('#access-risk').click(); document.querySelector('#access-confirm').click()");
   await waitFor(() => evaluate("document.querySelector('#access-key').value.length === 48 && document.querySelector('#access-switch').checked"), "ключ для сети VPN");
+  assert.equal(await evaluate("document.querySelector('#external-switch').disabled"), true, "нельзя случайно заменить список VPN");
   await evaluate("document.querySelector('#access-close').click()");
   await waitFor(() => evaluate("!document.querySelector('#access-key').value"), "ключ удалён из формы");
   await evaluate("document.querySelector('#access-switch').click()");
@@ -2348,6 +2349,41 @@ esac
   await evaluate("document.querySelector('#supporter-gallery .supporter-back').click()");
   await waitFor(() => evaluate("!document.querySelector('#supporter-gallery')"), "мобильная кнопка возвращает в панель");
   assert.equal(await evaluate("document.activeElement.matches('.mast-brand')"), true, "фокус возвращается на мобильный логотип");
+  // Check a separate opt-in and a full page reload with the key required even on loopback.
+  await call("Emulation.setDeviceMetricsOverride", { width: 320, height: 640, deviceScaleFactor: 1, mobile: true });
+  await evaluate("location.hash = '#diagnostics'");
+  const anySwitch = "document.querySelector('#external-switch')";
+  await waitFor(() => evaluate(`${anySwitch}?.offsetWidth && !${anySwitch}.disabled`), "доступ из любых сетей");
+  assert.equal(await evaluate(`${anySwitch}.checked`), false);
+  await evaluate(`${anySwitch}.click()`);
+  const critical = "document.querySelector('#external-dialog')";
+  assert.equal(await evaluate(`${critical}.open && !document.querySelector('#access-dialog').open`), true);
+  assert.equal(await evaluate(`[${critical},document.querySelector('#system-access')].every(e => e.scrollWidth <= e.clientWidth)`), true);
+  const typeWord = word => evaluate(`(() => {
+    const field = document.querySelector('#external-word');
+    field.value = ${JSON.stringify(word)};
+    field.dispatchEvent(new Event('input'));
+    return document.querySelector('#external-confirm').disabled;
+  })()`);
+  assert.equal(await typeWord("ПОДТВЕРЖДАЮ"), true, "нужна отметка о рисках");
+  await press("Escape", 27);
+  await waitFor(() => evaluate(`!${critical}.open && !${anySwitch}.checked`), "отмена критического режима");
+  await evaluate(`${anySwitch}.click(); document.querySelector('#external-risk').click()`);
+  assert.equal(await typeWord("подтверждаю"), true);
+  assert.equal(await typeWord("ПОДТВЕРЖДАЮ"), false);
+  await evaluate("document.querySelector('#external-confirm').click()");
+  const anyKey = await waitFor(() => evaluate("document.querySelector('#access-key').value"), "ключ для внешнего доступа");
+  assert.equal(anyKey.length, 48);
+  assert.equal(fs.readFileSync(path.join(managerRoot, "state/panel-access.json"), "utf8").includes(anyKey), false);
+  await evaluate("document.querySelector('#access-close').click()");
+  await waitFor(() => evaluate("document.querySelector('#keendns-login-password')?.offsetWidth").catch(() => false), "вход по ключу");
+  await evaluate(`document.querySelector('#keendns-login-password').value = ${JSON.stringify(anyKey)};
+    document.querySelector('#keendns-login-form button').click()`);
+  await waitFor(() => evaluate(`${anySwitch}?.checked && !${anySwitch}.disabled`).catch(() => false), "локальный вход с ключом");
+  assert.equal(await evaluate("document.querySelector('#access-switch').disabled"), true);
+  await evaluate(`${anySwitch}.click()`);
+  await waitFor(() => evaluate(`!${anySwitch}.checked && !${anySwitch}.disabled`), "отключение внешнего доступа");
+  assert.equal(fs.readFileSync(path.join(managerRoot, "state/panel-access.json"), "utf8"), "null");
   assert.deepEqual(runtimeErrors, [], `ошибки JavaScript в браузере: ${runtimeErrors.join("; ")}`);
   console.log("Проверка Chrome-панели R2O: ПРОЙДЕНА");
 }

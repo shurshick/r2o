@@ -293,7 +293,7 @@ struct Request<'a> {
     query_present: bool,
     headers: Vec<(&'a str, &'a str)>,
     body: &'a [u8],
-    keendns_proxy: bool,
+    https_proxy: bool,
     remote: bool,
 }
 
@@ -336,7 +336,7 @@ impl<'a> Request<'a> {
             query_present,
             headers,
             body: &raw[end + 4..],
-            keendns_proxy: false,
+            https_proxy: false,
             remote: false,
         })
     }
@@ -2397,7 +2397,7 @@ fn same_origin(request: &Request<'_>) -> bool {
     ) else {
         return false;
     };
-    if request.keendns_proxy {
+    if request.https_proxy {
         return request
             .header("Sec-Fetch-Site")
             .is_none_or(|site| site == "same-origin")

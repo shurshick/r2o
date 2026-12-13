@@ -24,7 +24,7 @@ const MAX_AGE: u64 = 8 * 60 * 60;
 const MAX_SESSIONS: usize = 8;
 pub(super) const MAX_BODY: usize = 4096;
 const VPN_COOKIE: &str = "r2o-vpn";
-const VPN_SETTINGS: &str = "/api/panel/access";
+const KEY_SETTINGS: &str = "/api/panel/access";
 #[cfg(feature = "keendns")]
 const ITERATIONS: u32 = 600_000;
 
@@ -49,6 +49,7 @@ struct Session {
     token: [u8; 32],
     salt: [u8; 16],
     peer: Option<IpAddr>,
+    host: String,
     expires: Instant,
 }
 
@@ -137,6 +138,40 @@ fn valid_host(host: &str) -> bool {
     r2o_core::telegram_cf::valid_proxy_domain(host)
 }
 
+fn valid_authority(host: &str) -> bool {
+    if host.len() > 259 {
+        return false;
+    }
+    if host
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|a| a.port() != 0)
+    {
+        return true;
+    }
+    if let Some(ip) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return ip.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let name = match host.split_once(':') {
+        Some((name, port))
+            if port.parse::<u16>().is_ok_and(|n| n != 0)
+                && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            name
+        }
+        Some(_) => return false,
+        None => host,
+    };
+    valid_host(name)
+        || (name.len() <= 63
+            && !name.starts_with('-')
+            && !name.ends_with('-')
+            && name.bytes().any(|b| b.is_ascii_alphabetic())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
 fn private(response: Response) -> Response {
     let mut response = response;
     response
@@ -157,7 +192,7 @@ pub(super) fn route(
     if let Some(response) = restrict(config, &mut request, stream) {
         return response;
     }
-    let proxied = request.keendns_proxy || request.remote;
+    let proxied = request.https_proxy || request.remote;
     let response = route_request(config, request, stream);
     if proxied { private(response) } else { response }
 }
@@ -181,78 +216,109 @@ fn restrict(
         "X-Forwarded-Host",
         "X-Forwarded-Proto",
         "X-Real-IP",
+        "CF-Connecting-IP",
+        "CF-Access-Jwt-Assertion",
+        "CF-Visitor",
     ]
     .iter()
     .any(|name| request.header(name).is_some());
-    let proxied = local_proxy
-        && (proxy_header || (dns_host.is_some() && !warp::panel_host(config, request, stream)));
-    let access = if config.keenetic && (proxied || dns_host.is_some()) {
-        match Access::load(config) {
-            Ok(access) => access,
-            Err(_) => return Some(error(503, "Настройки доступа KeenDNS недоступны")),
-        }
-    } else {
-        None
+    let setup = matches!(request.path, SETTINGS | KEY_SETTINGS | RCI_TOKEN);
+    let public_host = dns_host.is_some() && !warp::panel_host(config, request, stream);
+    let access = match record(&access_path(config)) {
+        Ok(value) => value,
+        Err(_) => return Some(denied()),
     };
-    let exact = access.as_ref().is_some_and(|access| {
-        host.is_some_and(|host| {
-            host.strip_suffix(":443")
-                .unwrap_or(host)
-                .eq_ignore_ascii_case(&access.host)
-        })
-    });
-    let setup = matches!(request.path, SETTINGS | VPN_SETTINGS | RCI_TOKEN);
-    if exact || proxied {
-        let Some(password) = access
-            .as_ref()
-            .filter(|_| exact && local_proxy && !setup)
-            .and_then(|access| access.password.as_ref())
-        else {
-            return Some(denied());
+    let any = match access.as_ref() {
+        None => false,
+        Some(v) if v.get("any_network").is_none() && v["networks"].is_string() => false,
+        Some(v) if v["any_network"] == true && v.get("networks").is_none() => true,
+        Some(_) => return Some(denied()),
+    };
+    // Headers can require stronger checks, never prove the client's network.
+    let proxied = proxy_header || public_host && (stream.is_some() || any);
+    if !any && (proxied || config.keenetic && dns_host.is_some()) {
+        let legacy = if config.keenetic {
+            match Access::load(config) {
+                Ok(access) => access,
+                Err(_) => return Some(error(503, "Настройки доступа KeenDNS недоступны")),
+            }
+        } else {
+            None
         };
-        request.keendns_proxy = true;
-        return require_login(config, request, password, None);
+        let exact = legacy.as_ref().is_some_and(|access| {
+            host.is_some_and(|host| {
+                host.strip_suffix(":443")
+                    .unwrap_or(host)
+                    .eq_ignore_ascii_case(&access.host)
+            })
+        });
+        if exact || proxied {
+            let Some(password) = legacy
+                .as_ref()
+                .filter(|_| exact && local_proxy && !setup)
+                .and_then(|a| a.password.as_ref())
+            else {
+                return Some(denied());
+            };
+            request.https_proxy = true;
+            return require_login(config, request, password, None);
+        }
     }
-    // Never use forwarding headers to establish the client's network.
-    if proxy_header {
+
+    // Decide whether management is local before granting any authenticated
+    // request permission to use a different Host (NAT or a TLS terminator).
+    if setup
+        && (proxied
+            || !config.control_enabled
+            || local_proxy && config.keenetic
+            || !warp::panel_host(config, request, stream))
+    {
         return Some(denied());
     }
-    if let Some(stream) = stream {
-        let (Ok(peer), Ok(local)) = (stream.peer_addr(), stream.local_addr()) else {
+    let mut peer = None;
+    if !proxied && let Some(stream) = stream {
+        let (Ok(client), Ok(local)) = (stream.peer_addr(), stream.local_addr()) else {
             return Some(denied());
         };
-        let (ip, local) = (peer.ip().to_canonical(), local.ip().to_canonical());
-        if !local_proxy && !same_lan(config, ip, local) {
+        let (ip, local) = (client.ip().to_canonical(), local.ip().to_canonical());
+        peer = Some(ip);
+        if (!any || setup) && !local_proxy && !same_lan(config, ip, local, access.as_ref()) {
             if setup || !warp::panel_host(config, request, Some(stream)) || !private_ip(local) {
                 return Some(denied());
             }
-            let Some(password) = remote_key(config, ip) else {
+            let Some(password) = remote_key(access.as_ref(), ip) else {
                 return Some(denied());
             };
             request.remote = true;
-            return require_login(config, request, &password, Some(ip));
+            return require_login(config, request, &password, peer);
         }
     }
-    if setup {
-        if !config.control_enabled
-            || !warp::panel_host(config, request, stream)
-            || (local_proxy && config.keenetic)
+    // A proxy can be a LAN peer, even with no forwarding headers. Require
+    // the key on every connection in this mode, including local management.
+    if any {
+        if !host.is_some_and(valid_authority)
+            || (proxy_header && request.unique_header("X-Forwarded-Proto") != Some("https"))
         {
             return Some(denied());
         }
+        let Some(password) = access.as_ref().and_then(key_from_record) else {
+            return Some(denied());
+        };
+        request.https_proxy = proxied;
+        request.remote = true;
+        let reply = require_login(config, request, &password, peer);
+        if reply.is_some() || !setup {
+            return reply;
+        }
+    }
+    if setup {
         if request.path == RCI_TOKEN {
             #[cfg(all(unix, feature = "keenetic"))]
             return Some(rci_settings(config, request));
             #[cfg(not(all(unix, feature = "keenetic")))]
             return Some(text_response(404, "not found\n"));
         }
-        return Some(settings(
-            config,
-            request,
-            stream
-                .and_then(|s| s.peer_addr().ok())
-                .map(|p| p.ip().to_canonical()),
-        ));
+        return Some(settings(config, request, peer));
     }
     None
 }
@@ -267,7 +333,9 @@ fn require_login(
     password: &Password,
     peer: Option<IpAddr>,
 ) -> Option<Response> {
-    if request.path == LOGIN || (peer.is_none() && request.path == "/api/panel/keendns/login") {
+    if request.path == LOGIN
+        || (!request.remote && peer.is_none() && request.path == "/api/panel/keendns/login")
+    {
         return Some(login(config, request, password, peer));
     }
     if authenticated(config, request, password, peer) {
@@ -369,7 +437,7 @@ fn lan_mask(_: IpAddr, _: IpAddr) -> Option<u128> {
     None
 }
 
-fn same_lan(config: &Config, ip: IpAddr, local: IpAddr) -> bool {
+fn same_lan(config: &Config, ip: IpAddr, local: IpAddr, access: Option<&Value>) -> bool {
     if !private_ip(local) || !private_ip(ip) || local.is_ipv4() != ip.is_ipv4() {
         return false;
     }
@@ -383,7 +451,7 @@ fn same_lan(config: &Config, ip: IpAddr, local: IpAddr) -> bool {
     }
     // A configured client always needs its key, even within the LAN prefix.
     if lan_mask(local, ip).is_some_and(|mask| (bits(local) ^ bits(ip)) & mask == 0)
-        && remote_key(config, ip).is_none()
+        && remote_key(access, ip).is_none()
     {
         sessions.lan = Some((local, ip, now + Duration::from_secs(5)));
         return true;
@@ -420,15 +488,19 @@ fn allowed(text: &str) -> Option<Cidrs> {
     Cidrs::user(text).ok().filter(|c| !c.is_empty())
 }
 
-fn vpn_path(config: &Config) -> PathBuf {
+fn access_path(config: &Config) -> PathBuf {
     config.manager_root.join("state/panel-access.json")
 }
 
-fn remote_key(config: &Config, ip: IpAddr) -> Option<Password> {
-    let value = record(&vpn_path(config)).ok()??;
+fn remote_key(access: Option<&Value>, ip: IpAddr) -> Option<Password> {
+    let value = access?;
     if !allowed(value["networks"].as_str()?)?.contains(ip) {
         return None;
     }
+    key_from_record(value)
+}
+
+fn key_from_record(value: &Value) -> Option<Password> {
     let mut digest = [0; 32];
     hex::decode_to_slice(value["digest"].as_str()?, &mut digest).ok()?;
     Some(Password {
@@ -522,10 +594,10 @@ fn settings(config: &Config, request: &Request<'_>, admin: Option<IpAddr>) -> Re
                 Err(_) => denied(),
             };
         }
-        return match record(&vpn_path(config)) {
+        return match record(&access_path(config)) {
             Ok(data) => private(json_response(
                 200,
-                &json!({"enabled":data.is_some(),"networks":data.as_ref().and_then(|v|v["networks"].as_str()),"keenetic":config.keenetic}),
+                &json!({"enabled":data.is_some(),"any_network":data.as_ref().is_some_and(|v|v["any_network"] == true),"networks":data.as_ref().and_then(|v|v["networks"].as_str()),"keenetic":config.keenetic}),
             )),
             Err(_) => error(500, "Не удалось прочитать параметры доступа"),
         };
@@ -551,7 +623,7 @@ fn settings(config: &Config, request: &Request<'_>, admin: Option<IpAddr>) -> Re
                 None => Ok(()),
             })
         } else {
-            r2o_write_config_atomically(&vpn_path(config), b"null", None, "disable")
+            r2o_write_config_atomically(&access_path(config), b"null", None, "disable")
         };
         if result.is_err() {
             return error(500, "Не удалось выключить доступ");
@@ -559,31 +631,49 @@ fn settings(config: &Config, request: &Request<'_>, admin: Option<IpAddr>) -> Re
         *sessions = Sessions::default();
         return private(json_response(200, &json!({"enabled":false})));
     }
-    if legacy || input.get("accept_risk") != Some(&Value::Bool(true)) || input.len() != 2 {
+    if legacy || input.get("accept_risk") != Some(&Value::Bool(true)) {
         return denied();
     }
-    let Some(networks) = input
-        .get("networks")
-        .and_then(Value::as_str)
-        .filter(|s| allowed(s).is_some())
-    else {
-        return error(
-            400,
-            "Укажите частные IPv4, IPv6 ULA или подсети VPN по одной на строку",
-        );
+    let any = match input.get("any_network") {
+        Some(Value::Bool(true))
+            if input.len() == 3
+                && input.get("confirm").and_then(Value::as_str) == Some("ПОДТВЕРЖДАЮ") =>
+        {
+            true
+        }
+        None if input.len() == 2 => false,
+        _ => return denied(),
     };
-    if admin.is_some_and(|ip| allowed(networks).is_some_and(|ranges| ranges.contains(ip))) {
-        return error(400, "Исключите свой локальный адрес из списка клиентов VPN");
+    if !matches!(record(&access_path(config)), Ok(None)) {
+        return error(409, "Сначала выключите действующий режим доступа");
     }
+    let mut stored = if any {
+        json!({"any_network":true})
+    } else {
+        let Some(networks) = input
+            .get("networks")
+            .and_then(Value::as_str)
+            .filter(|s| allowed(s).is_some())
+        else {
+            return error(
+                400,
+                "Укажите частные IPv4, IPv6 ULA или подсети VPN по одной на строку",
+            );
+        };
+        if admin.is_some_and(|ip| allowed(networks).is_some_and(|ranges| ranges.contains(ip))) {
+            return error(400, "Исключите свой локальный адрес из списка клиентов VPN");
+        }
+        json!({"networks":networks})
+    };
     let Ok(bytes) = random::<24>() else {
         return error(500, "Не удалось создать ключ");
     };
     let key = hex::encode(bytes);
     let digest = hex::encode(Sha256::digest(key.as_bytes()));
-    let record = json!({"networks":networks,"digest":digest});
+    stored["digest"] = Value::String(digest);
     if r2o_write_config_atomically(
-        &vpn_path(config),
-        record.to_string().as_bytes(),
+        &access_path(config),
+        stored.to_string().as_bytes(),
         None,
         "access",
     )
@@ -594,7 +684,7 @@ fn settings(config: &Config, request: &Request<'_>, admin: Option<IpAddr>) -> Re
     *sessions = Sessions::default();
     private(json_response(
         200,
-        &json!({"enabled":true,"key":key,"networks":networks}),
+        &json!({"enabled":true,"key":key,"any_network":any,"networks":stored["networks"]}),
     ))
 }
 
@@ -649,13 +739,13 @@ fn login(
         return error(400, "Некорректный запрос входа");
     };
     let now = Instant::now();
-    let mut sessions = config.remote_sessions.lock().expect("сеансы KeenDNS");
+    let mut sessions = config.remote_sessions.lock().expect("сеансы панели");
     if sessions.next_attempt.is_some_and(|next| now < next) {
         return error(429, "Повторите попытку через несколько секунд").header("Retry-After", "3");
     }
     sessions.next_attempt = Some(now + Duration::from_secs(3));
     drop(sessions);
-    let verified = if peer.is_some() {
+    let verified = if request.remote || peer.is_some() {
         let hash: [u8; 32] = Sha256::digest(candidate.as_bytes()).into();
         bool::from(hash.ct_eq(&password.digest))
     } else {
@@ -670,12 +760,12 @@ fn login(
         }
     };
     if !verified {
-        return error(401, "Неверный пароль");
+        return error(401, "Неверный ключ или пароль");
     }
     let Ok(token) = random() else {
         return error(500, "Не удалось создать сеанс");
     };
-    let mut sessions = config.remote_sessions.lock().expect("сеансы KeenDNS");
+    let mut sessions = config.remote_sessions.lock().expect("сеансы панели");
     sessions.active.retain(|session| session.expires > now);
     if sessions.active.len() == MAX_SESSIONS {
         sessions.active.remove(0);
@@ -684,12 +774,13 @@ fn login(
         token,
         peer,
         salt: password.salt,
+        host: request.unique_header("Host").unwrap_or_default().into(),
         expires: now + Duration::from_secs(MAX_AGE),
     });
-    let (name, secure) = if peer.is_some() {
-        (VPN_COOKIE, "")
-    } else {
+    let (name, secure) = if request.https_proxy {
         (COOKIE, " Secure;")
+    } else {
+        (VPN_COOKIE, "")
     };
     private(json_response(200, &json!({"ok":true}))).header(
         "Set-Cookie",
@@ -706,7 +797,11 @@ fn authenticated(
     password: &Password,
     peer: Option<IpAddr>,
 ) -> bool {
-    let name = if peer.is_some() { VPN_COOKIE } else { COOKIE };
+    let name = if request.https_proxy {
+        COOKIE
+    } else {
+        VPN_COOKIE
+    };
     let Some(value) = request.unique_header("Cookie").and_then(|cookies| {
         cookies
             .split(';')
@@ -719,16 +814,20 @@ fn authenticated(
     if hex::decode_to_slice(value, &mut token).is_err() {
         return false;
     }
+    let Some(host) = request.unique_header("Host") else {
+        return false;
+    };
     let now = Instant::now();
     config
         .remote_sessions
         .lock()
-        .expect("сеансы KeenDNS")
+        .expect("сеансы панели")
         .active
         .iter()
         .any(|session| {
             session.expires > now
                 && session.peer == peer
+                && session.host.eq_ignore_ascii_case(host)
                 && session.salt == password.salt
                 && session.token.ct_eq(&token).into()
         })
@@ -766,13 +865,14 @@ fn vpn_key_and_cookie_are_scoped_to_the_allowed_peer() {
     std::fs::create_dir_all(config.manager_root.join("state")).unwrap();
     let peer = "10.2.0.1".parse().unwrap();
     let other = "10.2.0.2".parse().unwrap();
-    assert!(remote_key(&config, peer).is_none());
+    let saved = || record(&access_path(&config)).unwrap();
+    assert!(remote_key(saved().as_ref(), peer).is_none());
     let set=Request::parse(b"POST /api/panel/access HTTP/1.1\r\nHost: router\r\nOrigin: http://router\r\nContent-Type: application/json\r\n\r\n{\"networks\":\"10.2.0.0/24\\nfd42::1\",\"accept_risk\":true}").unwrap();
     assert_eq!(settings(&config, &set, Some(peer)).status, 400);
     let data: Value = serde_json::from_slice(&settings(&config, &set, None).body).unwrap();
-    let key = remote_key(&config, peer).unwrap();
-    assert!(remote_key(&config, "fd42::1".parse().unwrap()).is_some());
-    assert!(remote_key(&config, "10.2.1.1".parse().unwrap()).is_none());
+    let key = remote_key(saved().as_ref(), peer).unwrap();
+    assert!(remote_key(saved().as_ref(), "fd42::1".parse().unwrap()).is_some());
+    assert!(remote_key(saved().as_ref(), "10.2.1.1".parse().unwrap()).is_none());
     let get = Request::parse(b"GET /api/status HTTP/1.1\r\nHost: router\r\n\r\n").unwrap();
     assert_eq!(
         require_login(&config, &get, &key, Some(peer))
@@ -801,7 +901,8 @@ fn vpn_key_and_cookie_are_scoped_to_the_allowed_peer() {
     assert!(require_login(&config, &req, &key, Some(peer)).is_none());
     assert!(!authenticated(&config, &req, &key, Some(other)));
     assert!(!authenticated(&config, &req, &key, None));
-    settings(&config, &set, None);
+    let disable = Request::parse(b"POST /api/panel/access HTTP/1.1\r\nHost: router\r\nOrigin: http://router\r\nContent-Type: application/json\r\n\r\n{\"disable\":true}").unwrap();
+    assert_eq!(settings(&config, &disable, None).status, 200);
     assert!(!authenticated(&config, &req, &key, Some(peer)));
     std::fs::remove_dir_all(&config.manager_root).unwrap();
 }

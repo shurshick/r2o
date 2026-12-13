@@ -515,7 +515,7 @@ pub(super) fn panel_host(
     request: &Request<'_>,
     stream: Option<&TcpStream>,
 ) -> bool {
-    if request.keendns_proxy {
+    if request.https_proxy || request.remote {
         return true;
     }
     let Some(host) = request.unique_header("Host") else {

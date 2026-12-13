@@ -3,7 +3,7 @@ const password = document.getElementById("keendns-login-password");
 const message = document.getElementById("keendns-login-message");
 const submit = form.querySelector("button");
 
-if (location.protocol === "https:" || location.hostname.startsWith("[") || /^[0-9.]+$/.test(location.hostname)) {
+if (location.protocol === "https:" || location.hostname === "localhost" || location.hostname.startsWith("[") || /^[0-9.]+$/.test(location.hostname)) {
   submit.disabled = false;
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -11,13 +11,14 @@ if (location.protocol === "https:" || location.hostname.startsWith("[") || /^[0-
     message.textContent = "Проверяем доступ…";
     try {
       const response = await fetch("/api/panel/login", {
-        method: "POST",
+        method: "POST", cache: "no-store", redirect: "error",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ password: password.value })
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.message || "Не удалось войти");
-      location.replace("/");
+      password.value = "";
+      location.reload();
     } catch (error) {
       message.textContent = error.message || "Не удалось войти";
       password.focus();
@@ -26,5 +27,5 @@ if (location.protocol === "https:" || location.hostname.startsWith("[") || /^[0-
     }
   });
 } else {
-  message.textContent = "Откройте панель по HTTPS-адресу KeenDNS.";
+  message.textContent = "Откройте панель по HTTPS через защищённый прокси.";
 }

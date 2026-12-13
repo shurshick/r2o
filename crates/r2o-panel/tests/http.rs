@@ -2063,6 +2063,8 @@ fn remote_access_requires_explicit_consent_and_private_ranges() {
     let key = value["key"].as_str().unwrap();
     assert_eq!(key.len(), 48);
     assert!(!fs::read_to_string(&settings).unwrap().contains(key));
+    let replace = json!({"any_network":true,"confirm":"ПОДТВЕРЖДАЮ","accept_risk":true});
+    assert_eq!(proxy_post(&config, path, &replace.to_string()).status, 409);
     let state = handle_request(
         &config,
         b"GET /api/panel/access HTTP/1.1\r\nHost: router.local\r\n\r\n",
@@ -2073,4 +2075,190 @@ fn remote_access_requires_explicit_consent_and_private_ranges() {
     assert_eq!(handle_request(&config,b"GET /api/panel/access HTTP/1.1\r\nHost: router.local\r\nX-Forwarded-For: 192.168.1.1\r\n\r\n").status,403);
     assert_eq!(proxy_post(&config, path, r#"{"disable":true}"#).status, 200);
     assert_eq!(fs::read_to_string(settings).unwrap(), "null");
+}
+
+#[test]
+fn remote_any_network_requires_explicit_consent_key_and_matching_origin() {
+    let temp = TempDir::new();
+    let make_config = || {
+        let mut config = Config::default();
+        config.manager_root = temp.0.clone();
+        config.panel_listen = "router.local".into();
+        config.control_enabled = true;
+        config
+    };
+    fs::create_dir(temp.file("state")).unwrap();
+    let config = make_config();
+    let file = temp.file("state/panel-access.json");
+    let path = "/api/panel/access";
+    let word = "ПОДТВЕРЖДАЮ";
+    let enable = json!({"any_network":true,"confirm":word,"accept_risk":true}).to_string();
+    let forwarded = "X-Forwarded-Proto: https\r\nX-Forwarded-For: 127.0.0.1\r\n";
+    let cloudflare =
+        format!("{forwarded}CF-Connecting-IP: 192.0.2.1\r\nCF-Access-Jwt-Assertion: test\r\n");
+    let host = "panel.example.org:8443";
+    let get = |cfg: &Config, name: &str, path: &str, headers: &str| {
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {name}\r\n{headers}\r\n");
+        handle_request(cfg, req.as_bytes())
+    };
+    let post = |cfg: &Config, path: &str, origin: &str, headers: &str, body: &str| {
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n{headers}Content-Type: application/json\r\n\r\n{body}"
+        );
+        handle_request(cfg, req.as_bytes())
+    };
+    assert_eq!(get(&config, host, "/", &cloudflare).status, 403);
+    for invalid in [
+        json!({"any_network":true,"accept_risk":true}),
+        json!({"any_network":true,"confirm":word}),
+        json!({"any_network":true,"confirm":"подтверждаю","accept_risk":true}),
+        json!({"any_network":true,"confirm":word,"accept_risk":false}),
+        json!({"any_network":true,"confirm":word,"accept_risk":true,"networks":"10.2.0.1"}),
+    ] {
+        assert_eq!(proxy_post(&config, path, &invalid.to_string()).status, 403);
+    }
+    let origin = format!("https://{host}");
+    assert_eq!(
+        post(&config, path, &origin, &cloudflare, &enable).status,
+        403
+    );
+    assert!(!file.exists());
+    let saved = proxy_post(&config, path, &enable);
+    assert_eq!(saved.status, 200);
+    let response: Value = serde_json::from_slice(&saved.body).unwrap();
+    let key = response["key"].as_str().unwrap();
+    assert_eq!(key.len(), 48);
+    assert!(!fs::read_to_string(&file).unwrap().contains(key));
+    assert_eq!(
+        get(&config, "localhost:8443", "/api/status", forwarded).status,
+        401
+    );
+    let login = "/api/panel/login";
+    let body = json!({"password":key}).to_string();
+    // A restart reloads the mode, but never restores a session.
+    let config = make_config();
+    assert_eq!(get(&config, host, "/", &cloudflare).status, 200);
+    for name in ["router.local", "192.0.2.1:8090", "[2001:db8::1]:8090", host] {
+        assert_eq!(get(&config, name, "/api/status", "").status, 401);
+    }
+    assert_eq!(
+        get(&config, "router.local", "/api/status", &cloudflare).status,
+        401
+    );
+    for malformed in [
+        "X-Forwarded-Proto: http\r\n",
+        "X-Forwarded-Proto: https\r\nX-Forwarded-Proto: http\r\n",
+        "X-Real-IP: 127.0.0.1\r\n",
+    ] {
+        assert_eq!(get(&config, host, "/api/status", malformed).status, 403);
+    }
+    for invalid in [
+        "panel.example.org/path",
+        "example.org:0",
+        "*.example.org",
+        "user@panel.example.org",
+    ] {
+        assert_eq!(get(&config, invalid, "/", forwarded).status, 403);
+    }
+    for invalid in [
+        "http://panel.example.org:8443",
+        "https://other.example.org",
+        "https://panel.example.org",
+    ] {
+        assert_eq!(post(&config, login, invalid, forwarded, &body).status, 403);
+    }
+    assert_eq!(
+        post(
+            &config,
+            login,
+            &origin,
+            forwarded,
+            r#"{"password":"wrong"}"#
+        )
+        .status,
+        401
+    );
+    assert_eq!(post(&config, login, &origin, forwarded, &body).status, 429);
+    let config = make_config();
+    let session = post(&config, login, &origin, &cloudflare, &body);
+    assert_eq!(session.status, 200);
+    let cookie = &session
+        .headers
+        .iter()
+        .find(|h| h.0 == "Set-Cookie")
+        .unwrap()
+        .1;
+    assert!(cookie.starts_with("__Host-r2o-panel="));
+    for flag in ["Path=/", "HttpOnly", "Secure", "SameSite=Strict"] {
+        assert!(cookie.contains(flag));
+    }
+    let headers = format!(
+        "{forwarded}Cookie: {}\r\n",
+        cookie.split(';').next().unwrap()
+    );
+    let status = get(&config, host, "/api/status", &headers);
+    assert_eq!(status.status, 200);
+    assert!(
+        status
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Cache-Control" && v == "no-store")
+    );
+    assert_eq!(
+        get(&config, "other.example.org:8443", "/api/status", &headers).status,
+        401
+    );
+    assert_eq!(
+        get(&make_config(), host, "/api/status", &headers).status,
+        401
+    );
+    assert_eq!(
+        post(
+            &config,
+            "/api/control/start",
+            "https://other.example.org",
+            &headers,
+            ""
+        )
+        .status,
+        403
+    );
+    for local in [path, "/api/panel/keendns", "/api/panel/rci-token"] {
+        assert_eq!(get(&config, host, local, &headers).status, 403);
+        assert_eq!(
+            post(&config, local, &origin, &headers, r#"{"disable":true}"#).status,
+            403
+        );
+    }
+    let local = make_config();
+    let admin = proxy_post(&local, login, &body);
+    let local_cookie = admin
+        .headers
+        .iter()
+        .find(|h| h.0 == "Set-Cookie")
+        .unwrap()
+        .1
+        .split(';')
+        .next()
+        .unwrap();
+    let state = get(
+        &local,
+        "router.local",
+        path,
+        &format!("Cookie: {local_cookie}\r\n"),
+    );
+    let state: Value = serde_json::from_slice(&state.body).unwrap();
+    assert_eq!(state["any_network"], true);
+    assert!(state.get("digest").is_none() && state.get("key").is_none());
+    assert_eq!(proxy_post(&local, path, r#"{"disable":true}"#).status, 401);
+    let disable = format!(
+        "POST {path} HTTP/1.1\r\nHost: router.local\r\nOrigin: http://router.local\r\nCookie: {local_cookie}\r\nContent-Type: application/json\r\n\r\n{{\"disable\":true}}"
+    );
+    assert_eq!(handle_request(&local, disable.as_bytes()).status, 200);
+    assert_eq!(get(&config, host, "/api/status", &headers).status, 403);
+    assert_eq!(get(&config, "router.local", "/api/status", "").status, 200);
+    for broken in ["{", r#"{"any_network":true}"#, r#"{"any_network":false}"#] {
+        fs::write(&file, broken).unwrap();
+        assert_eq!(get(&config, "router.local", "/api/status", "").status, 403);
+    }
 }

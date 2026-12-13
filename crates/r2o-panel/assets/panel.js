@@ -6842,7 +6842,7 @@
     var access = get("system-access"), dialog = get("access-dialog");
     if (!access || !dialog || !global.fetch) return;
     var toggle = get("access-switch"), note = get("access-state"), form = get("access-form");
-    var risk = get("access-risk"), confirm = get("access-confirm"), networks = get("access-networks");
+    var networks = get("access-networks");
     var policy = get("system-policies"), fields = get("policy-fields"), list = get("policy-list");
     var mode = get("policy-mode"), save = get("policy-save"), status = get("policy-note");
     var busy = false, loading = false;
@@ -6855,70 +6855,94 @@
       if (!res.ok) throw new Error(data.message || "Не удалось применить настройки");
       return data;
     }
+    var external = get("external-switch"), critical = get("external-dialog"), word = get("external-word");
+    var externalNote = get("external-state"), result = get("access-result"), key = get("access-key");
     function render(data) {
       access.hidden = false;
-      toggle.disabled = false;
-      toggle.checked = data.enabled;
-      note.textContent = data.enabled ? "Разрешены сети · " + (data.networks || "").split("\n").join(", ") : "Доступ из других сетей выключен";
+      toggle.checked = external.disabled = !!data.enabled && !data.any_network;
+      external.checked = toggle.disabled = !!data.any_network;
+      note.textContent = toggle.checked ? "Разрешены сети · " + data.networks.split("\n").join(", ") :
+        external.checked ? "Сначала выключите доступ из любых сетей." : "Доступ по списку выключен";
+      externalNote.textContent = external.checked ? "Включено · вход по ключу без ограничений по IP" :
+        toggle.checked ? "Сначала выключите доступ по списку." : "Выключено";
     }
-    function validate() { confirm.disabled = busy || !risk.checked || !networks.value.trim(); }
-    networks.oninput = function () {
-      get("access-error").textContent = "";
-      validate();
-    };
-    risk.onchange = validate;
-    toggle.onchange = async function () {
-      if (toggle.checked) {
-        toggle.checked = false;
-        form.reset();
-        form.hidden = false;
-        get("access-result").hidden = true;
-        get("access-error").textContent = "";
+    function bindAccess(prefix, button, popup, field, message) {
+      var any = button === external;
+      var entry = get(prefix + "-form"), checkbox = get(prefix + "-risk");
+      var submit = get(prefix + "-confirm"), error = get(prefix + "-error");
+      function validate() {
+        submit.disabled = busy || !checkbox.checked || (any ? field.value !== "ПОДТВЕРЖДАЮ" : !field.value.trim());
+      }
+      field.oninput = function () { error.textContent = ""; validate(); };
+      checkbox.onchange = validate;
+      button.onchange = async function () {
+        button.checked = !button.checked;
+        if (busy) return;
+        if (button.checked) {
+          busy = button.disabled = true;
+          try { render(await api("access", { disable: true })); }
+          catch (err) { message.textContent = err.message; }
+          finally { busy = button.disabled = false; }
+          return;
+        }
+        entry.reset();
+        entry.hidden = false;
+        result.hidden = true;
+        error.textContent = "";
         dialog.setAttribute("aria-describedby", "access-warning");
         get("access-heading").textContent = "Разрешить удалённое управление?";
         validate();
-        dialog.showModal();
-        return;
-      }
-      toggle.checked = true;
-      toggle.disabled = busy = true;
-      try { render(await api("access", { disable: true })); }
-      catch (err) { note.textContent = err.message; }
-      finally { toggle.disabled = busy = false; }
-    };
-    dialog.oncancel = function (event) { if (busy) event.preventDefault(); };
-    dialog.onclose = function () {
-      if (dialog.open) return;
-      get("access-key").value = "";
-      form.reset();
-      toggle.focus();
-    };
-    get("access-close").onclick = get("access-cancel").onclick = function () { if (!busy) dialog.close(); };
-    form.onsubmit = async function (event) {
-      event.preventDefault();
-      if (busy || !risk.checked || !networks.value.trim()) return;
-      busy = true;
-      get("access-error").textContent = "";
-      networks.readOnly = risk.disabled = true;
-      validate();
-      try {
-        var data = await api("access", { networks: networks.value.trim(), accept_risk: true });
-        render(data);
-        form.hidden = true;
-        dialog.setAttribute("aria-describedby", "access-instructions");
-        get("access-heading").textContent = "Удалённый доступ включён";
-        get("access-result").hidden = false;
-        get("access-key").value = data.key;
-        get("access-key").focus();
-        get("access-key").select();
-      } catch (err) {
-        get("access-error").textContent = err.message;
-        networks.focus();
-      } finally {
-        networks.readOnly = risk.disabled = busy = false;
+        popup.showModal();
+      };
+      get(prefix + "-cancel").onclick = function () { if (!busy) popup.close(); };
+      popup.oncancel = function (event) { if (busy) event.preventDefault(); };
+      popup.onclose = function () {
+        if (popup.open) return;
+        entry.reset();
+        if (popup === dialog) {
+          key.value = "";
+          if (!result.hidden && external.checked) {
+            global.location.reload();
+            return;
+          }
+        }
+        if (!dialog.open && !critical.open) button.focus();
+      };
+      entry.onsubmit = async function (event) {
+        event.preventDefault();
         validate();
-      }
-    };
+        if (submit.disabled) return;
+        busy = field.readOnly = checkbox.disabled = true;
+        error.textContent = "";
+        validate();
+        try {
+          var data = await api("access", any ?
+            { any_network: true, accept_risk: true, confirm: field.value } :
+            { networks: field.value.trim(), accept_risk: true });
+          render(data);
+          if (any) popup.close();
+          form.hidden = true;
+          dialog.setAttribute("aria-describedby", "access-instructions");
+          get("access-heading").textContent = any ? "Вход из любых сетей включён" : "Удалённый доступ включён";
+          get("access-close").textContent = any ? "Перейти ко входу" : "Готово";
+          result.hidden = false;
+          key.value = data.key;
+          if (!dialog.open) dialog.showModal();
+          key.focus();
+          key.select();
+        } catch (err) {
+          error.textContent = err.message;
+          field.focus();
+        } finally {
+          busy = field.readOnly = checkbox.disabled = false;
+          validate();
+        }
+      };
+    }
+    bindAccess("access", toggle, dialog, networks, note);
+    bindAccess("external", external, critical, word, externalNote);
+    get("access-close").onclick = function () { dialog.close(); };
+    global.addEventListener("pagehide", function () { key.value = ""; });
     get("legacy-off").onclick = async function () {
       try { await api("keendns", { disable: true }); this.hidden = true; }
       catch (err) { note.textContent = err.message; }
@@ -7045,9 +7069,10 @@
     get("policy-refresh").onclick = function () { refresh(); };
     save.onclick = function () { refresh({ mode: mode.value, ids: list.hidden ? "" : selected().join(",") }); };
     get("diagnostics").refreshSystem = async function () {
-      if (busy || dialog.open) return;
+      if (busy || dialog.open || critical.open) return;
       try {
         var data = await api("access");
+        if (busy || dialog.open || critical.open) return;
         if (data) {
           render(data);
           if (data.keenetic) {
