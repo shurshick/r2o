@@ -3907,29 +3907,127 @@ pub struct ControlServer {
     // D2O хранит снимки нескольких целей. Один последний снимок на семейство
     // терялся на занятом роутере: ARM_SHAPE приходил уже после того, как его
     // вытеснило приветствие другого клиента, и Discovery шёл без ClientHello.
-    last_client_shapes: VecDeque<CachedClientShape>,
+    last_client_shapes: ShapeCache<TcpShapeKey>,
     /// C `shape_armed[shape_slot(transport, family)]`: 4 слота
     /// TCP/UDP × IPv4/IPv6.
     armed_shapes: [Option<Vec<u8>>; 4],
     /// QUIC-снимки C `last_hello[shape_slot(17, family)]`: QSN-пачка
     /// совместима с `d2k_qsnap_pack`, а событие для v22 — `EV_SHAPE`.
-    last_quic_shapes: VecDeque<CachedQuicShape>,
+    last_quic_shapes: ShapeCache<QuicSnapshot>,
     /// C `shape_opts[shape_slot(6,family)]`: TCP-опции клиента для формы TCP.
     shape_tcp_options: [Option<Vec<u8>>; 4],
 }
 
 const CLIENT_SHAPE_CACHE_MAX: usize = 512;
 
-#[derive(Clone)]
-struct CachedClientShape {
-    host: Vec<u8>,
-    family: u8,
+// Раздельный бюджет на транспорт. Учитываем ёмкость выделенных буферов,
+// число дескрипторов ограничено отдельно. Replay не продлевает срок снимка.
+const SHAPE_BUFFER_BUDGET: usize = 512 * 1024;
+const SHAPE_TTL: Duration = Duration::from_secs(30);
+
+struct TcpShapeKey {
     key: [u8; control::KEY_LEN],
     tcp_client_is_low: Option<bool>,
-    event_body: Vec<u8>,
 }
 
-impl CachedClientShape {
+struct QuicSnapshot {
+    offset: usize,
+}
+
+struct CachedShape<T> {
+    host: Vec<u8>,
+    family: u8,
+    event_body: Vec<u8>,
+    expires: Instant,
+    detail: T,
+}
+
+impl<T> CachedShape<T> {
+    fn bytes(&self) -> usize {
+        self.host.capacity() + self.event_body.capacity()
+    }
+}
+
+struct ShapeCache<T> {
+    entries: VecDeque<CachedShape<T>>,
+    bytes: usize,
+    next_prune: Option<Instant>,
+}
+
+impl<T> Default for ShapeCache<T> {
+    fn default() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            bytes: 0,
+            next_prune: None,
+        }
+    }
+}
+
+impl<T> ShapeCache<T> {
+    fn prune(&mut self, now: Instant) {
+        if self.next_prune.is_none_or(|at| now < at) {
+            return;
+        }
+        // После replay порядок LRU уже не совпадает с порядком истечения.
+        self.entries.retain(|entry| {
+            if entry.expires <= now {
+                self.bytes -= entry.bytes();
+                return false;
+            }
+            true
+        });
+        self.next_prune = (!self.entries.is_empty()).then(|| now + Duration::from_secs(1));
+    }
+
+    fn remember(&mut self, replaced: Option<usize>, entry: CachedShape<T>) {
+        if let Some(old) = replaced.and_then(|index| self.entries.remove(index)) {
+            self.bytes -= old.bytes();
+        }
+        let bytes = entry.bytes();
+        if bytes > SHAPE_BUFFER_BUDGET {
+            return;
+        }
+        while self.entries.len() >= CLIENT_SHAPE_CACHE_MAX
+            || self.bytes + bytes > SHAPE_BUFFER_BUDGET
+        {
+            let old = self.entries.pop_front().expect("непустой кэш снимков");
+            self.bytes -= old.bytes();
+        }
+        self.next_prune.get_or_insert(entry.expires);
+        self.bytes += bytes;
+        self.entries.push_back(entry);
+    }
+
+    fn promote(&mut self, index: usize) -> Option<&CachedShape<T>> {
+        let entry = self.entries.remove(index)?;
+        self.entries.push_back(entry);
+        self.entries.back()
+    }
+}
+
+impl CachedShape<QuicSnapshot> {
+    fn from_quic(hello: &crate::capture::QuicHello) -> Option<Self> {
+        if hello.key[37] != 17 {
+            return None;
+        }
+        let snapshot = hello.snapshot.as_ref()?;
+        let event_body = hello.event_body()?;
+        let family = hello.key[0];
+        // event_body() проверил QSN и поместил его последним полем EVENT_HELLO.
+        Some(Self {
+            host: hello.host.clone(),
+            family,
+            expires: Instant::now() + SHAPE_TTL,
+            detail: QuicSnapshot {
+                offset: event_body.len() - snapshot.len(),
+            },
+            event_body,
+        })
+    }
+}
+
+impl CachedShape<TcpShapeKey> {
     fn matches_request(&self, name: &[u8]) -> bool {
         if name.is_empty() {
             return true;
@@ -3945,85 +4043,72 @@ impl CachedClientShape {
                 return false;
             }
             let address = Address::new(endpoint.ip()).bytes();
-            return (self.tcp_client_is_low != Some(true)
-                && self.key[1..17] == address
-                && self.key[33..35] == endpoint.port().to_be_bytes())
-                || (self.tcp_client_is_low != Some(false)
-                    && self.key[17..33] == address
-                    && self.key[35..37] == endpoint.port().to_be_bytes());
+            return (self.detail.tcp_client_is_low != Some(true)
+                && self.detail.key[1..17] == address
+                && self.detail.key[33..35] == endpoint.port().to_be_bytes())
+                || (self.detail.tcp_client_is_low != Some(false)
+                    && self.detail.key[17..33] == address
+                    && self.detail.key[35..37] == endpoint.port().to_be_bytes());
         }
         r2o_name_same(&self.host, name)
     }
 }
 
 fn take_cached_client_shape(
-    cache: &mut VecDeque<CachedClientShape>,
+    cache: &mut ShapeCache<TcpShapeKey>,
     family: u8,
     name: &[u8],
 ) -> Option<Vec<u8>> {
-    let matches =
-        |cached: &CachedClientShape| cached.family == family && cached.matches_request(name);
+    let now = Instant::now();
+    let matches = |cached: &CachedShape<TcpShapeKey>| {
+        cached.expires > now && cached.family == family && cached.matches_request(name)
+    };
     let by_endpoint = std::str::from_utf8(name)
         .ok()
         .is_some_and(|name| name.parse::<SocketAddr>().is_ok());
     let position = if by_endpoint {
         // У адреса могут быть снимки разных соединений и профилей клиента.
-        cache.iter().rposition(matches)
+        cache.entries.iter().rposition(matches)
     } else {
-        cache.iter().position(matches)
+        cache.entries.iter().position(matches)
     }?;
-    let cached = cache.remove(position)?;
-    let body = cached.event_body.clone();
-    cache.push_back(cached);
-    Some(body)
+    Some(cache.promote(position)?.event_body.clone())
 }
 
 fn remember_client_shape(
-    cache: &mut VecDeque<CachedClientShape>,
+    cache: &mut ShapeCache<TcpShapeKey>,
     armed: &mut Option<Vec<u8>>,
     event: &control::ClientShapeEvent,
     body: &[u8],
 ) -> Option<Vec<u8>> {
-    if let Some(position) = cache.iter().position(|cached| {
+    let position = cache.entries.iter().position(|cached| {
         cached.family == event.key[0]
             && if event.host.is_empty() {
-                cached.host.is_empty() && cached.key == event.key
+                cached.host.is_empty() && cached.detail.key == event.key
             } else {
                 r2o_name_same(&cached.host, &event.host)
             }
-    }) {
-        cache.remove(position);
-    }
-    let cached = CachedClientShape {
+    });
+    let cached = CachedShape {
         host: event.host.clone(),
         family: event.key[0],
-        key: event.key,
-        tcp_client_is_low: event.tcp_client_is_low,
+        expires: Instant::now() + SHAPE_TTL,
+        detail: TcpShapeKey {
+            key: event.key,
+            tcp_client_is_low: event.tcp_client_is_low,
+        },
         event_body: body.to_vec(),
     };
     let matches = armed
         .as_ref()
         .is_some_and(|name| cached.matches_request(name));
-    cache.push_back(cached);
-    while cache.len() > CLIENT_SHAPE_CACHE_MAX {
-        cache.pop_front();
-    }
+    cache.remember(position, cached);
     if matches {
         *armed = None;
         Some(body.to_vec())
     } else {
         None
     }
-}
-
-#[derive(Clone)]
-struct CachedQuicShape {
-    host: Vec<u8>,
-    family: u8,
-    /// R2O-событие `EVENT_HELLO` с QSN-снимком.
-    event_body: Vec<u8>,
-    /// Голый QSN-снимок для C `EV_SHAPE` (v22).
-    snapshot: Vec<u8>,
 }
 
 /// C `slot_of`: всё, кроме UDP, — слот TCP.
@@ -4127,14 +4212,20 @@ impl ControlServer {
             sent_events: 0,
             discovery_events: 0,
             disconnect_hook: None,
-            last_client_shapes: VecDeque::new(),
+            last_client_shapes: ShapeCache::default(),
             armed_shapes: [None, None, None, None],
-            last_quic_shapes: VecDeque::new(),
+            last_quic_shapes: ShapeCache::default(),
             shape_tcp_options: [None, None, None, None],
         })
     }
 
+    fn prune_shapes(&mut self, now: Instant) {
+        self.last_client_shapes.prune(now);
+        self.last_quic_shapes.prune(now);
+    }
+
     pub fn poll(&mut self) -> io::Result<Vec<Frame>> {
+        self.prune_shapes(Instant::now());
         let mut frames = Vec::new();
         let peer_was_connected = self.peer.is_some();
         if peer_was_connected && !self.read_peer(&mut frames) {
@@ -4171,10 +4262,12 @@ impl ControlServer {
         if !matches!(family, 4 | 6) {
             return None;
         }
+        let now = Instant::now();
         if !self
             .last_client_shapes
+            .entries
             .iter()
-            .any(|cached| cached.family == family)
+            .any(|cached| cached.family == family && cached.expires > now)
         {
             return None;
         }
@@ -4386,16 +4479,17 @@ impl ControlServer {
                 (Self::arm_ack(true, control::ACK_OK), None)
             }
             17 => {
-                if let Some(position) = self.last_quic_shapes.iter().position(|cached| {
-                    cached.family == command.family
+                let now = Instant::now();
+                if let Some(position) = self.last_quic_shapes.entries.iter().position(|cached| {
+                    cached.expires > now
+                        && cached.family == command.family
                         && (command.name.is_empty() || r2o_name_same(&cached.host, &command.name))
                 }) {
                     let cached = self
                         .last_quic_shapes
-                        .remove(position)
+                        .promote(position)
                         .expect("позиция кэша QUIC-снимка только что найдена");
-                    let event = self.quic_shape_event(&cached);
-                    self.last_quic_shapes.push_back(cached);
+                    let event = Self::quic_shape_event(self.wire_profile, cached);
                     return (Self::arm_ack(true, control::ACK_OK), Some(event));
                 }
                 self.armed_shapes[slot] = Some(command.name);
@@ -4407,12 +4501,15 @@ impl ControlServer {
 
     /// Событие снимка для контроллера: C `EV_SHAPE` в v22 или R2O
     /// `EVENT_HELLO` с QSN-пачкой в v48.
-    fn quic_shape_event(&self, cached: &CachedQuicShape) -> (u16, Vec<u8>) {
-        if self.wire_profile == control::WireProfile::V22 {
+    fn quic_shape_event(
+        profile: control::WireProfile,
+        cached: &CachedShape<QuicSnapshot>,
+    ) -> (u16, Vec<u8>) {
+        if profile == control::WireProfile::V22 {
             let mut body = vec![0; control::KEY_LEN];
             body[0] = cached.family;
             body[control::KEY_LEN - 1] = 17;
-            body.extend_from_slice(&cached.snapshot);
+            body.extend_from_slice(&cached.event_body[cached.detail.offset..]);
             (control::EVENT_LEGACY_SHAPE, body)
         } else {
             (control::EVENT_HELLO, cached.event_body.clone())
@@ -4445,43 +4542,25 @@ impl ControlServer {
         &mut self,
         hello: &crate::capture::QuicHello,
     ) -> Option<(u16, Vec<u8>)> {
-        if hello.key[37] != 17 {
-            return None;
-        }
-        let snapshot = hello.snapshot.as_ref()?;
-        let event_body = hello.event_body()?;
-        let family = hello.key[0];
-        if let Some(position) = self
-            .last_quic_shapes
-            .iter()
-            .position(|cached| cached.family == family && r2o_name_same(&cached.host, &hello.host))
-        {
-            self.last_quic_shapes.remove(position);
-        }
-        self.last_quic_shapes.push_back(CachedQuicShape {
-            host: hello.host.clone(),
-            family,
-            event_body,
-            snapshot: snapshot.clone(),
-        });
-        while self.last_quic_shapes.len() > CLIENT_SHAPE_CACHE_MAX {
-            self.last_quic_shapes.pop_front();
-        }
+        let cached = CachedShape::from_quic(hello)?;
+        let family = cached.family;
+        let position =
+            self.last_quic_shapes.entries.iter().position(|cached| {
+                cached.family == family && r2o_name_same(&cached.host, &hello.host)
+            });
         let slot = shape_slot(17, family);
+        let mut reply = None;
         if self.armed_shapes[slot]
             .as_ref()
             .is_some_and(|host| host.is_empty() || r2o_name_same(host, &hello.host))
         {
             self.armed_shapes[slot] = None;
             if self.wire_profile == control::WireProfile::V22 {
-                let cached = self
-                    .last_quic_shapes
-                    .back()
-                    .expect("QUIC-снимок только что добавлен");
-                return Some(self.quic_shape_event(cached));
+                reply = Some(Self::quic_shape_event(self.wire_profile, &cached));
             }
         }
-        None
+        self.last_quic_shapes.remember(position, cached);
+        reply
     }
 
     fn accept_peer(&mut self) {
@@ -4971,7 +5050,7 @@ mod tests {
             let other = std::net::SocketAddr::new(endpoint.ip(), endpoint.port() + 1);
             let (wanted, wanted_body) = shape(endpoint);
             let (foreign, foreign_body) = shape(other);
-            let mut cache = std::collections::VecDeque::new();
+            let mut cache = super::ShapeCache::default();
             let mut armed = Some(request.clone());
             assert!(
                 super::remember_client_shape(&mut cache, &mut armed, &foreign, &foreign_body)
@@ -4994,7 +5073,7 @@ mod tests {
                 super::take_cached_client_shape(&mut cache, family, client.as_bytes()).is_none()
             );
             assert_eq!(
-                cache.len(),
+                cache.entries.len(),
                 2,
                 "снимки без SNI разных серверных портов независимы"
             );
@@ -5063,7 +5142,7 @@ mod tests {
             body: body.clone(),
         })
         .unwrap();
-        let mut cache = std::collections::VecDeque::new();
+        let mut cache = super::ShapeCache::default();
         let mut armed = Some(b"198.51.100.2:443".to_vec());
         assert!(super::remember_client_shape(&mut cache, &mut armed, &named, &body).is_none());
         assert!(armed.is_some());
@@ -5132,6 +5211,96 @@ mod tests {
 
         drop(server);
         std::fs::remove_dir(&directory).unwrap();
+    }
+
+    #[test]
+    fn shape_cache_limits_buffers_and_expires_promoted_entries() {
+        let start = Instant::now();
+        let entry = |id: u8, size: usize| super::CachedShape {
+            family: 4,
+            host: vec![id],
+            event_body: Vec::with_capacity(size),
+            expires: start + super::SHAPE_TTL + Duration::from_secs(id.into()),
+            detail: super::QuicSnapshot { offset: 0 },
+        };
+        let mut cache = super::ShapeCache::default();
+        for id in 0..100 {
+            cache.remember(None, entry(id, 6144));
+        }
+        assert!(cache.bytes <= super::SHAPE_BUFFER_BUDGET);
+        assert!(cache.entries.len() < 100);
+        assert_eq!(
+            cache.bytes,
+            cache.entries.iter().map(|e| e.bytes()).sum::<usize>()
+        );
+        let replaced = cache.entries.front().unwrap().bytes();
+        let previous = cache.bytes;
+        cache.remember(Some(0), entry(101, 10));
+        assert_eq!(cache.bytes, previous - replaced + 11);
+        let deadline = cache.promote(0).unwrap().expires;
+        let size = cache.entries.len();
+        cache.prune(deadline);
+        assert_eq!(cache.entries.len(), size - 1);
+        assert!(cache.entries.iter().all(|e| e.expires > deadline));
+        cache.prune(start + super::SHAPE_TTL + Duration::from_secs(110));
+        assert_eq!((cache.entries.len(), cache.bytes), (0, 0));
+        for _ in 0..600 {
+            cache.remember(None, entry(1, 1));
+        }
+        assert_eq!(cache.entries.len(), super::CLIENT_SHAPE_CACHE_MAX);
+        assert_eq!(cache.bytes, 2 * super::CLIENT_SHAPE_CACHE_MAX);
+    }
+
+    #[test]
+    fn shape_cache_quic_replay_uses_the_same_validated_event_for_both_profiles() {
+        let packet = udp_packet(
+            include_bytes!("../../r2o-core/tests/fixtures/quic_v1_initial.bin"),
+            443,
+        );
+        let hello = crate::capture::quic_hello_from_packet(&packet).unwrap();
+        let cached = super::CachedShape::from_quic(&hello).unwrap();
+        assert_eq!(
+            cached.bytes(),
+            cached.host.capacity() + cached.event_body.capacity()
+        );
+        let mut legacy = vec![0; control::KEY_LEN];
+        legacy[0] = hello.key[0];
+        legacy[control::KEY_LEN - 1] = 17;
+        legacy.extend_from_slice(hello.snapshot.as_ref().unwrap());
+        for _ in 0..2 {
+            assert_eq!(
+                ControlServer::quic_shape_event(control::WireProfile::V22, &cached),
+                (EVENT_LEGACY_SHAPE, legacy.clone())
+            );
+            assert_eq!(
+                ControlServer::quic_shape_event(control::WireProfile::V48, &cached),
+                (EVENT_HELLO, hello.event_body().unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn shape_cache_tcp_replay_checks_deadline_before_next_sweep() {
+        let body = crate::capture::tcp_hello_from_packet(&tcp_tls_packet("test.example"))
+            .unwrap()
+            .shape_event_body()
+            .unwrap();
+        let event = control::decode_client_shape(&Frame {
+            kind: EVENT_CLIENT_SHAPE,
+            body: body.clone(),
+        })
+        .unwrap();
+        let mut cache = super::ShapeCache::default();
+        super::remember_client_shape(&mut cache, &mut None, &event, &body);
+        assert_eq!(
+            super::take_cached_client_shape(&mut cache, 4, b"test.example"),
+            Some(body)
+        );
+        let expires = cache.entries[0].expires;
+        cache.entries[0].expires = Instant::now();
+        assert!(super::take_cached_client_shape(&mut cache, 4, b"").is_none());
+        cache.prune(expires);
+        assert_eq!((cache.entries.len(), cache.bytes), (0, 0));
     }
 
     #[test]
