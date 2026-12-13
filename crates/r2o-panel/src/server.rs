@@ -30,6 +30,8 @@ const UPDATE_INSTALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LAST_HEARTBEAT: Mutex<u64> = Mutex::new(0);
 
+#[path = "cpu_history.rs"]
+mod cpu_history;
 #[path = "exclusions.rs"]
 mod exclusions;
 #[path = "policies.rs"]
@@ -97,6 +99,7 @@ pub struct Config {
     telegram_proxy_check_running: Arc<AtomicBool>,
     update_worker_running: Arc<AtomicBool>,
     action: Arc<Mutex<String>>,
+    cpu_history: Arc<Mutex<cpu_history::History>>,
     process_memory: Arc<Mutex<process_memory::Cache>>,
     remote_sessions: Arc<Mutex<remote_access::Sessions>>,
     warp_work: Arc<Mutex<warp::Work>>,
@@ -157,6 +160,7 @@ impl Default for Config {
             telegram_proxy_check_running: Arc::new(AtomicBool::new(false)),
             update_worker_running: Arc::new(AtomicBool::new(false)),
             action: Arc::new(Mutex::new("idle".into())),
+            cpu_history: Default::default(),
             process_memory: Arc::new(Mutex::new(process_memory::Cache::default())),
             remote_sessions: Arc::new(Mutex::new(remote_access::Sessions::default())),
             warp_work: Arc::new(Mutex::new(warp::Work::default())),
@@ -632,7 +636,18 @@ pub fn serve(listener: TcpListener, config: Config) -> std::io::Result<()> {
         libc::signal(libc::SIGTERM, handler);
     }
     listener.set_nonblocking(true)?;
+    let mut next_cpu = std::time::Instant::now();
     while !STOP_REQUESTED.load(Ordering::Acquire) {
+        let now = std::time::Instant::now();
+        if now >= next_cpu {
+            next_cpu = now + cpu_history::INTERVAL;
+            let sample = cpu_history::read_cpu();
+            config
+                .cpu_history
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(now, sample);
+        }
         let _ = runtime_heartbeat(&config.health_path);
         let mut stream = match listener.accept() {
             Ok((stream, _)) => stream,
@@ -1258,6 +1273,11 @@ fn api_status(config: &Config, query: &str) -> Response {
         .take(20)
         .collect();
     snapshot["meta_protection"]["searches"] = json!(meta_searches);
+    snapshot["cpu_history"] = config
+        .cpu_history
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot(std::time::Instant::now());
     snapshot["memory"] = config
         .process_memory
         .lock()

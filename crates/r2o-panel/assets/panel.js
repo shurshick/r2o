@@ -3215,19 +3215,35 @@
     }
   }
 
-  // Только снимки, принятые этой вкладкой. Не соединяем точки через пропущенные интервалы.
+  // Историю отдаёт роутер. Не соединяем точки через пропущенные интервалы.
   App.prototype.renderCpuHistory = function (used) {
     var plot = this.$("cpu-plot");
     if (!plot) return;
     var now = this.received;
     if (!this.cpuHistory) this.cpuHistory = [];
     var samples = this.cpuHistory;
-    if (used === null || (samples.length && samples[samples.length - 1].at > now)) samples.length = 0;
-    while (samples.length && samples[0].at < now - 300000) samples.shift();
-    if (used !== null) {
-      if (samples.length && samples[samples.length - 1].at === now) samples.pop();
-      samples.push({ at: now, value: used });
-      if (samples.length > 300) samples.shift();
+    var history = this.status && this.status.snapshot && this.status.snapshot.cpu_history;
+    // Полный снимок заменяет старую шкалу даже после перезапуска панели.
+    plot.cpuEnd = null;
+    if (Array.isArray(history)) {
+      samples.length = 0;
+      plot.cpuEnd = now;
+      for (var i = 0; i + 1 < history.length; i += 2) {
+        var age = history[i], value = history[i + 1];
+        if (!Number.isInteger(age) || age < 0 || age > 300000 ||
+            !Number.isInteger(value) || value < 0 || value > 100) continue;
+        if (!samples.length || now - age > samples[samples.length - 1].at)
+          samples.push({ at: now - age, value: value });
+      }
+    } else {
+      // Совместимость с предыдущей версией API.
+      if (used === null || (samples.length && samples[samples.length - 1].at > now)) samples.length = 0;
+      while (samples.length && samples[0].at < now - 300000) samples.shift();
+      if (used !== null) {
+        if (samples.length && samples[samples.length - 1].at === now) samples.pop();
+        samples.push({ at: now, value: used });
+        if (samples.length > 300) samples.shift();
+      }
     }
     if (!plot.refresh) {
       var ranges = this.$("cpu-ranges"), svg = this.$("cpu-chart");
@@ -3311,8 +3327,8 @@
       var previousTime = 0, previousSpan, slide, dot;
       plot.refresh = function () {
         cursor.hidden = true;
-        last.hidden = !samples.length;
-        var end = samples.length ? samples[samples.length - 1].at : 0;
+        var gap = plot.cpuEnd === null ? IDLE_POLL_MS + POLL_MS : 3000;
+        var end = plot.cpuEnd === null ? (samples.length ? samples[samples.length - 1].at : 0) : plot.cpuEnd;
         points = samples.filter(function (p) { return end - p.at <= span; }).map(function (p) {
           return { at: p.at, value: p.value, x: Math.round(5000 * (1 - (end - p.at) / span)) / 10 };
         });
@@ -3322,7 +3338,7 @@
         function closeArea() { if (prev) fill += "V100H" + start + "Z"; }
         points.forEach(function (p) {
           var y = 100 - p.value * 100 / max, part;
-          if (!prev || p.at - prev.at > IDLE_POLL_MS + POLL_MS) {
+          if (!prev || p.at - prev.at > gap) {
             closeArea();
             start = p.x;
             part = "M" + p.x + " " + y + "h0";
@@ -3338,12 +3354,16 @@
         closeArea();
         area.setAttribute("d", fill);
         line.setAttribute("d", path);
-        if (prev) last.style.top = prev.y + "%";
+        last.hidden = !prev;
+        if (prev) {
+          last.style.top = prev.y + "%";
+          last.style.right = "calc(" + (100 - prev.x / 5) + "% - 4px)";
+        }
         var elapsed = end - previousTime;
         if (slide) slide.cancel();
         if (dot) dot.cancel();
         updateCursor();
-        if (prev && pointerX === null && keyboardAt === null && previousSpan === span && elapsed > 0 && elapsed <= IDLE_POLL_MS + POLL_MS && discoveryMotion(svg)) {
+        if (prev && pointerX === null && keyboardAt === null && previousSpan === span && elapsed > 0 && elapsed <= gap && discoveryMotion(svg)) {
           slide = svg.querySelector(".cpu-series").animate([
             { transform: "translateX(" + (100 * elapsed / span) + "%)" }, { transform: "translateX(0)" }
           ], { duration: 360, easing: "ease-out" });

@@ -1,6 +1,7 @@
 pub mod addr;
 pub mod cidr;
 pub mod control;
+pub mod cpu;
 pub mod dns;
 pub mod dns_config;
 pub mod dns_probe;

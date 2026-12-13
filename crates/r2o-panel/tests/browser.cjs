@@ -957,6 +957,12 @@ esac
     [true, true, true],
     "переход на раздельные процессы сохраняет актуальное состояние без перезапуска панели",
   );
+  await waitFor(() => evaluate(`fetch('/api/status').then(r => r.json()).then(({snapshot}) => {
+    const history = snapshot.cpu_history;
+    return Array.isArray(history) && history.length >= 4 && history.length <= 302 &&
+      history.every((value, i) => Number.isInteger(value) && value >= 0 &&
+        (i % 2 ? value <= 100 : value <= 300000 && (!i || value < history[i - 2])));
+  })`), "панель получает отсчёты CPU из памяти роутера");
   fs.unlinkSync(splitEnginePidPath);
   fs.unlinkSync(splitControllerPidPath);
   await waitFor(() => evaluate("document.querySelector('#engine-state .mast-state-text').textContent.startsWith('Движок остановлен')"), "опрос отражает фактическую остановку");

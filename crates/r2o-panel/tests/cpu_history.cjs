@@ -95,3 +95,24 @@ test("Стрелки и Home/End перемещают курсор, обновл
   assert.equal(plot.tabIndex, -1);
   assert.equal(plot.attrs["aria-valuetext"], "Нет замеров CPU");
 });
+
+test("После паузы вкладки приходят реальные отсчёты, пропуски и новый запуск не соединяются", () => {
+  const { sample, node, app } = chart();
+  app.status = { snapshot: { cpu_history: [2000, 15, 0, 20] } };
+  sample(2000, 99);
+  app.status.snapshot.cpu_history = [14000, 15, 12000, 20, 10000, 0, 6000, 42, 4000, 81];
+  const path = sample(14000, null);
+  assert.deepEqual(app.cpuHistory.map(p => p.value), [15, 20, 0, 42, 81]);
+  assert.equal(path.match(/M/g).length, 2);
+  assert.equal(path.match(/C/g).length, 3);
+  assert.equal(sample(14000, 13), path);
+  app.status.snapshot.cpu_history = [90000, 42];
+  assert.equal(sample(100000, 99), "");
+  assert.equal(node(".cpu-last").hidden, true);
+  node("cpu-ranges").events.click({ target: node(300) });
+  assert.match(node(".cpu-path").attrs.d, /^M/);
+  app.status.snapshot.cpu_history = [];
+  assert.equal(sample(102000, 50), "");
+  app.status.snapshot.cpu_history = [0, 0];
+  assert.doesNotMatch(sample(104000, 99), /C/);
+});
