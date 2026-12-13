@@ -149,7 +149,7 @@ pub fn websocket_dc(dc: u32) -> u32 {
         .unwrap_or(dc)
 }
 
-/// Политика выбора между direct WSS и Cloudflare WSS.
+/// Поддержка старого синтаксиса --ws-routing.
 #[derive(Copy, Clone, PartialEq, Eq, Debug, ValueEnum)]
 pub enum WsRoutingPolicy {
     Sequential,
@@ -352,12 +352,13 @@ pub struct Config {
     #[arg(long = "cf-ip", value_delimiter = ',', env = "TG_CF_IP")]
     pub cf_ips: Vec<IpAddr>,
 
-    /// Разрешить прямой WSS к Telegram, в том числе в диагностике.
-    #[arg(long, env = "TG_DIRECT_WSS")]
+    /// Совместимость со старыми командными строками. Не влияет на маршрутизацию.
+    #[arg(long, hide = true)]
     pub direct_wss: bool,
 
-    /// Порядок выбора маршрутов при включённом direct WSS.
+    /// Устаревший параметр. Прямые подключения отключены.
     #[arg(
+        hide = true,
         long = "ws-routing",
         value_enum,
         default_value = "adaptive",
@@ -367,6 +368,7 @@ pub struct Config {
 
     /// Задержка перед началом резервной WSS попытки в миллисекундах.
     #[arg(
+        hide = true,
         long = "ws-hedge-delay-ms",
         default_value_t = 125,
         env = "TG_WS_HEDGE_DELAY_MS"
@@ -384,6 +386,7 @@ pub struct Config {
 
     /// Тайм-аут подключения direct WSS в секундах.
     #[arg(
+        hide = true,
         long = "ws-connect-timeout",
         default_value_t = 10,
         env = "TG_WS_CONNECT_TIMEOUT"
@@ -392,6 +395,7 @@ pub struct Config {
 
     /// Короткий повторный WSS probe во время cooldown, в секундах.
     #[arg(
+        hide = true,
         long = "ws-fail-probe-timeout",
         default_value_t = 2,
         env = "TG_WS_FAIL_PROBE_TIMEOUT"
@@ -400,6 +404,7 @@ pub struct Config {
 
     /// Пауза после сетевого отказа WSS, в секундах.
     #[arg(
+        hide = true,
         long = "ws-fail-cooldown",
         default_value_t = 30,
         env = "TG_WS_FAIL_COOLDOWN"
@@ -408,6 +413,7 @@ pub struct Config {
 
     /// Пауза после отказа Telegram redirect, в секундах.
     #[arg(
+        hide = true,
         long = "ws-redirect-cooldown",
         default_value_t = 300,
         env = "TG_WS_REDIRECT_COOLDOWN"
@@ -416,6 +422,7 @@ pub struct Config {
 
     /// Пауза после истечения TCP connect timeout к IP назначения.
     #[arg(
+        hide = true,
         long = "ip-fail-cooldown",
         default_value_t = 3600,
         env = "TG_IP_FAIL_COOLDOWN"
@@ -430,12 +437,8 @@ pub struct Config {
     )]
     pub handshake_timeout: u64,
 
-    /// Тайм-аут прямого TCP fallback в секундах.
-    #[arg(
-        long = "tcp-fallback-timeout",
-        default_value_t = 10,
-        env = "TG_TCP_FALLBACK_TIMEOUT"
-    )]
+    /// Старый параметр принимается, но прямое соединение не открывается.
+    #[arg(long = "tcp-fallback-timeout", hide = true, default_value_t = 0)]
     pub tcp_fallback_timeout: u64,
 
     /// Тайм-аут Cloudflare WSS подключения.

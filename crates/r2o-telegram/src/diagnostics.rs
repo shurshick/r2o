@@ -16,14 +16,13 @@ use crate::routing::{RouteFeedback, confirm_route, reject_route};
 use crate::runtime::Runtime;
 use crate::ws_client::{
     WsProbeError, WsProbeTiming, cf_pool_tls_name, cf_ws_domains, connect_probe_plain_ws,
-    connect_probe_ws, race_ws_candidates, ws_domains,
+    connect_probe_ws, race_ws_candidates,
 };
 
 const WS_UPGRADE_TIMEOUT: Duration = Duration::from_secs(4);
 // worker.js ждёт TCP до Telegram до 5 с, прежде чем вернуть 101 или 504.
 const WORKER_UPGRADE_TIMEOUT: Duration = Duration::from_secs(6);
 const DC_PHASE_TIMEOUT: Duration = Duration::from_secs(10);
-const TCP_TIMEOUT: Duration = Duration::from_secs(3);
 const MTPROTO_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PARALLEL_ROUTES: usize = 3;
 const EDGE_HEDGE_DELAY: Duration = Duration::from_millis(125);
@@ -161,7 +160,6 @@ pub async fn run(config: &Config) -> Result<DiagnosticReport, String> {
 
     Ok(run_with_runtime(
         &runtime,
-        config.direct_wss,
         config.check_extended,
         config.check_progress_path.as_deref(),
     )
@@ -170,11 +168,10 @@ pub async fn run(config: &Config) -> Result<DiagnosticReport, String> {
 
 pub(crate) async fn run_with_runtime(
     runtime: &Runtime,
-    direct_wss: bool,
     extended: bool,
     progress_path: Option<&Path>,
 ) -> DiagnosticReport {
-    let routes = route_specs(runtime, direct_wss);
+    let routes = route_specs(runtime);
     check_routes(
         &routes,
         extended,
@@ -195,9 +192,7 @@ pub(crate) async fn run_with_runtime(
 enum Phase {
     Worker,
     Proxy,
-    Direct,
     Public,
-    Tcp,
     Extended,
 }
 
@@ -206,9 +201,7 @@ impl Phase {
         match self {
             Self::Worker => "worker",
             Self::Proxy => "proxy",
-            Self::Direct => "direct",
             Self::Public => "fallback",
-            Self::Tcp => "tcp",
             Self::Extended => "extended",
         }
     }
@@ -217,9 +210,7 @@ impl Phase {
         match self {
             Self::Worker => &target.worker,
             Self::Proxy => &target.proxy,
-            Self::Direct => &target.direct,
             Self::Public | Self::Extended => &target.public,
-            Self::Tcp => &target.tcp,
         }
     }
 }
@@ -229,9 +220,7 @@ struct TargetRoutes {
     is_media: bool,
     worker: Vec<RouteSpec>,
     proxy: Vec<RouteSpec>,
-    direct: Vec<RouteSpec>,
     public: Vec<RouteSpec>,
-    tcp: Vec<RouteSpec>,
 }
 
 async fn check_routes<F>(
@@ -259,14 +248,7 @@ where
             .collect(),
     };
     progress(&report);
-    for phase in [
-        Phase::Worker,
-        Phase::Proxy,
-        Phase::Direct,
-        Phase::Public,
-        Phase::Tcp,
-        Phase::Extended,
-    ] {
+    for phase in [Phase::Worker, Phase::Proxy, Phase::Public, Phase::Extended] {
         if matches!(phase, Phase::Extended) && !extended {
             break;
         }
@@ -275,8 +257,7 @@ where
             let center = &mut report.data_centers[(target.dc - 1) as usize];
             let candidates = phase.routes(target);
             if candidates.is_empty()
-                || (matches!(phase, Phase::Public | Phase::Tcp)
-                    && confirmed(&center.routes, target.is_media))
+                || (matches!(phase, Phase::Public) && confirmed(&center.routes, target.is_media))
             {
                 continue;
             }
@@ -395,7 +376,7 @@ fn write_progress(path: &Path, report: &DiagnosticReport) -> std::io::Result<()>
     result
 }
 
-fn route_specs(runtime: &Runtime, direct_wss: bool) -> Vec<TargetRoutes> {
+fn route_specs(runtime: &Runtime) -> Vec<TargetRoutes> {
     let fallback = default_dc_ips();
     let map = runtime.dc_map().current();
     let pool = runtime.cf_domain_pool();
@@ -477,27 +458,12 @@ fn route_specs(runtime: &Runtime, direct_wss: bool) -> Vec<TargetRoutes> {
                 }
                 routes
             };
-            let direct = if direct_wss && target_ip.is_some() {
-                ws_domains(dc, is_media)
-                    .into_iter()
-                    .map(|host| spec("direct-wss", Some(host), "/apiws".into(), true))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let tcp = if target_ip.is_some() && (!is_media || media_ip.is_some()) {
-                vec![spec("tcp-fallback", None, String::new(), false)]
-            } else {
-                Vec::new()
-            };
             targets.push(TargetRoutes {
                 dc,
                 is_media,
                 worker,
                 proxy: cf(configured),
-                direct,
                 public: cf(&public),
-                tcp,
             });
         }
     }
@@ -505,12 +471,6 @@ fn route_specs(runtime: &Runtime, direct_wss: bool) -> Vec<TargetRoutes> {
 }
 
 async fn probe_route(runtime: &Runtime, spec: RouteSpec, deadline: Instant) -> RouteDiagnostic {
-    if spec.transport == "tcp-fallback" {
-        return match spec.target_ip {
-            Some(target_ip) => probe_tcp(runtime, spec, target_ip).await,
-            None => RouteDiagnostic::unverified(spec.transport),
-        };
-    }
     let Some(domain) = spec.domain.clone() else {
         return RouteDiagnostic::unverified(spec.transport);
     };
@@ -609,17 +569,12 @@ fn update_route(runtime: &Runtime, dc: u32, spec: &RouteSpec, result: &RouteDiag
     let ip = ip.to_string();
     let media = spec.is_media;
     let timeout = runtime.cf_fail_cooldown();
-    if spec.transport == "tcp-fallback" && result.mtproto_ms.is_some() {
-        crate::routing::record_tcp_connect_success(dc, media, &ip);
-        return;
-    }
     let feedback = match (
         spec.transport,
         spec.domain.as_deref(),
         result.selected_ip,
         result.wire,
     ) {
-        ("direct-wss", _, _, _) => RouteFeedback::direct(dc, media, &ip, timeout),
         ("cf-worker", Some(host), Some(edge), Some(wire)) => {
             RouteFeedback::cf_worker(dc, media, &ip, host, timeout)
                 .with_peer(host.to_owned(), SocketAddr::new(edge, wire_port(wire)))
@@ -642,50 +597,14 @@ fn update_route(runtime: &Runtime, dc: u32, spec: &RouteSpec, result: &RouteDiag
     };
     if let Some(latency_ms) = result.mtproto_ms {
         confirm_route(&feedback, Duration::from_millis(latency_ms));
-    } else if result.failed_stage == Some("mtproto") && spec.transport != "direct-wss" {
+    } else if result.failed_stage == Some("mtproto") {
         // Отказ отдельной пробы не отменяет уже подтверждённый маршрут через другой транспорт.
-        reject_route(&feedback, false);
+        reject_route(&feedback);
     }
 }
 
 fn wire_port(wire: &str) -> u16 {
     if wire == "ws/80" { 80 } else { 443 }
-}
-
-async fn probe_tcp(runtime: &Runtime, spec: RouteSpec, ip: IpAddr) -> RouteDiagnostic {
-    let mut result = RouteDiagnostic::empty(spec.transport, spec.domain, Some(ip));
-    let started = std::time::Instant::now();
-    let stream = match tokio::time::timeout(
-        TCP_TIMEOUT,
-        runtime
-            .outbound()
-            .connect(&ip.to_string(), 443, TCP_TIMEOUT),
-    )
-    .await
-    {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => {
-            result.fail("tcp", error.to_string());
-            return result;
-        }
-        Err(_) => {
-            result.fail("tcp", "истёк тайм-аут TCP connect".into());
-            return result;
-        }
-    };
-    result.tcp_ms = Some(elapsed_ms(started));
-    result.wire = Some("tcp");
-    let mut stream = stream;
-    let started = std::time::Instant::now();
-    match tokio::time::timeout(MTPROTO_TIMEOUT, probe_res_pq(&mut stream)).await {
-        Ok(Ok(_)) => {
-            result.mtproto_ms = Some(elapsed_ms(started));
-            result.state = "healthy";
-        }
-        Ok(Err(error)) => result.fail("mtproto", error),
-        Err(_) => result.fail("mtproto", "истёк тайм-аут req_pq_multi/resPQ".into()),
-    }
-    result
 }
 
 async fn probe_wss(
@@ -695,15 +614,7 @@ async fn probe_wss(
     deadline: Instant,
 ) -> RouteDiagnostic {
     let mut result = RouteDiagnostic::empty(spec.transport, spec.domain.clone(), None);
-    let (ips, dns_ms) = if spec.transport == "direct-wss" {
-        match spec.target_ip {
-            Some(target_ip) => (vec![target_ip], None),
-            None => {
-                result.fail("dns", "неизвестен IP Telegram DC для direct WSS".into());
-                return result;
-            }
-        }
-    } else if !runtime.cf_ips().is_empty() {
+    let (ips, dns_ms) = if !runtime.cf_ips().is_empty() {
         (runtime.cf_ips().to_vec(), None)
     } else {
         result.selected_ip = None;
@@ -728,11 +639,7 @@ async fn probe_wss(
     result.dns_ms = dns_ms;
     let candidates = ips
         .into_iter()
-        .take(if spec.transport == "direct-wss" {
-            1
-        } else {
-            MAX_EDGE_ATTEMPTS
-        })
+        .take(MAX_EDGE_ATTEMPTS)
         .map(|ip| ip.to_string())
         .collect::<Vec<_>>();
     if candidates.is_empty() {
@@ -740,11 +647,7 @@ async fn probe_wss(
         return result;
     }
 
-    let mode = if spec.transport == "direct-wss" {
-        CfTransportMode::Tls
-    } else {
-        runtime.cf_transport()
-    };
+    let mode = runtime.cf_transport();
     // Сохраняем измеренные ошибки, даже если следующая попытка исчерпает лимит маршрута.
     let errors = Mutex::new(Vec::new());
     let observed = &errors;
@@ -1026,12 +929,12 @@ mod tests {
         RouteDiagnostic, RouteSpec, dc_state, route_failure_state, route_requires_target_ip,
     };
 
-    fn targets(direct: bool, public: bool) -> Vec<super::TargetRoutes> {
+    fn targets(public: bool) -> Vec<super::TargetRoutes> {
         let runtime = super::Runtime::new(crate::outbound::OutboundConnector::direct())
             .with_cf_worker_domains(vec!["worker.example".into(), "unused.example".into()])
             .with_cf_domain_pool(vec!["proxy.example".into()], public, Default::default())
             .with_cf_transport(super::CfTransportMode::Plain);
-        super::route_specs(&runtime, direct)
+        super::route_specs(&runtime)
     }
 
     fn simulated_result(spec: &RouteSpec, healthy: bool) -> RouteDiagnostic {
@@ -1048,7 +951,7 @@ mod tests {
     #[tokio::test]
     async fn подтверждённый_worker_пропускает_публичный_резерв_и_следующий_worker() {
         let report = super::check_routes(
-            &targets(false, true),
+            &targets(true),
             false,
             |spec, _| async move {
                 let domain = spec.domain.as_deref().unwrap();
@@ -1077,9 +980,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worker_proxy_и_явно_включённый_direct_дают_независимые_результаты() {
+    async fn only_cloudflare_routes_are_checked_even_after_all_failures() {
         let report = super::check_routes(
-            &targets(true, false),
+            &targets(false),
             false,
             |spec, _| async move {
                 let healthy = match spec.transport {
@@ -1087,8 +990,7 @@ mod tests {
                     "cf-proxy" if spec.domain.as_deref().unwrap().ends_with(".proxy.example") => {
                         spec.dc == 2 || spec.dc == 3
                     }
-                    "direct-wss" => spec.dc == 4 && !spec.is_media,
-                    _ => false,
+                    other => panic!("unexpected route {other}"),
                 };
                 simulated_result(&spec, healthy)
             },
@@ -1103,7 +1005,7 @@ mod tests {
                 .iter()
                 .map(|dc| dc.state)
                 .collect::<Vec<_>>(),
-            ["healthy", "healthy", "healthy", "partial", "blocked"]
+            ["healthy", "healthy", "healthy", "blocked", "blocked"]
         );
         let dc2 = &report.data_centers[1];
         assert!(
@@ -1116,19 +1018,17 @@ mod tests {
                 .iter()
                 .any(|r| r.transport == "cf-proxy" && r.state == "healthy")
         );
-        assert!(
-            dc2.routes
+        assert!(report.data_centers.iter().all(|dc| {
+            dc.routes
                 .iter()
-                .any(|r| r.transport == "direct-wss" && r.state == "blocked")
-        );
-        let dc5 = &report.data_centers[4];
-        assert!(dc5.routes.iter().any(|r| r.transport == "tcp-fallback"));
+                .all(|r| matches!(r.transport, "cf-worker" | "cf-proxy" | "cf-h2"))
+        }));
     }
 
     #[tokio::test]
     async fn все_маршруты_недоступны() {
         let report = super::check_routes(
-            &targets(false, false),
+            &targets(false),
             false,
             |spec, _| async move { simulated_result(&spec, false) },
             |_, _| {},
@@ -1159,7 +1059,7 @@ mod tests {
         let cancelled = AtomicUsize::new(0);
         let started = tokio::time::Instant::now();
         let report = super::check_routes(
-            &targets(false, true),
+            &targets(true),
             true,
             |spec, _| {
                 let cancelled = &cancelled;
@@ -1196,7 +1096,7 @@ mod tests {
 
     #[test]
     fn cold_worker_probe_uses_dc3_media_endpoint() {
-        let routes = targets(false, false);
+        let routes = targets(false);
         let media = &routes
             .iter()
             .find(|r| r.dc == 3 && r.is_media)
@@ -1213,12 +1113,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn worker_allows_delayed_upgrade_and_mtproto_within_phase_deadline() {
-        let mut lanes = targets(false, false);
+        let mut lanes = targets(false);
         lanes.truncate(1);
         let lane = &mut lanes[0];
         lane.worker.truncate(1);
         lane.proxy.clear();
-        lane.tcp.clear();
         let report = super::check_routes(
             &lanes,
             false,
@@ -1245,7 +1144,7 @@ mod tests {
 
     #[test]
     fn auto_keeps_both_wire_failures_on_the_selected_edge() {
-        let lanes = targets(false, false);
+        let lanes = targets(false);
         let spec = &lanes[0].worker[0];
         let failure = |ip: &str, tls, phase, status, reason: &str| super::WireFailure {
             ip: ip.to_owned(),
@@ -1279,8 +1178,7 @@ mod tests {
 
     #[test]
     fn только_res_pq_может_пометить_dc_работающим() {
-        let mut route =
-            RouteDiagnostic::empty("direct-wss", Some("kws1.web.telegram.org".into()), None);
+        let mut route = RouteDiagnostic::empty("cf-proxy", Some("kws1.proxy.example".into()), None);
         assert_eq!(route.state, "unavailable");
         route.state = "healthy";
         assert_eq!(dc_state(&[route]), "healthy");
@@ -1289,7 +1187,7 @@ mod tests {
     #[tokio::test]
     async fn только_свои_запрещает_публичные_пробы_даже_в_расширенной_проверке() {
         let report = super::check_routes(
-            &targets(false, false),
+            &targets(false),
             true,
             |spec, _| async move {
                 match spec.transport {

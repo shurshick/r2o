@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -423,7 +422,7 @@ fn drain(attempts: &mut CfAttempts) -> Vec<String> {
 #[test]
 fn every_base_record_gets_a_second_attempt() {
     // Регрессионная проверка: удаление этого повтора заметно увеличивало
-    // число соединений, переходящих на TCP fallback (см. документацию CfAttempts).
+    // число соединений, исчерпавших доступные маршруты (см. CfAttempts).
     let domains = ["a.example".to_string(), "b.example".to_string()];
     let mut attempts = CfAttempts::new(2, &domains);
 
@@ -498,78 +497,6 @@ fn no_domains_means_no_attempts() {
     let mut attempts = CfAttempts::new(2, &[]);
 
     assert_eq!(attempts.next_domain(), None);
-}
-
-#[test]
-fn tcp_connect_timeout_skips_sibling_ws_domains() {
-    let timed_out = WsConnectResult::ConnectTimedOut("TCP connect timed out".into());
-    assert!(!should_try_next_ws_domain(&timed_out));
-    assert!(should_try_next_ws_domain(&WsConnectResult::TimedOut));
-}
-
-#[tokio::test]
-async fn direct_ws_hedges_sibling_hostname_and_cancels_the_loser() {
-    struct DropFlag(Arc<AtomicBool>);
-    impl Drop for DropFlag {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
-
-    let slow_cancelled = Arc::new(AtomicBool::new(false));
-    let slow_flag = Arc::clone(&slow_cancelled);
-    let (winner, failures) = race_direct_ws_domains(
-        vec![
-            "kws2.web.telegram.org".into(),
-            "kws2-1.web.telegram.org".into(),
-        ],
-        move |domain| {
-            let slow_flag = Arc::clone(&slow_flag);
-            async move {
-                if domain == "kws2.web.telegram.org" {
-                    let _drop_flag = DropFlag(slow_flag);
-                    std::future::pending::<Result<String, WsConnectResult>>().await
-                } else {
-                    Ok(domain)
-                }
-            }
-        },
-    )
-    .await;
-
-    assert_eq!(
-        winner,
-        Some((
-            "kws2-1.web.telegram.org".into(),
-            "kws2-1.web.telegram.org".into()
-        ))
-    );
-    assert!(failures.is_empty());
-    assert!(slow_cancelled.load(Ordering::SeqCst));
-}
-
-#[tokio::test]
-async fn direct_ws_stops_sibling_dial_after_tcp_connect_timeout() {
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let attempts_for_connect = Arc::clone(&attempts);
-    let (winner, failures) = race_direct_ws_domains(
-        vec![
-            "kws2.web.telegram.org".into(),
-            "kws2-1.web.telegram.org".into(),
-        ],
-        move |domain| {
-            let attempts = Arc::clone(&attempts_for_connect);
-            async move {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                Err::<String, WsConnectResult>(WsConnectResult::ConnectTimedOut(domain))
-            }
-        },
-    )
-    .await;
-
-    assert!(winner.is_none());
-    assert_eq!(attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(failures.len(), 1);
 }
 
 #[test]

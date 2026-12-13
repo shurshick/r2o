@@ -807,7 +807,13 @@ mod tests {
     async fn здоровье_маршрута_ждёт_первый_ответ_mtproto_после_запроса() {
         let response_state = Arc::new(tokio::sync::Mutex::new(MtprotoResponseState::NotSent));
         let sink = Arc::new(tokio::sync::Mutex::new(TestSink { fail_send: false }));
-        let feedback = RouteFeedback::direct(997, false, "149.154.167.50", Duration::from_secs(1));
+        let feedback = RouteFeedback::cf_worker(
+            997,
+            false,
+            "149.154.167.50",
+            "mock.example",
+            Duration::from_secs(1),
+        );
 
         assert!(
             record_first_mtproto_response(&response_state)
@@ -839,7 +845,13 @@ mod tests {
     async fn ошибка_отправки_не_подтверждает_здоровье_mtproto() {
         let response_state = Arc::new(tokio::sync::Mutex::new(MtprotoResponseState::NotSent));
         let sink = Arc::new(tokio::sync::Mutex::new(TestSink { fail_send: true }));
-        let feedback = RouteFeedback::direct(998, false, "149.154.167.51", Duration::from_secs(1));
+        let feedback = RouteFeedback::cf_worker(
+            998,
+            false,
+            "149.154.167.51",
+            "mock.example",
+            Duration::from_secs(1),
+        );
 
         assert!(
             send_application_frame(
@@ -863,7 +875,13 @@ mod tests {
     async fn непустая_некорректная_binary_рамка_не_подтверждает_маршрут() {
         let response_state = Arc::new(tokio::sync::Mutex::new(MtprotoResponseState::NotSent));
         let sink = Arc::new(tokio::sync::Mutex::new(TestSink { fail_send: false }));
-        let feedback = RouteFeedback::direct(996, false, "149.154.167.52", Duration::from_secs(1));
+        let feedback = RouteFeedback::cf_worker(
+            996,
+            false,
+            "149.154.167.52",
+            "mock.example",
+            Duration::from_secs(1),
+        );
         send_application_frame(
             &sink,
             &response_state,
@@ -903,7 +921,13 @@ mod tests {
         let state = Arc::new(tokio::sync::Mutex::new(MtprotoResponseState::NotSent));
         let sink = Arc::new(tokio::sync::Mutex::new(TestSink { fail_send: false }));
         let first_request = tokio::sync::Notify::new();
-        let feedback = RouteFeedback::direct(997, false, "149.154.167.50", Duration::from_secs(1));
+        let feedback = RouteFeedback::cf_worker(
+            997,
+            false,
+            "149.154.167.50",
+            "mock.example",
+            Duration::from_secs(1),
+        );
         send_application_frame(&sink, &state, &feedback, &first_request, vec![1, 2, 3])
             .await
             .unwrap();
@@ -928,7 +952,13 @@ mod tests {
     async fn полный_валидный_mtproto_пакет_подтверждает_маршрут() {
         let response_state = Arc::new(tokio::sync::Mutex::new(MtprotoResponseState::NotSent));
         let sink = Arc::new(tokio::sync::Mutex::new(TestSink { fail_send: false }));
-        let feedback = RouteFeedback::direct(995, false, "149.154.167.53", Duration::from_secs(1));
+        let feedback = RouteFeedback::cf_worker(
+            995,
+            false,
+            "149.154.167.53",
+            "mock.example",
+            Duration::from_secs(1),
+        );
         send_application_frame(
             &sink,
             &response_state,

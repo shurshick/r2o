@@ -131,7 +131,7 @@ pub struct DcMapStore {
 }
 
 /// Получить точные пары адрес/порт из проверенной карты для набора nft.
-/// CDN включаются: Rust пропустит их только прямым TCP к исходному адресу.
+/// Адреса CDN обслуживает только Worker с точным назначением.
 pub fn endpoint_pairs(snapshot: &DcSnapshot, allowed_ports: &[u16]) -> Vec<(IpAddr, u16)> {
     let mut pairs = BTreeSet::new();
     for endpoint in &snapshot.endpoints {
@@ -1471,7 +1471,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             select_transparent_route(&init, Some(&cdn)),
-            TransparentSelection::DirectTcp {
+            TransparentSelection::WorkerOnly {
                 dc: 203,
                 is_media: true
             }

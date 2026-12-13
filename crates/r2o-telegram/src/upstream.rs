@@ -12,7 +12,7 @@ use futures_util::future::BoxFuture;
 use ring::rand::{SecureRandom, SystemRandom};
 use tg_ws_proxy_rs::router::{
     BridgeEnd, InterceptedRoute, MediaBridge, MediaClient, RouteRequest, RouterPolicy,
-    RouterUpstream, TcpObserver, WorkerPort, WsObserver,
+    RouterUpstream, WorkerPort, WsObserver,
 };
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
@@ -23,16 +23,12 @@ use zeroize::Zeroizing;
 
 use crate::config::{CfTransportMode, Config};
 use crate::crypto::ProtoTag;
-use crate::dc_map::RouteLookupError;
 use crate::response_observer::MtprotoResponseObserver;
 use crate::routing::{self, RouteFeedback, Upstream, WsFraming};
 use crate::runtime::Runtime;
 use crate::server::RunError;
-use crate::stats::{
-    ConnectionGuard, ConnectionTelemetry, RouteAttemptGuard, RuntimeStats, WssConnectionGuard,
-};
-use crate::transparent::{self, TransparentSelection};
-use crate::transparent_proxy::{self, DirectRecoveryKey};
+use crate::stats::{ConnectionGuard, ConnectionTelemetry, WssConnectionGuard};
+use crate::{transparent, transparent_proxy};
 
 struct Policy {
     config: Arc<Config>,
@@ -81,108 +77,52 @@ impl RouterPolicy for Policy {
         if abridged_prefix {
             header[0] = 0;
         }
-        let init = transparent::parse_client_init_with_secrets(header, &secrets)?;
-        let resolved = map.resolve_transparent_client(destination.ip(), destination.port(), &init);
-        if abridged_prefix && resolved.is_err() {
-            return None;
-        }
-        let worker_port = match &resolved {
-            Ok((ep, crate::dc_map::RouteMapSource::OfficialCache))
-                if destination.port() == 5222 && ep.port == 5222 =>
-            {
-                if ep.this_port_only || ep.cdn || ep.tcpo_only || init.used_official_secret {
-                    WorkerPort::Require5222
-                } else {
-                    WorkerPort::Prefer5222
-                }
-            }
-            _ => WorkerPort::Standard,
+        let reject = |reason| {
+            let guard = self.runtime.stats().connection_started();
+            guard.telemetry().reject_destination(destination, reason);
+            None
         };
-        let direct = |dc, media| {
-            let key = (
-                destination,
-                dc,
-                media,
-                init.proto,
-                self.runtime.outbound().network().generation(),
-            );
-            (self.config.tcp_fallback_timeout != 0 && !transparent_proxy::direct_tcp_cooling(&key))
-                .then(|| {
-                    InterceptedRoute::Direct(Arc::new(TcpFeedback::new(
-                        destination,
-                        TcpPath::Passthrough(key),
-                        Arc::clone(self.runtime.stats()),
-                        self.runtime.stats().connection_started(),
-                    )))
-                })
+        let Some(init) = transparent::parse_client_init_with_secrets(header, &secrets) else {
+            return reject("invalid_handshake");
         };
-        let choice = match resolved {
-            Ok((endpoint, _)) => {
-                let choice = transparent::select_transparent_route(&init, Some(&endpoint));
-                match choice {
-                    TransparentSelection::DirectTcp { is_media, .. }
-                        if worker_port == WorkerPort::Require5222 =>
-                    {
-                        TransparentSelection::Wss {
-                            dc: endpoint.id,
-                            is_media,
-                        }
-                    }
-                    TransparentSelection::DirectTcp { is_media, .. } => {
-                        return direct(Some(endpoint.id), is_media);
-                    }
-                    other => other,
-                }
-            }
-            Err(error) if transparent_proxy::should_forward_unmapped_direct(&error, &init) => {
-                map.request_refresh();
-                if error == RouteLookupError::AddressNotListed
-                    && let Some(dc) = transparent_proxy::dc_candidate_for_unmapped(destination)
-                    && crate::routing::has_cf_fallback(&self.config, &self.runtime)
-                {
-                    TransparentSelection::Wss {
-                        dc,
-                        is_media: init.is_media,
-                    }
-                } else {
-                    return direct(init.dc, init.is_media);
-                }
-            }
-            Err(_) => return None,
+        let (dc, is_media, worker_port) =
+            match transparent_proxy::resolve_intercept(map, destination, &init, abridged_prefix) {
+                Ok(route) => route,
+                Err(reason) => return reject(reason),
+            };
+        let dc = i16::try_from(dc).ok()?;
+        let dc_idx = if is_media { -dc } else { dc };
+        let proto = match init.proto {
+            ProtoTag::Abridged => tg_ws_proxy_rs::crypto::ProtoTag::Abridged,
+            ProtoTag::Intermediate => tg_ws_proxy_rs::crypto::ProtoTag::Intermediate,
+            ProtoTag::PaddedIntermediate => tg_ws_proxy_rs::crypto::ProtoTag::PaddedIntermediate,
         };
-        match choice {
-            TransparentSelection::Reject | TransparentSelection::DirectTcp { .. } => None,
-            TransparentSelection::Wss { dc, is_media } => {
-                let dc = i16::try_from(dc).ok()?;
-                let dc_idx = if is_media { -dc } else { dc };
-                let proto = match init.proto {
-                    ProtoTag::Abridged => tg_ws_proxy_rs::crypto::ProtoTag::Abridged,
-                    ProtoTag::Intermediate => tg_ws_proxy_rs::crypto::ProtoTag::Intermediate,
-                    ProtoTag::PaddedIntermediate => {
-                        tg_ws_proxy_rs::crypto::ProtoTag::PaddedIntermediate
-                    }
-                };
-                let secret = if init.used_official_secret {
-                    Some(
-                        secrets
-                            .into_iter()
-                            .find(|key| crate::crypto::parse_handshake(header, key).is_some())?,
-                    )
-                } else {
-                    None
-                };
-                Some(InterceptedRoute::Tunnel {
-                    dc_idx,
-                    proto,
-                    worker_port,
-                    secret,
-                })
-            }
-        }
+        let secret = if init.used_official_secret {
+            Some(
+                secrets
+                    .into_iter()
+                    .find(|key| crate::crypto::parse_handshake(header, key).is_some())?,
+            )
+        } else {
+            None
+        };
+        Some(InterceptedRoute::Tunnel {
+            dc_idx,
+            proto,
+            worker_port,
+            secret,
+        })
     }
 
     fn dc_destination(&self, dc: u32, media: bool) -> Option<SocketAddr> {
-        self.runtime.dc_map().mtproto_destination(dc, media)
+        let destination = self.runtime.dc_map().mtproto_destination(dc, media);
+        if destination.is_none() {
+            let guard = self.runtime.stats().connection_started();
+            let telemetry = guard.telemetry();
+            telemetry.set_dc(dc, media);
+            telemetry.finish("dc_unavailable", None);
+        }
+        destination
     }
 
     fn select_upstream(&self, request: RouteRequest) -> BoxFuture<'_, Option<RouterUpstream>> {
@@ -199,7 +139,6 @@ impl RouterPolicy for Policy {
             let telemetry = guard.telemetry();
             telemetry.set_dc(dc, media);
             telemetry.set_stage("routing");
-            let target = destination.ip().to_string();
             let mut route = routing::Route::new(
                 peer,
                 &self.config,
@@ -215,30 +154,7 @@ impl RouterPolicy for Policy {
                 route.worker_media_fallback =
                     self.runtime.dc_map().worker_media_fallback(dc, destination);
             }
-            let unlisted_cf = intercepted
-                && transparent_proxy::dc_candidate_for_unmapped(destination) == Some(dc)
-                && self
-                    .runtime
-                    .dc_map()
-                    .resolve(destination.ip(), destination.port(), media, Some(dc))
-                    .is_err();
-            let worker = if worker_port != WorkerPort::Standard {
-                route.worker_5222(destination).await
-            } else {
-                None
-            };
-            let selected = if let Some(worker) = worker {
-                Some(worker)
-            } else if worker_port == WorkerPort::Require5222 {
-                route.tcp_last_resort(&destination.to_string(), "точный TCP 5222")
-            } else if unlisted_cf {
-                route
-                    .cf_tiers(&target, "адрес отсутствует в карте DC")
-                    .await
-                    .or_else(|| route.tcp_last_resort(&target, "облачные маршруты недоступны"))
-            } else {
-                routing::select_upstream(&route, &target).await
-            }?;
+            let selected = route.connect(destination, worker_port, intercepted).await?;
             Some(match selected {
                 Upstream::Ws {
                     ws,
@@ -247,7 +163,6 @@ impl RouterPolicy for Policy {
                     feedback,
                 } => {
                     let (branch, transport) = match route_type {
-                        "прямой WSS" => ("direct", "direct_wss"),
                         "WSS через Cloudflare Worker" => ("fallback", "cloudflare_worker"),
                         _ => ("fallback", "cloudflare_proxy"),
                     };
@@ -287,7 +202,10 @@ impl RouterPolicy for Policy {
                             _wss: self.runtime.stats().wss_connection(),
                             pending: Mutex::new(WssResponse::default()),
                             request: Notify::new(),
-                            watch_media: media || unlisted_cf,
+                            watch_media: media
+                                || (intercepted
+                                    && transparent_proxy::dc_candidate_for_unmapped(destination)
+                                        == Some(dc)),
                         }),
                     }
                 }
@@ -308,83 +226,8 @@ impl RouterPolicy for Policy {
                         runtime: Arc::clone(&self.runtime),
                     }))
                 }
-                Upstream::Tcp(_) => RouterUpstream::Tcp {
-                    observer: Arc::new(TcpFeedback::new(
-                        destination,
-                        TcpPath::Fallback {
-                            dc,
-                            media,
-                            target: if worker_port == WorkerPort::Require5222 {
-                                destination.to_string()
-                            } else {
-                                target
-                            },
-                            cooldown: route.tcp_fallback_failure_cooldown(),
-                        },
-                        Arc::clone(self.runtime.stats()),
-                        guard,
-                    )),
-                },
             })
         })
-    }
-}
-
-enum TcpPath {
-    Passthrough(DirectRecoveryKey),
-    Fallback {
-        dc: u32,
-        media: bool,
-        target: String,
-        cooldown: Duration,
-    },
-}
-
-impl TcpPath {
-    fn labels(&self) -> (&'static str, &'static str) {
-        match self {
-            Self::Passthrough(_) => ("direct", "tcp_passthrough"),
-            Self::Fallback { .. } => ("fallback", "tcp_fallback"),
-        }
-    }
-}
-
-struct TcpFeedback {
-    destination: SocketAddr,
-    path: TcpPath,
-    stats: Arc<RuntimeStats>,
-    telemetry: ConnectionTelemetry,
-    attempt: Mutex<Option<RouteAttemptGuard>>,
-    _guard: ConnectionGuard,
-}
-
-impl TcpFeedback {
-    fn new(
-        destination: SocketAddr,
-        path: TcpPath,
-        stats: Arc<RuntimeStats>,
-        guard: ConnectionGuard,
-    ) -> Self {
-        let telemetry = guard.telemetry();
-        if let TcpPath::Passthrough((_, Some(dc), media, _, _)) = &path {
-            telemetry.set_dc(*dc, *media);
-        }
-        let (branch, transport) = path.labels();
-        let attempt = Mutex::new(Some(telemetry.begin_attempt(branch, transport)));
-        Self {
-            destination,
-            path,
-            stats,
-            telemetry,
-            attempt,
-            _guard: guard,
-        }
-    }
-
-    fn finish_attempt(&self, status: &'static str) {
-        if let Some(attempt) = self.attempt.lock().expect("TCP attempt lock").take() {
-            attempt.finish(status);
-        }
     }
 }
 
@@ -398,59 +241,6 @@ fn bridge_end_label(reason: BridgeEnd) -> &'static str {
         BridgeEnd::UpstreamSendError => "upstream_send_error",
         BridgeEnd::Stalled => "stalled",
         BridgeEnd::TaskFailed => "task_failed",
-    }
-}
-
-impl TcpObserver for TcpFeedback {
-    fn connected(&self) {
-        if let TcpPath::Fallback {
-            dc, media, target, ..
-        } = &self.path
-        {
-            routing::record_tcp_connect_success(*dc, *media, target);
-        }
-        self.finish_attempt("connected");
-        let (branch, transport) = self.path.labels();
-        self.telemetry.select_transport(branch, transport);
-        self.telemetry
-            .set_upstream(None, self.destination.ip(), "tcp");
-    }
-
-    fn failed(&self, timed_out: bool) {
-        self.telemetry
-            .finish("tcp_connect_error", timed_out.then_some("tcp_connect"));
-        match &self.path {
-            TcpPath::Passthrough(key) => transparent_proxy::record_direct_tcp_failure(*key),
-            TcpPath::Fallback {
-                dc,
-                media,
-                target,
-                cooldown,
-            } => {
-                routing::record_tcp_connect_failure(*dc, *media, target, *cooldown);
-            }
-        }
-        self.finish_attempt("failed");
-        let (branch, transport) = self.path.labels();
-        self.telemetry.mark_cooldown(branch, transport);
-        self.stats
-            .record_failure(if timed_out { "tcp_timeout" } else { "tcp" });
-    }
-
-    fn upload(&self, bytes: usize) {
-        self.telemetry.record_client_bytes(bytes as u64);
-    }
-
-    fn download(&self, bytes: usize) {
-        self.telemetry.record_upstream_bytes(bytes as u64);
-    }
-
-    fn socket_error(&self, error: &io::Error) {
-        self.telemetry.socket_error(error);
-    }
-
-    fn finished(&self, reason: BridgeEnd) {
-        self.telemetry.finish(bridge_end_label(reason), None);
     }
 }
 
@@ -819,7 +609,7 @@ pub(crate) async fn run(
     proxy.ws_fail_cooldown = config.ws_fail_cooldown;
     proxy.ws_redirect_cooldown = config.ws_redirect_cooldown;
     proxy.ip_fail_cooldown = config.ip_fail_cooldown;
-    proxy.tcp_fallback_timeout = config.tcp_fallback_timeout;
+    proxy.tcp_fallback_timeout = 0;
     proxy.cf_connect_timeout = config.cf_connect_timeout;
     proxy.cf_fail_cooldown = config.cf_fail_cooldown;
     proxy.router = Some(Arc::new(Policy {
@@ -868,7 +658,6 @@ pub(crate) async fn run(
                 config.stats_socket_path.clone(),
                 Arc::clone(runtime.stats()),
                 Some(runtime),
-                config.direct_wss,
                 config.check_progress_path.clone(),
             )
             .await
@@ -911,9 +700,149 @@ pub(crate) async fn run(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::stats::RuntimeStats;
     use std::fs;
     use std::os::unix::fs::MetadataExt;
     use std::sync::Barrier;
+
+    #[test]
+    fn unlisted_destination_is_rejected_with_evidence_before_dial() {
+        let policy = Policy {
+            config: Arc::new(
+                Config::try_from_cli_line("--direct-wss --tcp-fallback-timeout 10").unwrap(),
+            ),
+            runtime: Arc::new(Runtime::new(crate::outbound::OutboundConnector::direct())),
+            interception_ip: None,
+        };
+        let mut header = crate::crypto::generate_relay_init(ProtoTag::Intermediate, -2);
+        let target = "149.154.165.253:443".parse().unwrap();
+        assert!(policy.intercepted_route(target, &mut header).is_none());
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&policy.runtime.stats().history_json().unwrap()).unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r["destination_ip"] == "149.154.165.253")
+            .unwrap();
+        assert_eq!(row["destination_port"], 443);
+        assert!(row["dc"].is_null() && row["route"].is_null() && row["is_media"].is_null());
+        assert_eq!(row["dc_lookup"], "address_not_listed");
+        assert_eq!(row["route_reason"], "unverified_destination");
+        assert_eq!(row["end"], "route_rejected");
+        assert!(row["attempts"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn required_worker_never_falls_back_to_proxy_or_direct_tcp() {
+        let config = Config::try_from_cli_line(
+            "--direct-wss --tcp-fallback-timeout 10 --cf-domain unused.example",
+        )
+        .unwrap();
+        let runtime = Runtime::new(crate::outbound::OutboundConnector::direct())
+            .with_cf_domain_pool(config.cf_domains.clone(), false, Default::default())
+            .with_cf_ips(vec!["127.0.0.1".parse().unwrap()]);
+        let policy = Policy {
+            config: Arc::new(config),
+            runtime: Arc::new(runtime),
+            interception_ip: None,
+        };
+        for (port, mode) in [
+            (443, WorkerPort::Require443),
+            (5222, WorkerPort::Require5222),
+        ] {
+            let result = policy
+                .select_upstream(RouteRequest {
+                    peer: "127.0.0.1:31123".parse().unwrap(),
+                    destination: SocketAddr::from(([192, 0, 2, 217], port)),
+                    dc: 2,
+                    media: true,
+                    intercepted: true,
+                    worker_port: mode,
+                })
+                .await;
+            assert!(result.is_none());
+            let rows: Vec<serde_json::Value> =
+                serde_json::from_slice(&policy.runtime.stats().history_json().unwrap()).unwrap();
+            let row = rows
+                .iter()
+                .find(|r| r["destination_ip"] == "192.0.2.217" && r["destination_port"] == port)
+                .unwrap();
+            assert_eq!(row["end"], "worker_required");
+            assert_eq!(row["route_reason"], format!("require_worker_{port}"));
+            assert!(row["attempts"].as_array().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_worker_and_proxy_leave_two_attempts_and_no_selected_route() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let config = Config::try_from_cli_line("--cf-worker-domain history-worker.example --cf-domain history-proxy.example --cf-ip 127.0.0.1 --cf-transport plain --direct-wss --tcp-fallback-timeout 10").unwrap();
+        let runtime = Runtime::new(crate::outbound::OutboundConnector::direct())
+            .with_cf_ips(config.cf_ips.clone())
+            .with_cf_transport(config.cf_transport)
+            .with_cf_worker_domains(config.cf_worker_domains.clone())
+            .with_cf_domain_pool(config.cf_domains.clone(), false, Default::default());
+        let policy = Policy {
+            config: Arc::new(config),
+            runtime: Arc::new(runtime),
+            interception_ip: None,
+        };
+        let edge = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = edge.local_addr().unwrap().port();
+        let server = async {
+            for code in [504, 403] {
+                let (mut socket, _) = edge.accept().await.unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    header.push(socket.read_u8().await.unwrap());
+                }
+                socket
+                    .write_all(
+                        format!("HTTP/1.1 {code} private\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        let request = RouteRequest {
+            peer: "127.0.0.1:31789".parse().unwrap(),
+            destination: "192.0.2.218:443".parse().unwrap(),
+            dc: 4,
+            media: false,
+            intercepted: false,
+            worker_port: WorkerPort::Standard,
+        };
+        let dial = crate::ws_client::TEST_WS_PORT.scope(port, policy.select_upstream(request));
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let (selected, ()) = tokio::join!(dial, server);
+            assert!(selected.is_none());
+        })
+        .await
+        .unwrap();
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&policy.runtime.stats().history_json().unwrap()).unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r["destination_ip"] == "192.0.2.218")
+            .unwrap();
+        assert!(row["route"].is_null());
+        assert_eq!(row["end"], "cf_exhausted");
+        assert_eq!(row["dc_lookup"], "mtproto");
+        assert_eq!(row["route_reason"], "cloudflare_only");
+        let attempts = row["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0]["transport"], "cloudflare_worker");
+        assert_eq!(attempts[0]["http_status"], 504);
+        assert_eq!(attempts[1]["transport"], "cloudflare_proxy");
+        assert_eq!(attempts[1]["http_status"], 403);
+        for attempt in attempts {
+            assert_eq!(attempt["candidate"], 1);
+            assert_eq!(attempt["result"], "http_error");
+            assert!(attempt["start_ms"].is_u64() && attempt["duration_ms"].is_u64());
+        }
+        for sensitive in ["private", ".example", "127.0.0.1", ":31789"] {
+            assert!(!row.to_string().contains(sensitive));
+        }
+    }
 
     #[test]
     fn redirect_repairs_only_recognized_prefix_at_known_destination() {
@@ -1225,6 +1154,9 @@ mod tests {
                 "cloudflare_proxy"
             }
         );
+        assert_eq!(row["attempts"][0]["transport"], row["route"]);
+        assert_eq!(row["attempts"][0]["result"], "connected");
+        assert_eq!(row["dc_lookup"], "mtproto");
         assert_eq!(row["end"], "upstream_closed");
         assert_eq!(row["ws_close_code"], 1000);
         assert!(row["timeout"].is_null());
@@ -1238,7 +1170,13 @@ mod tests {
         let stats = Arc::new(RuntimeStats::new());
         let guard = stats.connection_started();
         let feedback = WssFeedback {
-            feedback: RouteFeedback::direct(983, media, "192.0.2.3", Duration::from_secs(30)),
+            feedback: RouteFeedback::cf_worker(
+                983,
+                media,
+                "192.0.2.3",
+                "mock.example",
+                Duration::from_secs(30),
+            ),
             telemetry: guard.telemetry(),
             pending: Mutex::default(),
             request: Notify::new(),

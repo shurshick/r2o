@@ -16,21 +16,7 @@
   var ROW_DETAIL = '550 11.5px ' + SANS;
   var SVG_NS = "http://www.w3.org/2000/svg";
   var MAX_PARTICLES = 24;
-  var ROUTE_TONES = ["direct", "worker", "cloudflare", "tcp"];
-
-  var ROUTES = [
-    { transport: "direct_wss", label: "Прямой WSS" },
-    { transport: "cloudflare_worker", label: "Cloudflare Worker" },
-    { transport: "cloudflare_proxy", label: "Прокси Cloudflare" },
-    { transport: "tcp_passthrough", label: "Прямой TCP · диагностика" }
-  ];
-  var TRANSPORT_TO_LANE = {
-    direct_wss: 0,
-    cloudflare_worker: 1,
-    cloudflare_proxy: 2,
-    tcp_passthrough: 3,
-    tcp_fallback: 3
-  };
+  var ROUTE_TONES = ["worker", "cloudflare"];
   var ROUTE_WORDS = {
     idle: "резерв",
     connecting: "подключение",
@@ -49,13 +35,13 @@
   var DESKTOP = {
     client: { x: 16, y: 58, w: 142, h: 196 },
     core: { x: 282, y: 142, size: 158 },
-    routeRows: { x: 430, y: 44, w: 286, h: 55, gap: 10 },
+    routeRows: { x: 430, y: 76, w: 286, h: 74, gap: 24 },
     dcRows: { x: 792, y: 44, w: 152, h: 42, gap: 10 }
   };
   var MOBILE = {
     client: { x: 16, y: 15, w: 134, h: 173 },
     core: { x: 258, y: 83, size: 126 },
-    routeRows: { x: 16, y: 230, w: 328, h: 45, gap: 7 },
+    routeRows: { x: 16, y: 230, w: 328, h: 72, gap: 16 },
     dcRows: { x: 16, y: 469, w: 328, h: 25, gap: 4 }
   };
 
@@ -91,10 +77,6 @@
 
   function rgba(color, alpha) {
     return "rgba(" + (color[0] | 0) + "," + (color[1] | 0) + "," + (color[2] | 0) + "," + clamp(alpha, 0, 1) + ")";
-  }
-
-  function laneIndex(transport) {
-    return Object.prototype.hasOwnProperty.call(TRANSPORT_TO_LANE, transport) ? TRANSPORT_TO_LANE[transport] : -1;
   }
 
   function dcNumber(dc) {
@@ -763,9 +745,8 @@
       var dcs = (view.dcActivity || []).map(function (activity, index) {
         return "DC" + (index + 1) + ": активных " + activity.active + ", медиа " + activity.media + ", подтверждено " + activity.confirmed;
       }).join("; ");
-      var race = view.hedged.length ? " Параллельная гонка: победил " + view.hedged[0].winner + "." : "";
       var truncated = view.truncated ? " Показана ограниченная выборка сессий." : "";
-      canvas.setAttribute("aria-label", "Схема Telegram-прокси: " + view.caption + ". Маршруты: " + routes + ". " + dcs + "." + race + truncated);
+      canvas.setAttribute("aria-label", "Схема Telegram-прокси: " + view.caption + ". Маршруты: " + routes + ". " + dcs + "." + truncated);
       canvas.dataset.state = view.state;
     }
 

@@ -133,20 +133,6 @@
     if (h < 48) return h + " ч " + (m % 60) + " мин";
     return Math.floor(h / 24) + " дн " + (h % 24) + " ч";
   }
-  function telegramRouteName(route) {
-    return route === 1 ? "прямой WSS" :
-      route === 2 ? "Worker Cloudflare" :
-      route === 3 ? "CF proxy" : route === 4 ? "прямой TCP" : "неизвестный маршрут";
-  }
-  function telegramFailureStage(stage) {
-    return stage === 1 ? "DNS" :
-      stage === 2 ? "TCP" :
-      stage === 3 ? "TLS" :
-      stage === 4 ? "WebSocket" :
-      stage === 5 ? "MTProto" :
-      stage === 6 ? "настройка маршрута" : "неизвестный этап";
-  }
-  function telegramAge(ms) { return ms < 1000 ? "только что" : duration(ms); }
   function telegramMilliseconds(ms) {
     return Number.isFinite(Number(ms)) ? Math.max(0, Math.round(Number(ms))) + " мс" : "—";
   }
@@ -5793,10 +5779,8 @@
     routes.appendChild(routeHead);
     var routeGrid = el(doc, "div", "tg-route-grid");
     [
-      ["direct_wss", "Прямой WSS"],
       ["cloudflare_worker", "Cloudflare Worker"],
-      ["cloudflare_proxy", "Прокси Cloudflare"],
-      ["tcp_passthrough", "Прямой TCP"]
+      ["cloudflare_proxy", "Прокси Cloudflare"]
     ].forEach(function (item, index) {
       var card = el(doc, "article", "tg-route");
       card.setAttribute("data-tg-route-index", String(index));
@@ -5949,7 +5933,7 @@
       var selected = Number(counts.selected) || 0;
       var connecting = (Number(counts.connecting) || 0) + (Number(counts.race) || 0);
       var confirmed = lane && Number(lane.confirmed) || 0;
-      var history = flow && flow.routeResponses && index < 3 ? flow.routeResponses[index] : null;
+      var history = flow && flow.routeResponses ? flow.routeResponses[index] : null;
       entry.card.setAttribute("data-state", status);
       entry.card.setAttribute("data-tone",
         status === "selected" || status === "connected" ? "ok"
@@ -5973,7 +5957,7 @@
     }
     if (ui.flowCaption) {
       var caption = flow ? flow.caption : "Маршруты обновляются по живому трафику.";
-      if (flow && flow.state === "mixed" && !flow.hedged.length && !flow.truncated) {
+      if (flow && flow.state === "mixed" && !flow.truncated) {
         var centers = flow.dcActivity.flatMap(function (entry, i) { return entry.active ? ["DC" + (i + 1)] : []; });
         var channels = lanes.filter(function (lane) { return lane.counts && lane.counts.selected; }).length;
         if (centers.length && channels > 1) {
@@ -6030,9 +6014,12 @@
         rows.replaceChildren();
         history.slice(-24).reverse().forEach(function (r) {
           var row = el(doc, "li", "tg-check-route");
-          var route = { cloudflare_proxy: "CF Proxy", cloudflare_worker: "Worker", cloudflare_h2: "CF HTTP/2",
-            direct_wss: "Прямой WSS", tcp_fallback: "TCP", tcp_passthrough: "TCP" }[r.route] || "Без маршрута";
-          var end = { client_closed: "Клиент закрыл соединение", client_read_error: "Ошибка чтения от клиента",
+          var names = { cloudflare_proxy: "CF Proxy", cloudflare_worker: "Worker", cloudflare_h2: "CF HTTP/2" };
+          var route = names[r.route] || r.route || "Без маршрута";
+          var end = { route_rejected: "Маршрут отклонён", cf_exhausted: "Маршруты Cloudflare недоступны",
+            worker_required: "Для этого адреса нужен Worker", no_cf_routes: "Нет маршрутов Cloudflare",
+            routing_cancelled: "Подбор маршрута прерван", dc_unavailable: "Нет адреса для DC",
+            client_closed: "Клиент закрыл соединение", client_read_error: "Ошибка чтения от клиента",
             client_write_error: "Ошибка записи клиенту", upstream_closed: "Сервер закрыл соединение",
             upstream_read_error: "Ошибка чтения от сервера", upstream_send_error: "Ошибка отправки серверу",
             task_failed: "Задача прервана", stalled: "Тайм-аут", released: "Сессия завершена" }[r.end] || r.end;
@@ -6048,6 +6035,31 @@
             el(doc, "span", "", ["↑ " + telegramBytes(r.bytes_from_clients), "↓ " + telegramBytes(r.bytes_from_upstreams),
               observer, r.last_progress_ms && "последняя передача за " + telegramMilliseconds(r.ended_at_ms - r.last_progress_ms) + " до конца",
               r.cf_ray && "CF-Ray " + r.cf_ray].filter(Boolean).join(" · ")));
+          function target(record) {
+            var ip = record.destination_ip;
+            if (ip && ip.includes(":")) ip = "[" + ip + "]";
+            return ip && ip + (record.destination_port ? ":" + record.destination_port : "");
+          }
+          var lookup = { address_not_listed: "Адреса нет в карте DC", ambiguous: "Несколько вариантов DC",
+            port_not_allowed: "Порт не разрешён картой", media_mismatch: "Не совпал тип трафика",
+            dc_mismatch: "DC не совпал с картой", cdn_endpoint: "Адрес CDN", invalid_handshake: "Не распознано рукопожатие",
+            unconfirmed_dc: "DC не подтверждён", unsupported_worker_port: "Порт не поддерживается Worker" }[r.dc_lookup];
+          var reason = { prefer_worker_5222: "Сначала Worker на 5222", require_worker_5222: "Только Worker на 5222",
+            require_worker_443: "Только Worker на 443", cloudflare_only: "Только Cloudflare" }[r.route_reason];
+          var details = [target(r), lookup, reason,
+            r.attempts_dropped && "Пропущено ранних попыток " + r.attempts_dropped].filter(Boolean);
+          if (details.length) row.append(el(doc, "span", "", details.join(" · ")));
+          (r.attempts || []).forEach(function (attempt) {
+            var name = names[attempt.transport];
+            var result = { connected: "Соединение установлено", timeout: "Тайм-аут", connect_timeout: "Тайм-аут TCP",
+              dns_error: "Ошибка DNS", transport_error: "Ошибка транспорта", cooldown: "На паузе",
+              cancelled: "Отмена", busy: "Уже проверяется", capacity: "Достигнут лимит", http_error: "Ошибка HTTP",
+              dns: "Ошибка DNS", tcp: "Ошибка TCP", tls: "Ошибка TLS", http: "Ошибка HTTP/2",
+              mtproto: "Ошибка MTProto", memory: "Лимит памяти" }[attempt.result];
+            row.append(el(doc, "span", "", ["+" + attempt.start_ms + " мс", name + (attempt.candidate ? " №" + attempt.candidate : ""),
+              target(attempt), result, attempt.http_status && "HTTP " + attempt.http_status,
+              attempt.duration_ms + " мс"].filter(Boolean).join(" · ")));
+          });
           rows.appendChild(row);
         });
       } catch (_) {
@@ -6102,8 +6114,8 @@
       error: str(report.message) || "Не удалось запустить проверку маршрутов."
     };
     var phases = {
-      worker: "Cloudflare Worker", proxy: "настроенный прокси Cloudflare", direct: "прямой WSS",
-      fallback: "публичный резерв Cloudflare", tcp: "резервный TCP", extended: "расширенная проверка публичного пула"
+      worker: "Cloudflare Worker", proxy: "настроенный прокси Cloudflare",
+      fallback: "публичный резерв Cloudflare", extended: "расширенная проверка публичного пула"
     };
     if (status) {
       var result = states[report.state] || "Результат проверки не распознан.";
@@ -6134,9 +6146,9 @@
       unavailable: "не прошёл", unverified: "не подтверждено"
     };
     var transports = {
-      "direct-wss": "Прямой WSS", "cloudflare-worker": "Cloudflare Worker",
+      "cloudflare-worker": "Cloudflare Worker",
       "cloudflare-proxy": "Прокси Cloudflare", "cf-worker": "Cloudflare Worker",
-      "cf-proxy": "Прокси Cloudflare", "cf-h2": "Cloudflare /api", "tcp-fallback": "Резервный TCP"
+      "cf-proxy": "Прокси Cloudflare", "cf-h2": "Cloudflare /api"
     };
     var timings = [["dns_ms", "DNS"], ["tcp_ms", "TCP"], ["tls_ms", "TLS"],
       ["websocket_ms", "WebSocket"], ["mtproto_ms", "resPQ"], ["first_response_ms", "всего до resPQ"]];
@@ -6666,8 +6678,6 @@
   var api = {
     model: model, livePage: livePage, coveredBy: coveredBy, trackFor: trackFor, shapeLabel: shapeLabel,
     planGist: planGist, plural: plural, duration: duration,
-    telegramRouteName: telegramRouteName,
-    telegramFailureStage: telegramFailureStage,
     App: App
   };
   if (typeof module === "object" && module.exports) module.exports = api;

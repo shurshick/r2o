@@ -29,7 +29,6 @@ use crate::ws_client::{
     connect_cf_ws_for_dc_with_outbound_opts,
 };
 
-const TELEGRAM_TCP_PORT: u16 = 443;
 /// TL `gzip_packed#3072cfa1`.
 const GZIP_PACKED_CONSTRUCTOR: u32 = 0x3072_cfa1;
 /// Верхний предел распакованного `help.getConfig`, как C `TG_CONFIG_MAX_UNPACKED`.
@@ -56,14 +55,10 @@ type TelegramTransport = Obfuscated<Intermediate>;
 pub async fn fetch_config(runtime: &Runtime) -> Result<DcSnapshot, String> {
     let mut failures = Vec::new();
     let cf_domains = runtime.cf_domains();
-    let bootstrap = default_dc_bootstrap_ips();
-    for (dc, address) in bootstrap.iter().take(MAX_BOOTSTRAP_ATTEMPTS) {
-        match fetch_from_dc(runtime, address).await {
-            Ok(snapshot) => return Ok(snapshot),
-            Err(error) => failures.push(format!("DC{dc} {address}: {error}")),
-        }
+    if cf_domains.domains.is_empty() && worker_domains_for_discovery(runtime).is_empty() {
+        return Err("нет маршрутов Cloudflare для обновления карты DC".to_owned());
     }
-
+    let bootstrap = default_dc_bootstrap_ips();
     let mut tried_dcs = Vec::new();
     for dc in bootstrap.iter().map(|(dc, _)| *dc) {
         if tried_dcs.contains(&dc) {
@@ -191,19 +186,6 @@ pub(crate) fn validate_res_pq_probe_response(
     Ok(())
 }
 
-async fn fetch_from_dc(runtime: &Runtime, address: &str) -> Result<DcSnapshot, String> {
-    let mut stream = runtime
-        .outbound()
-        .connect(address, TELEGRAM_TCP_PORT, CONNECT_TIMEOUT)
-        .await
-        .map_err(|error| format!("TCP-соединение: {error}"))?;
-    stream
-        .set_nodelay(true)
-        .map_err(|error| format!("TCP_NODELAY: {error}"))?;
-
-    fetch_over_stream(&mut stream, |_| {}).await
-}
-
 async fn fetch_from_cf_dc(
     runtime: &Runtime,
     dc: u32,
@@ -290,7 +272,7 @@ async fn fetch_discovered_ws_config(
     })
     .await;
     if !confirmed {
-        reject_route(feedback, true);
+        reject_route(feedback);
     }
     result
 }
@@ -1036,6 +1018,13 @@ mod tests {
     fn диагностика_принимает_только_корректный_res_pq() {
         assert!(parse_res_pq_response(&valid_res_pq_bytes()).is_ok());
         assert!(parse_res_pq_response(&[0; 4]).is_err());
+    }
+
+    #[tokio::test]
+    async fn config_refresh_without_cloudflare_stops_before_bootstrap() {
+        let runtime = Runtime::new(OutboundConnector::direct());
+        let error = super::fetch_config(&runtime).await.unwrap_err();
+        assert!(error.contains("нет маршрутов Cloudflare"));
     }
 
     #[test]

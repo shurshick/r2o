@@ -1,5 +1,5 @@
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 const V4: u8 = 1;
 const V6: u8 = 2;
@@ -7,14 +7,12 @@ const UNKNOWN: u8 = V4 | V6;
 
 pub(crate) struct NetworkState {
     families: AtomicU8,
-    generation: AtomicUsize,
 }
 
 impl Default for NetworkState {
     fn default() -> Self {
         Self {
             families: AtomicU8::new(UNKNOWN),
-            generation: AtomicUsize::new(0),
         }
     }
 }
@@ -28,10 +26,6 @@ impl NetworkState {
             IpAddr::V6(_) => V6,
         };
         address.is_loopback() || self.families.load(Ordering::Relaxed) & family != 0
-    }
-
-    pub(crate) fn generation(&self) -> usize {
-        self.generation.load(Ordering::Relaxed)
     }
 }
 
@@ -106,7 +100,6 @@ mod linux {
                 }
             }
             state.families.store(local_families(), Ordering::Relaxed);
-            state.generation.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
     }

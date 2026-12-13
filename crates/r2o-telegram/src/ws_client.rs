@@ -126,26 +126,6 @@ where
     (None, failures)
 }
 
-const DIRECT_WS_HEDGE_DELAY: Duration = Duration::from_millis(125);
-static DIRECT_WS_DIALS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-
-async fn race_direct_ws_domains<T, F, Fut>(
-    domains: Vec<String>,
-    connect: F,
-) -> (Option<(String, T)>, Vec<(String, WsConnectResult)>)
-where
-    T: Send,
-    F: Fn(String) -> Fut + Clone + Send,
-    Fut: Future<Output = Result<T, WsConnectResult>> + Send,
-{
-    race_ws_candidates(domains, DIRECT_WS_HEDGE_DELAY, connect, |failures| {
-        failures
-            .iter()
-            .any(|(_, result)| !should_try_next_ws_domain(result))
-    })
-    .await
-}
-
 /// Суффикс медиасервера в журнале (`DC2` или `DC2m`).
 ///
 /// В журнале указывается признак медиасервера для каждого DC; эта функция
@@ -525,8 +505,6 @@ pub(crate) enum WsConnectResult {
     /// WebSocket-соединение установлено.
     Connected(TgWsStream, Option<u64>),
     /// Сервер вернул перенаправление (301/302/303/307/308).
-    /// Telegram иногда делает это при недоступности WS; вызывающий код должен
-    /// перейти на прямой TCP.
     Redirect(u16),
     /// HTTP-ответ без redirect и без успешного WebSocket upgrade.
     HttpStatus(u16),
@@ -544,16 +522,6 @@ pub(crate) enum WsConnectResult {
     TimedOut,
 }
 
-/// Результат перебора WSS-доменов одного DC.
-pub(crate) struct WsAttempt {
-    pub ws: Option<TgWsStream>,
-    /// Все имена вернули перенаправление: Telegram отключил WebSocket для этого
-    /// DC, а сеть не блокирует его.
-    pub all_redirects: bool,
-    /// TCP-подключение зависло: адрес не ответил.
-    pub connect_timed_out: bool,
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct WsProbeTiming {
     pub dns_ms: Option<u64>,
@@ -568,16 +536,6 @@ pub(crate) struct WsProbeError {
     pub reason: String,
     pub http_status: Option<u16>,
     pub timing: WsProbeTiming,
-}
-
-impl WsAttempt {
-    fn connected(ws: TgWsStream) -> Self {
-        Self {
-            ws: Some(ws),
-            all_redirects: false,
-            connect_timed_out: false,
-        }
-    }
 }
 
 /// CF принимает TLS-имя зоны, а HTTP Host выбирает DC Telegram.
@@ -1401,97 +1359,6 @@ pub fn cf_worker_path(dst: &str, dc: u32, is_media: bool) -> String {
     )
 }
 
-pub(crate) async fn connect_ws_for_dc_with_outbound(
-    ip: &str,
-    dc: u32,
-    is_media: bool,
-    timeout: Duration,
-    outbound: &OutboundConnector,
-) -> WsAttempt {
-    let domains = ws_domains(dc, is_media);
-    let media = media_tag(is_media);
-    let ip = ip.to_string();
-    let (winner, failures) = race_direct_ws_domains(domains, move |domain| {
-        let ip = ip.clone();
-        async move {
-            debug!(
-                "DC{}{}: проверка WS-домена {} через {}",
-                dc, media, domain, ip
-            );
-            let _dial = DIRECT_WS_DIALS
-                .acquire()
-                .await
-                .expect("семафор direct WSS неожиданно закрыт");
-            match connect_ws_with_path(&ip, &domain, None, "/apiws", true, true, timeout, outbound)
-                .await
-            {
-                WsConnectResult::Connected(ws, _) => Ok(ws),
-                result => {
-                    log_ws_domain_failure(dc, is_media, &domain, &result);
-                    Err(result)
-                }
-            }
-        }
-    })
-    .await;
-
-    if let Some((_, ws)) = winner {
-        return WsAttempt::connected(ws);
-    }
-
-    let mut all_redirects = !failures.is_empty();
-    let mut connect_timed_out = false;
-    for (_, result) in failures {
-        match result {
-            WsConnectResult::Redirect(_) => {}
-            WsConnectResult::ConnectTimedOut(_) => {
-                connect_timed_out = true;
-                all_redirects = false;
-            }
-            _ => all_redirects = false,
-        }
-    }
-
-    WsAttempt {
-        ws: None,
-        all_redirects,
-        connect_timed_out,
-    }
-}
-
-fn log_ws_domain_failure(dc: u32, is_media: bool, domain: &str, result: &WsConnectResult) {
-    let media = media_tag(is_media);
-    match result {
-        WsConnectResult::Connected(..) | WsConnectResult::Cooling => {}
-        WsConnectResult::Redirect(code) => warn!(
-            "DC{}{}: домен {} ответил кодом HTTP {} (перенаправление)",
-            dc, media, domain, code
-        ),
-        WsConnectResult::HttpStatus(code) => {
-            warn!(
-                "DC{}{}: WS-домен {} ответил HTTP {}",
-                dc, media, domain, code
-            )
-        }
-        WsConnectResult::DnsFailed(reason) | WsConnectResult::Failed(reason) => warn!(
-            "DC{}{}: ошибка WS-подключения к {}: {}",
-            dc, media, domain, reason
-        ),
-        WsConnectResult::TimedOut => warn!(
-            "DC{}{}: истекло время ожидания WS-подключения к {}",
-            dc, media, domain
-        ),
-        WsConnectResult::ConnectTimedOut(reason) => warn!(
-            "DC{}{}: ошибка WS-подключения к {}: {}",
-            dc, media, domain, reason
-        ),
-    }
-}
-
-fn should_try_next_ws_domain(result: &WsConnectResult) -> bool {
-    !matches!(result, WsConnectResult::ConnectTimedOut(_))
-}
-
 fn should_retry_cf_domain(result: &WsConnectResult) -> bool {
     matches!(
         result,
@@ -1568,10 +1435,7 @@ pub(crate) async fn connect_cf_domain_with_outbound_opts(
 /// первой: повтор добавил бы ещё один полный тайм-аут до перехода к следующему
 /// резервному маршруту.
 ///
-/// Вторая попытка необходима. Раньше она неявно выполнялась вместо отсутствующей
-/// записи `kws{N}-1`; удаление повтора заметно увеличивало долю подключений через
-/// часто заблокированный TCP fallback. В одной сети доля выросла с 5,9% до 11,4%,
-/// добавляя каждому такому соединению полный `--tcp-fallback-timeout`.
+/// Повтор сохраняет возможность открыть тот же CF Proxy после временного сбоя.
 struct CfAttempts<'a> {
     dc: u32,
     domains: &'a [String],

@@ -15,6 +15,7 @@ use crate::ws_client::TgWsStream;
 pub enum WorkerPort {
     Standard,
     Prefer5222,
+    Require443,
     Require5222,
 }
 

@@ -261,7 +261,7 @@ pub async fn run_with_listen(
     let fd_limit = crate::limits::soft_nofile_limit();
     let memory_budget_bytes = crate::limits::proxy_memory_budget();
     let connection_reserve = crate::limits::connection_reserve_bytes();
-    // D2O всегда включает direct WSS и потому добавляет RX-буфер к резерву.
+    // Передача через Cloudflare требует места для входного буфера WebSocket.
     let bytes_per_connection = connection_reserve.saturating_add(crate::limits::WS_RX_INITIAL);
     let configured_max = config
         .max_connections
@@ -329,17 +329,10 @@ pub async fn run_with_listen(
         let stats = Arc::clone(runtime.stats());
         let runtime = Arc::clone(&runtime);
         let path = config.stats_socket_path.clone();
-        let direct_wss = config.direct_wss;
         let progress_path = config.check_progress_path.clone();
         background_tasks.spawn(async move {
-            if let Err(error) = crate::stats::serve_with_runtime(
-                path,
-                stats,
-                Some(runtime),
-                direct_wss,
-                progress_path,
-            )
-            .await
+            if let Err(error) =
+                crate::stats::serve_with_runtime(path, stats, Some(runtime), progress_path).await
             {
                 warn!("Локальный сокет статистики TG не запущен: {error}");
             }

@@ -147,7 +147,7 @@ fn route_trace(store: &DcMapStore, dir: &Path) {
 
 fn print_route(name: &str, init: &ClientInit, selection: TransparentSelection) {
     match selection {
-        TransparentSelection::DirectTcp { dc, is_media } => println!(
+        TransparentSelection::WorkerOnly { dc, is_media } => println!(
             "route {name} ok=1 dc={dc} media={} proto={} tcp_only=1",
             u8::from(is_media),
             proto_number(init.proto)

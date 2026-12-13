@@ -1,80 +1,28 @@
 (function (global) {
 "use strict";
 
-const PROTOTYPE_GEOMETRY = Object.freeze({
-  width: 760,
-  height: 340,
-  client: Object.freeze([60, 170]),
-  hub: Object.freeze([230, 170]),
-  collector: Object.freeze([700, 170]),
-  laneY: Object.freeze([50, 125, 215, 290]),
-});
-const MOTION = Object.freeze({
-  maxParticles: 64,
-  maxSparks: 24,
-  maxRipples: 12,
-  attemptDurationMs: 1250,
-  failureDurationMs: 760,
-  responseDurationMs: 2200,
-  winnerDurationMs: 1250,
-  upstreamDurationMs: 300,
-  sparkDurationMs: 450,
-  fadeDurationMs: 300,
-  rippleDurationMs: 700,
-});
 const ROUTES = [
-  { transport: "direct_wss", label: "Прямой WSS" },
   { transport: "cloudflare_worker", label: "Cloudflare Worker" },
   { transport: "cloudflare_proxy", label: "Прокси Cloudflare" },
-  { transport: "tcp_passthrough", label: "Прямой TCP · диагностика" },
 ];
 
 const TRANSPORT_TO_LANE = new Map([
-  ["direct_wss", 0],
-  ["cloudflare_worker", 1],
-  ["cloudflare_proxy", 2],
-  ["cloudflare_h2", 2],
-  ["tcp_passthrough", 3],
-  ["tcp_fallback", 3],
+  ["cloudflare_worker", 0],
+  ["cloudflare_proxy", 1],
+  ["cloudflare_h2", 1],
 ]);
 
 const RESPONSE_TRANSPORT_TO_LANE = new Map([
-  ["direct-wss", 0],
-  ["cf-worker", 1],
-  ["cf-proxy", 2],
-  ["cf-h2", 2],
+  ["cf-worker", 0],
+  ["cf-proxy", 1],
+  ["cf-h2", 1],
 ]);
 
-const STATE_LABELS = {
-  idle: "резерв",
-  connecting: "подключение",
-  connected: "upstream готов",
-  selected: "активен",
-  race: "гонка",
-  cooldown: "на паузе",
-  failed: "отказ",
-  cancelled: "отменён",
-  skipped: "пропуск",
-};
-
-const STATUS_ORDER = ["selected", "race", "connecting", "connected", "cooldown", "failed", "cancelled", "skipped"];
-const VISIBLE_ROUTE_STATES = new Set(["selected", "race", "connecting", "connected", "cooldown", "failed", "cancelled"]);
-
-function sessionOrbState(session) {
-  const stage = session?.stage;
-  return ["accepted", "routing", "upstream_ready", "first_wss_binary_response"].includes(stage)
-    ? stage : "unknown";
-}
-
+const STATUS_ORDER = ["selected", "connecting", "connected", "cooldown", "failed", "cancelled", "skipped"];
 function telegramDcNumber(dc) {
   const number = Number(dc);
   if (number === 203) return 2;
   return Number.isInteger(number) && number >= 1 && number <= 5 ? number : null;
-}
-
-function telegramDcPosition(dc) {
-  const number = telegramDcNumber(dc);
-  return number === null ? null : PROTOTYPE_GEOMETRY.dcPositions[number - 1];
 }
 
 function telegramDcActivity(sessions) {
@@ -88,11 +36,6 @@ function telegramDcActivity(sessions) {
     if (session.telegram_response_seen === true) current.confirmed += 1;
   });
   return dcs;
-}
-
-function failureGateIndex(stage) {
-  const value = Number(stage);
-  return Number.isInteger(value) && value >= 1 && value <= 5 ? value - 1 : null;
 }
 
 function normalizeCooldowns(snapshot) {
@@ -122,36 +65,12 @@ function applyCooldowns(lanes, cooldowns) {
   return lanes;
 }
 
-function makePath(points) {
-  const cumulative = [0];
-  for (let index = 1; index < points.length; index += 1) {
-    cumulative.push(cumulative[index - 1]
-      + Math.hypot(points[index][0] - points[index - 1][0], points[index][1] - points[index - 1][1]));
-  }
-  return { points, cumulative, length: cumulative[cumulative.length - 1] };
-}
-
-function composeFlowPoints(routePoints, clientToHubPoints, direction) {
-  if (direction === "response") {
-    return [...routePoints.slice().reverse(), ...clientToHubPoints.slice(0, -1).reverse()];
-  }
-  if (direction === "request") return [...clientToHubPoints, ...routePoints.slice(1)];
-  return routePoints;
-}
-
 function transportLane(transport) {
   return TRANSPORT_TO_LANE.has(transport) ? TRANSPORT_TO_LANE.get(transport) : -1;
 }
 
 function routeState(value) {
-  return Object.hasOwn(STATE_LABELS, value) ? value : "idle";
-}
-
-function visibleRouteLanes(view) {
-  if (!Array.isArray(view?.lanes)) return [];
-  return view.lanes.filter(lane => Object.entries(lane.counts || {})
-    .some(([state, count]) => VISIBLE_ROUTE_STATES.has(state) && Number(count) > 0)
-      || Number(lane.cooldownCount) > 0);
+  return STATUS_ORDER.includes(value) ? value : "idle";
 }
 
 function eventState(value) {
@@ -160,7 +79,6 @@ function eventState(value) {
 }
 
 function routeDescription(transport, lane) {
-  if (transport === "tcp_passthrough" || transport === "tcp_fallback") return "Прямой TCP · диагностика";
   if (transport === "cloudflare_h2") return "Прокси Cloudflare по HTTP/2";
   return ROUTES[lane]?.label || "Транспорт не определён";
 }
@@ -173,10 +91,8 @@ function latestRouteFailure(snapshot) {
   if (!stage || !Number.isFinite(failureAge) ||
       (successDc && Number.isFinite(successAge) && failureAge > successAge)) return null;
   const routes = {
-    1: [0, "Прямой WSS"],
-    2: [1, "Cloudflare Worker"],
-    3: [2, "Прокси Cloudflare"],
-    4: [3, "Прямой TCP (диагностика)"],
+    2: [0, "Cloudflare Worker"],
+    3: [1, "Прокси Cloudflare"],
   };
   const stages = {
     1: "DNS",
@@ -239,12 +155,7 @@ function collectConfirmedTrafficDeltas(previousBySession, sessions) {
 function laneStatesForSession(session) {
   const states = ROUTES.map(() => "idle");
   const transports = ROUTES.map(route => route.transport);
-  let directLane = transportLane(session.direct_transport);
-  let fallbackLane = transportLane(session.fallback_transport);
-  if (directLane >= 0) {
-    transports[directLane] = session.direct_transport;
-    states[directLane] = routeState(session.direct_state);
-  }
+  const fallbackLane = transportLane(session.fallback_transport);
   if (fallbackLane >= 0) {
     transports[fallbackLane] = session.fallback_transport;
     states[fallbackLane] = routeState(session.fallback_state);
@@ -261,9 +172,7 @@ function laneStatesForSession(session) {
     transports[selectedLane] = session.selected_transport;
     states[selectedLane] = "selected";
   }
-  const connecting = states.map((state, lane) => state === "connecting" ? lane : -1).filter(lane => lane >= 0);
-  if (connecting.length > 1) connecting.forEach(lane => { states[lane] = "race"; });
-  return { states, transports, connecting: connecting.length > 1, selectedLane };
+  return { states, transports, selectedLane };
 }
 
 function motionRoutes(view) {
@@ -275,13 +184,13 @@ function motionRoutes(view) {
     const transport = session.selected_transport;
     const latest = (session.events || []).findLast(event => event.transport === transport);
     const status = transport === session.fallback_transport ? session.fallback_state
-      : transport === session.direct_transport ? session.direct_state : undefined;
+      : undefined;
     const selected = !["cancelled", "failed", "skipped"].includes(latest?.state || status);
     if (dc && selected && session.telegram_response_seen === true && selectedLane >= 0) {
       routes.set(`${selectedLane}:${dc}`, { lane: selectedLane, dc, state: "confirmed" });
     }
     states.forEach((state, lane) => {
-      if (state === "connecting" || state === "race" || state === "connected"
+      if (state === "connecting" || state === "connected"
           || (state === "selected" && selected && session.telegram_response_seen !== true)) {
         routes.set(`${lane}:pending`, { lane, dc: null, state: "discovery" });
       }
@@ -299,7 +208,7 @@ function summarize(snapshot, error) {
     return {
       state: "unavailable", caption: "Статистика маршрутов недоступна", transportLabel: "Недоступно",
       dcLabel: "DC неизвестен", lanes: ROUTES.map(route => ({ ...route, status: "idle", counts: {} })),
-      sessions: [], truncated: false, hedged: [], activeConnections: 0,
+      sessions: [], truncated: false, activeConnections: 0,
       acceptedConnections: 0, mediaSessions: 0, cooldowns: [], cooldownDurationMs: 0,
       dcActivity: telegramDcActivity([]), routeResponses: null, dcResponses: null,
     };
@@ -341,7 +250,7 @@ function summarize(snapshot, error) {
         state: "unavailable",
         caption: `Последняя ошибка: ${failure.stage} · ${failure.dc} · ${failure.route}`,
         transportLabel: "Недоступно", dcLabel: failure.dc, lanes, sessions: [],
-        truncated: Boolean(snapshot?.route_sessions_truncated), hedged: [], activeConnections,
+        truncated: Boolean(snapshot?.route_sessions_truncated), activeConnections,
         acceptedConnections, mediaSessions: 0, ...responseHistory,
         cooldowns, cooldownDurationMs, dcActivity: telegramDcActivity([]),
       };
@@ -354,7 +263,7 @@ function summarize(snapshot, error) {
           : "Нет активных соединений",
       transportLabel: cooldowns.length ? "Маршруты на паузе" : "Нет подключений",
       dcLabel: "DC неизвестен", lanes, sessions: [],
-      truncated: Boolean(snapshot?.route_sessions_truncated), hedged: [], activeConnections,
+      truncated: Boolean(snapshot?.route_sessions_truncated), activeConnections,
       acceptedConnections, mediaSessions: 0, ...responseHistory,
       cooldowns, cooldownDurationMs, dcActivity: telegramDcActivity([]),
     };
@@ -364,7 +273,7 @@ function summarize(snapshot, error) {
     return {
       state: "unavailable", caption: "Активные соединения есть, маршрут пока не определён", transportLabel: "Определяется",
       dcLabel: "DC неизвестен", lanes: emptyLanes, sessions: [],
-      truncated: Boolean(snapshot?.route_sessions_truncated), hedged: [], activeConnections,
+      truncated: Boolean(snapshot?.route_sessions_truncated), activeConnections,
       acceptedConnections, mediaSessions: 0, ...responseHistory,
       cooldowns, cooldownDurationMs, dcActivity: telegramDcActivity([]),
     };
@@ -405,14 +314,14 @@ function summarize(snapshot, error) {
       }
     });
     const laneIndex = selectedLaneFor(session);
-    if (laneIndex < 0 || !session.selected_transport || session.selected_transport.startsWith("tcp_")) return;
+    if (laneIndex < 0 || !session.selected_transport) return;
     const lane = lanes[laneIndex];
     lane.passedGate = Math.max(lane.passedGate || 0,
       session.stage === "first_wss_binary_response" ? 5
         : session.stage === "upstream_ready" ? 4 : 0);
   });
   const selectedLanes = lanes.filter(lane => lane.counts.selected);
-  const connectingLanes = lanes.filter(lane => lane.counts.connecting || lane.counts.race);
+  const connectingLanes = lanes.filter(lane => lane.counts.connecting);
   const failedLanes = lanes.filter(lane => lane.counts.failed || lane.counts.cooldown);
   const dcValues = new Set(sessions
     .map(({ dc }) => telegramDcNumber(dc))
@@ -427,37 +336,23 @@ function summarize(snapshot, error) {
         : connectingLanes.length > 1 ? "Несколько попыток" : failedLanes.length ? "Недоступно" : "Определяется";
   const selectedTransportKeys = new Set(sessionViews.map(({ session }) => session.selected_transport).filter(Boolean));
   const mixedRoutes = selectedTransportKeys.size > 1;
-  const hedged = sessionViews.flatMap(view => {
-    if (!view.connecting && view.selectedLane < 0) return [];
-    const hadTwoAttempts = (view.session.events || []).some((event, eventIndex, events) => event.state === "connecting"
-      && events.slice(eventIndex + 1).some(next => next.state === "connecting"
-        && transportLane(next.transport) >= 0 && transportLane(next.transport) !== transportLane(event.transport)));
-    const cancelled = view.states.map((state, lane) => state === "cancelled" ? lane : -1).filter(lane => lane >= 0);
-    return hadTwoAttempts && view.selectedLane >= 0 && cancelled.length
-      ? [{ winner: routeDescription(view.session.selected_transport, view.selectedLane),
-        losers: cancelled.map(lane => ROUTES[lane].label) }]
-      : [];
-  });
-  const anyConnecting = sessionViews.some(view => view.states.some(state => state === "connecting" || state === "race"));
+  const anyConnecting = connectingLanes.length > 0;
   const anySelected = selectedLanes.length > 0;
   const allFailed = !anySelected && !anyConnecting && failedLanes.length > 0
     && lanes.every(lane => ["idle", "failed", "cooldown", "cancelled", "skipped"].includes(lane.status));
   const state = anySelected ? (mixedRoutes ? "mixed" : "active")
-    : anyConnecting ? (sessionViews.some(view => view.connecting) ? "race" : "searching")
+    : anyConnecting ? "searching"
       : allFailed ? "unavailable" : "searching";
-  const caption = hedged.length
-    ? `Параллельная гонка: победил ${hedged[0].winner}, остальные попытки отменены · ${dcLabel}`
-    : mixedRoutes ? `Сессии используют разные маршруты · ${dcLabel}`
+  const caption = mixedRoutes ? `Сессии используют разные маршруты · ${dcLabel}`
       : selectedLanes.length > 1 ? `Активны несколько маршрутов · ${dcLabel}`
         : anySelected ? `Выбран маршрут ${selectedLanes[0].label} · ${dcLabel}`
-          : anyConnecting ? (sessionViews.some(view => view.connecting)
-            ? `Идёт параллельная гонка маршрутов · ${dcLabel}` : `Прокси устанавливает соединение · ${dcLabel}`)
+          : anyConnecting ? `Прокси устанавливает соединение · ${dcLabel}`
             : allFailed ? `Для активных соединений маршрут недоступен · ${dcLabel}`
               : `Маршрут определяется · ${dcLabel}`;
 
   return {
     state, caption, transportLabel, dcLabel, lanes, sessions,
-    truncated: Boolean(snapshot.route_sessions_truncated), hedged, activeConnections,
+    truncated: Boolean(snapshot.route_sessions_truncated), activeConnections,
     acceptedConnections, mediaSessions, ...responseHistory,
     cooldowns, cooldownDurationMs, dcActivity: telegramDcActivity(sessions),
   };
@@ -469,21 +364,14 @@ function mountTelegramFlow(canvas) {
 }
 
 global.R2oTelegramFlow = {
-  prototypeGeometry: PROTOTYPE_GEOMETRY,
-  motionProfile: MOTION,
   mountTelegramFlow,
   summarizeTelegramFlow: summarize,
-  composeFlowPoints,
-  sessionOrbState,
   telegramDcNumber,
-  telegramDcPosition,
   telegramDcActivity,
-  failureGateIndex,
   collectConfirmedTrafficDeltas,
   motionRoutes,
   routeDescription,
   hasCurrentRouteFailure,
-  visibleRouteLanes,
 };
 if (typeof module === "object" && module.exports) module.exports = global.R2oTelegramFlow;
 })(typeof window !== "undefined" ? window : globalThis);

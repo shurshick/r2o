@@ -6,7 +6,7 @@ use r2o_telegram::splitter::MsgSplitter;
 use r2o_telegram::transparent::{
     direct_stream_ciphers, parse_client_init, parse_client_init_with_secrets,
 };
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 
 #[test]
 fn transparent_mode_is_implicit_and_legacy_switch_is_rejected() {
@@ -257,15 +257,6 @@ fn прозрачный_режим_отличает_tls_и_неизвестны�
     let mut tls_client_hello = [0u8; 64];
     tls_client_hello[..5].copy_from_slice(&[0x16, 0x03, 0x01, 0x00, 0x10]);
     assert!(parse_client_init(&tls_client_hello).is_none());
-}
-
-#[test]
-fn transparent_mode_preserves_original_port_for_tcp_fallback() {
-    let original: SocketAddr = "192.0.2.10:58321".parse().unwrap();
-    assert_eq!(
-        r2o_telegram::transparent::tcp_fallback_target("fallback.example", original),
-        ("fallback.example".to_string(), 58321)
-    );
 }
 
 #[test]

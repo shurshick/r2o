@@ -27,36 +27,28 @@ pub struct ClientInit {
 /// Максимум секретов, как C `TG_TRANSPARENT_MAX_SECRETS`.
 pub const MAX_HANDSHAKE_SECRETS: usize = 16;
 
-/// Решение прозрачного маршрута, эквивалентное C `tg_transparent_select_route`.
+/// Ограничения транспорта для подтверждённого адреса Telegram.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransparentSelection {
-    /// Прямой TCP к исходному адресу: official secret, CDN/tcpo-only,
-    /// либо неизвестное назначение без DC-hint.
-    DirectTcp { dc: u32, is_media: bool },
+    /// Исходные байты должны дойти до точного адреса через Worker.
+    WorkerOnly { dc: u32, is_media: bool },
     /// WSS/CF-маршрут к найденному dcOption.
     Wss { dc: u32, is_media: bool },
-    /// Неизвестное назначение с DC-hint: WSS не выбирается.
+    /// Неподтверждённое назначение.
     Reject,
 }
 
-/// Выбрать direct/DD или WSS по найденному dcOption и данным рукопожатия.
+/// Выбрать Worker либо общий маршрут Cloudflare по найденному dcOption и данным рукопожатия.
 pub fn select_transparent_route(
     init: &ClientInit,
     endpoint: Option<&crate::dc_map::DcEndpoint>,
 ) -> TransparentSelection {
     let Some(endpoint) = endpoint else {
-        return if init.dc.is_none() {
-            TransparentSelection::DirectTcp {
-                dc: 0,
-                is_media: init.is_media,
-            }
-        } else {
-            TransparentSelection::Reject
-        };
+        return TransparentSelection::Reject;
     };
     let is_media = init.is_media || endpoint.media_only;
     if init.used_official_secret || endpoint.cdn || endpoint.tcpo_only {
-        TransparentSelection::DirectTcp {
+        TransparentSelection::WorkerOnly {
             dc: endpoint.id,
             is_media,
         }
@@ -138,11 +130,6 @@ fn prefix_matches(address: &[u8], network: &[u8], prefix: u8) -> bool {
     }
     let mask = u8::MAX << (8 - remaining_bits);
     address[full_bytes] & mask == network[full_bytes] & mask
-}
-
-/// Сохранить исходный порт при выборе TCP fallback-хоста.
-pub fn tcp_fallback_target(host: &str, original: SocketAddr) -> (String, u16) {
-    (host.to_string(), original.port())
 }
 
 pub fn dc_route_for_destination(ip: IpAddr) -> Option<(u32, bool)> {
@@ -389,11 +376,11 @@ mod tests {
     }
 
     #[test]
-    fn official_secret_and_tcpo_only_force_direct_tcp() {
+    fn official_secret_cdn_and_tcpo_only_require_exact_worker() {
         let listed = endpoint(false, false, false);
         assert_eq!(
             select_transparent_route(&init(Some(2), false, true), Some(&listed)),
-            TransparentSelection::DirectTcp {
+            TransparentSelection::WorkerOnly {
                 dc: 2,
                 is_media: false
             }
@@ -401,7 +388,7 @@ mod tests {
         let tcpo = endpoint(true, false, true);
         assert_eq!(
             select_transparent_route(&init(Some(2), false, false), Some(&tcpo)),
-            TransparentSelection::DirectTcp {
+            TransparentSelection::WorkerOnly {
                 dc: 2,
                 is_media: true
             }
@@ -409,7 +396,7 @@ mod tests {
         let cdn = endpoint(false, true, false);
         assert_eq!(
             select_transparent_route(&init(Some(2), false, false), Some(&cdn)),
-            TransparentSelection::DirectTcp {
+            TransparentSelection::WorkerOnly {
                 dc: 2,
                 is_media: false
             }
@@ -491,10 +478,7 @@ mod tests {
         );
         assert_eq!(
             select_transparent_route(&init(None, true, false), None),
-            TransparentSelection::DirectTcp {
-                dc: 0,
-                is_media: true
-            }
+            TransparentSelection::Reject
         );
     }
 }

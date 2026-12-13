@@ -2,12 +2,13 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use r2o_core::telegram_cf::{ATTEMPT_LIMIT, HISTORY_LIMIT};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -17,7 +18,6 @@ const MAX_COUNTER_KEYS: usize = 96;
 const MAX_TTFB_SAMPLES: usize = 128;
 const MAX_ACTIVE_ROUTE_SESSIONS: usize = 64;
 const MAX_ROUTE_EVENTS: usize = 6;
-const HISTORY_LIMIT: usize = 24;
 /// C `TG_ROUTE_HEALTH_COOLDOWN_MS`.
 const R2O_ROUTE_COOLDOWN_MS: u32 = 30_000;
 /// C `TG_CLIENT_LATENCY_SAMPLE_COUNT`.
@@ -216,9 +216,31 @@ pub struct ActiveRouteEvent {
     pub failure_stage: u32,
 }
 
-// Do not retain free-form error/close text, hosts, addresses or per-attempt logs.
+// Only numeric Telegram destinations, pool indices and fixed result codes.
+// Never retain client addresses, hostnames, MTProto bytes or free-form errors.
+#[derive(Serialize)]
+struct DialAttempt {
+    transport: &'static str,
+    candidate: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    destination_ip: Option<IpAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    destination_port: Option<u16>,
+    start_ms: u32,
+    duration_ms: u32,
+    result: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http_status: Option<u16>,
+}
+
 #[derive(Default, Serialize)]
 struct SessionDetails {
+    destination_ip: Option<IpAddr>,
+    destination_port: Option<u16>,
+    dc_lookup: Option<&'static str>,
+    route_reason: Option<&'static str>,
+    attempts: VecDeque<DialAttempt>,
+    attempts_dropped: u32,
     worker: Option<u16>,
     #[serde(serialize_with = "serialize_ray")]
     cf_ray: Option<u64>,
@@ -970,6 +992,59 @@ impl ConnectionTelemetry {
         }
     }
 
+    pub(crate) fn set_destination(
+        &self,
+        destination: SocketAddr,
+        lookup: &'static str,
+        reason: &'static str,
+    ) {
+        self.update_details(|d| {
+            d.destination_ip = Some(destination.ip());
+            d.destination_port = Some(destination.port());
+            d.dc_lookup = Some(lookup);
+            d.route_reason = Some(reason);
+        });
+    }
+
+    pub(crate) fn reject_destination(&self, destination: SocketAddr, lookup: &'static str) {
+        self.set_destination(destination, lookup, "unverified_destination");
+        self.finish("route_rejected", None);
+    }
+
+    pub(crate) fn dial(
+        &self,
+        transport: &'static str,
+        candidate: Option<u16>,
+        telegram_dst: Option<SocketAddr>,
+        deadline: tokio::time::Instant,
+    ) -> DialGuard<'_> {
+        let start_ms = (self.client_elapsed_us() / 1000).min(u32::MAX as u64) as u32;
+        let mut index = 0;
+        self.update_details(|details| {
+            if details.attempts.len() == ATTEMPT_LIMIT {
+                details.attempts.pop_front();
+                details.attempts_dropped += 1;
+            }
+            index = details.attempts_dropped + details.attempts.len() as u32;
+            details.attempts.push_back(DialAttempt {
+                transport,
+                candidate,
+                destination_ip: telegram_dst.map(|dst| dst.ip()),
+                destination_port: telegram_dst.map(|dst| dst.port()),
+                start_ms,
+                duration_ms: 0,
+                result: "cancelled",
+                http_status: None,
+            });
+        });
+        DialGuard {
+            telemetry: self,
+            index,
+            deadline,
+            result: None,
+        }
+    }
+
     pub(crate) fn set_ws_route(&self, worker: Option<u16>, ray: Option<u64>) {
         self.update_details(|d| {
             d.worker = worker;
@@ -1266,6 +1341,41 @@ impl ConnectionTelemetry {
     }
 }
 
+// One entry per candidate, independent of aggregate route counters. Parallel
+// attempts can finish out of order or be cancelled when another wins.
+pub(crate) struct DialGuard<'a> {
+    telemetry: &'a ConnectionTelemetry,
+    index: u32,
+    deadline: tokio::time::Instant,
+    result: Option<(&'static str, Option<u16>)>,
+}
+
+impl DialGuard<'_> {
+    pub(crate) fn finish(mut self, result: &'static str, status: Option<u16>) {
+        self.result = Some((result, status));
+    }
+}
+
+impl Drop for DialGuard<'_> {
+    fn drop(&mut self) {
+        let elapsed = (self.telemetry.client_elapsed_us() / 1000).min(u32::MAX as u64) as u32;
+        self.telemetry.update_details(|details| {
+            if let Some(index) = self.index.checked_sub(details.attempts_dropped)
+                && let Some(attempt) = details.attempts.get_mut(index as usize)
+            {
+                attempt.duration_ms = elapsed.saturating_sub(attempt.start_ms);
+                (attempt.result, attempt.http_status) = self.result.unwrap_or_else(|| {
+                    if tokio::time::Instant::now() >= self.deadline {
+                        ("timeout", None)
+                    } else {
+                        ("cancelled", None)
+                    }
+                });
+            }
+        });
+    }
+}
+
 pub struct RouteAttemptGuard {
     telemetry: ConnectionTelemetry,
     branch: &'static str,
@@ -1340,7 +1450,7 @@ impl Drop for ConnectionGuard {
 
 #[cfg(unix)]
 pub async fn serve_unix(path: PathBuf, stats: Arc<RuntimeStats>) -> Result<(), String> {
-    serve_with_runtime(path, stats, None, false, None).await
+    serve_with_runtime(path, stats, None, None).await
 }
 
 #[cfg(unix)]
@@ -1348,7 +1458,6 @@ pub(crate) async fn serve_with_runtime(
     path: PathBuf,
     stats: Arc<RuntimeStats>,
     runtime: Option<Arc<crate::runtime::Runtime>>,
-    direct_wss: bool,
     progress_path: Option<PathBuf>,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -1408,7 +1517,6 @@ pub(crate) async fn serve_with_runtime(
                         serde_json::to_vec(
                             &crate::diagnostics::run_with_runtime(
                                 &runtime,
-                                direct_wss,
                                 extended,
                                 progress_path.as_deref(),
                             )
@@ -1469,7 +1577,6 @@ pub(crate) async fn serve_with_runtime(
     path: PathBuf,
     stats: Arc<RuntimeStats>,
     _runtime: Option<Arc<crate::runtime::Runtime>>,
-    _direct_wss: bool,
     _progress_path: Option<PathBuf>,
 ) -> Result<(), String> {
     serve_unix(path, stats).await
@@ -1661,6 +1768,55 @@ mod tests {
     use super::{AtomicCounterI64, AtomicCounterU64, RuntimeStats};
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn history_bounds_parallel_attempts_and_fits_panel_response() {
+        let stats = Arc::new(RuntimeStats::new());
+        let target = "[2001:abcd:abcd:abcd:abcd:abcd:abcd:abcd]:5222"
+            .parse()
+            .unwrap();
+        let now = tokio::time::Instant::now();
+        for _ in 0..super::HISTORY_LIMIT {
+            let guard = stats.connection_started();
+            let t = guard.telemetry();
+            t.set_destination(target, "resolved", "require_worker_5222");
+            t.set_dc(203, true);
+            t.set_ws_route(Some(u16::MAX), Some(u64::MAX));
+            let stale = t.dial("cloudflare_worker", Some(1), Some(target), now);
+            for _ in 0..super::ATTEMPT_LIMIT - 2 {
+                t.dial("cloudflare_worker", Some(u16::MAX), Some(target), now)
+                    .finish("http_error", Some(504));
+            }
+            let losing = t.dial(
+                "cloudflare_worker",
+                Some(3),
+                Some(target),
+                now + Duration::from_secs(30),
+            );
+            drop(t.dial("cloudflare_worker", Some(4), Some(target), now));
+            drop(losing);
+            stale.finish("connected", None);
+            t.finish("cf_exhausted", None);
+        }
+        let bytes = stats.history_json().unwrap();
+        assert!(
+            bytes.len() < r2o_core::telegram_cf::HISTORY_BYTES,
+            "{}",
+            bytes.len()
+        );
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(rows.len(), super::HISTORY_LIMIT);
+        for row in rows {
+            assert_eq!(row["attempts_dropped"], 1);
+            let attempts = row["attempts"].as_array().unwrap();
+            assert_eq!(attempts.len(), super::ATTEMPT_LIMIT);
+            assert_eq!(attempts[0]["http_status"], 504);
+            assert_eq!(attempts[0]["destination_port"], 5222);
+            assert_eq!(attempts[attempts.len() - 2]["result"], "cancelled");
+            assert_eq!(attempts.last().unwrap()["result"], "timeout");
+            assert!(row["route"].is_null());
+        }
+    }
 
     #[test]
     fn history_is_bounded_and_does_not_retain_private_text() {

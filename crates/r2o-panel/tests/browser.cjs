@@ -1708,18 +1708,24 @@ esac
   assert.equal(await evaluate("document.querySelector('#telegram').hidden === false && document.querySelector('#now').hidden === true"), true, "переход меняет активный экран, а не просто прокручивает страницу");
   assert.equal(await evaluate("document.querySelector('.index a[data-nav=\\\"telegram\\\"]').getAttribute('aria-current')"), "page", "активный пункт навигации отмечен");
   await waitFor(() => evaluate(
-    "(() => { const body = document.querySelector('#telegram-body'); const c = document.querySelector('#telegram-body canvas.tg-flow-canvas'); return !!body && !!body.dataset.state && !!document.querySelector('.tg-hero') && !!c && c.width >= 300 && document.querySelectorAll('.tg-route').length === 4; })()"
+    "(() => { const body = document.querySelector('#telegram-body'); const c = document.querySelector('#telegram-body canvas.tg-flow-canvas'); return !!body && !!body.dataset.state && !!document.querySelector('.tg-hero') && !!c && c.width >= 300 && document.querySelectorAll('.tg-route').length === 2; })()"
   ), "новый экран Telegram-прокси и карта маршрутов смонтированы");
   await evaluate(`(() => {
     window.historyFetch = window.fetch;
     window.fetch = (url, opts) => url !== "/tunnel/history" ? window.historyFetch(url, opts) : Promise.resolve(Response.json([{
       dc: 2, is_media: true, route: "cloudflare_worker", worker: 2, ended_at_ms: Date.now(),
-      observer: "progress_only", end: "client_closed", ws_close_code: 1000, cf_ray: "0123456789abcdef"
+      observer: "progress_only", end: "client_closed", ws_close_code: 1000, cf_ray: "0123456789abcdef",
+      attempts: [{ transport: "cloudflare_worker", candidate: 1, result: "http_error", http_status: 504, start_ms: 0, duration_ms: 315 },
+        { transport: "cloudflare_worker", candidate: 2, result: "connected", start_ms: 315, duration_ms: 46 }]
+    }, {
+      destination_ip: "2001:db8::1", destination_port: 443, dc_lookup: "address_not_listed",
+      route_reason: "unverified_destination", end: "route_rejected", ended_at_ms: Date.now(), attempts: []
     }]));
     document.querySelector(".tg-history summary").click();
   })()`);
   await waitFor(() => evaluate("document.querySelector('.tg-history').textContent.includes('CF-Ray 0123456789abcdef')"), "история сессий Telegram");
   assert.match(await evaluate("document.querySelector('.tg-history').textContent"), /DC2 · медиа · Worker №2.*Клиент закрыл соединение · WS 1000.*Только контроль передачи/);
+  assert.match(await evaluate("document.querySelector('.tg-history').textContent"), /\[2001:db8::1\]:443 · Адреса нет в карте DC.*Worker №1 · Ошибка HTTP · HTTP 504 · 315 мс.*Worker №2 · Соединение установлено/);
   await evaluate("window.fetch = window.historyFetch; delete window.historyFetch; document.querySelector('.tg-history summary').click()");
   assert.equal(await evaluate("document.querySelectorAll('.tg-stat').length"), 6, "у прокси шесть ровных карточек состояния");
   assert.equal(await evaluate("document.querySelector('#telegram').textContent.toLowerCase().includes('туннель')"), false, "в разделе Telegram больше нет слова «туннель»");
@@ -1766,7 +1772,7 @@ esac
     pause.click();
     const paused = map.classList.contains('is-motion-paused') && pause.getAttribute('aria-pressed') === 'false';
     document.querySelector('[aria-controls=tg-summary]').click();
-    const hasSummary = map.hidden && !summary.hidden && summary.querySelectorAll('.tg-route').length === 4;
+    const hasSummary = map.hidden && !summary.hidden && summary.querySelectorAll('.tg-route').length === 2;
     document.querySelector('[aria-controls=tg-map]').click();
     const restored = !map.hidden && summary.hidden && pause.getAttribute('aria-pressed') === 'false';
     pause.click();
@@ -1800,12 +1806,12 @@ esac
     Math.random = () => draws[draw++ % draws.length];
     try { canvas.closest('.tg-proxy').__flow.update(window.routeMapFixture) } finally { Math.random = random; }
   })()`);
-  await waitFor(() => evaluate("window.routeMapSamples > 0 && !!document.querySelector('.tg-flow-links [data-link=out-2-2][data-state=confirmed]')"), "поток по SVG-линии подтверждённого маршрута DC2");
+  await waitFor(() => evaluate("window.routeMapSamples > 0 && !!document.querySelector('.tg-flow-links [data-link=out-1-2][data-state=confirmed]')"), "поток по SVG-линии подтверждённого маршрута DC2");
   await waitFor(() => evaluate("window.routeMapColors.size > 1 && window.routeMapSizes.size > 1"),
     "частицы различаются цветом и размером");
   await waitFor(() => evaluate(`(() => {
-    const worker = document.querySelector('[data-link="out-1-2"]');
-    const proxy = document.querySelector('[data-link="out-2-2"]');
+    const worker = document.querySelector('[data-link="out-0-2"]');
+    const proxy = document.querySelector('[data-link="out-1-2"]');
     return worker && proxy && getComputedStyle(worker).stroke !== getComputedStyle(proxy).stroke;
   })()`), "Worker и CF Proxy имеют собственные цвета линий");
   const orbPoint = await evaluate(`(() => {
@@ -1841,11 +1847,11 @@ esac
       && window.orbRotation.currentTime > window.orbPhase + 200;
   })()`), true, "у ядра сохраняются частицы и фаза вращения");
 
-  const pulseDuration = await evaluate(`['in', 'dispatch-2', 'out-2-2'].reduce((ms, link) =>
+  const pulseDuration = await evaluate(`['in', 'dispatch-1', 'out-1-2'].reduce((ms, link) =>
     ms + document.querySelector('[data-link="' + link + '"]').getTotalLength() / .31, 120)`);
   await delay(pulseDuration);
   await evaluate(`(() => {
-    const path = document.querySelector('[data-link="out-2-2"]');
+    const path = document.querySelector('[data-link="out-1-2"]');
     const point = path.getPointAtLength;
     window.routeOffsets = [];
     path.getPointAtLength = function (offset) {

@@ -3668,50 +3668,75 @@ fn telegram_exchange(
 }
 
 fn read_telegram_history(path: &Path) -> Option<Value> {
-    read_telegram_socket(path, b"history\n", Duration::from_millis(350), 16 * 1024)
-        .and_then(telegram_history_fields)
+    read_telegram_socket(
+        path,
+        b"history\n",
+        Duration::from_millis(350),
+        r2o_core::telegram_cf::HISTORY_BYTES,
+    )
+    .and_then(telegram_history_fields)
+}
+
+fn telegram_code(value: &str, codes: &str) -> bool {
+    codes.split_ascii_whitespace().any(|code| value == code)
+}
+
+fn telegram_attempts(value: &mut Value) -> bool {
+    let Some(attempts) = value.as_array_mut() else {
+        return false;
+    };
+    if attempts.len() > r2o_core::telegram_cf::ATTEMPT_LIMIT {
+        return false;
+    }
+    attempts.retain_mut(|entry| filter_telegram_fields(entry, true));
+    true
+}
+
+// Filter nested candidates and sessions separately. The proxy emits only the
+// Telegram destination here, never a client address, edge host or error text.
+fn filter_telegram_fields(row: &mut Value, attempt: bool) -> bool {
+    let Some(fields) = row.as_object_mut() else {
+        return false;
+    };
+    fields.retain(|key, v| match key.as_str() {
+        "destination_ip" => v.is_null() || v.as_str().is_some_and(|ip| ip.parse::<std::net::IpAddr>().is_ok()),
+        "destination_port" => v.is_null() || matches!(v.as_u64(), Some(1..=65535)),
+        "duration_ms" => v.is_u64(),
+        key if attempt => match key {
+            "transport" => telegram_code(v.as_str().unwrap_or_default(), "cloudflare_worker cloudflare_proxy cloudflare_h2"),
+            "candidate" => v.is_null() || matches!(v.as_u64(), Some(1..=65535)),
+            "start_ms" => v.is_u64(),
+            "http_status" => matches!(v.as_u64(), Some(100..=599)),
+            "result" => telegram_code(v.as_str().unwrap_or_default(), "connected cancelled timeout connect_timeout http_error dns_error transport_error cooldown busy capacity dns tcp tls http mtproto memory"),
+            _ => false,
+        },
+        "attempts" => telegram_attempts(v),
+        "dc_lookup" => v.is_null() || telegram_code(v.as_str().unwrap_or_default(), "resolved mtproto handshake invalid_handshake address_not_listed ambiguous port_not_allowed media_mismatch dc_mismatch cdn_endpoint unconfirmed_dc unsupported_worker_port"),
+        "route_reason" => v.is_null() || telegram_code(v.as_str().unwrap_or_default(), "cloudflare_only unverified_destination prefer_worker_5222 require_worker_5222 require_worker_443"),
+        key if telegram_code(key, "id attempts_dropped ended_at_ms dc worker last_progress_ms bytes_from_clients bytes_from_upstreams socket_errno ws_close_code") => v.is_null() || v.is_u64(),
+        "is_media" | "telegram_response_seen" => v.is_null() || v.is_boolean(),
+        "cf_ray" => v.is_null() || v.as_str().is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())),
+        key if telegram_code(key, "route end timeout socket_error observer") => v.is_null() || v.as_str().is_some_and(|name| {
+            name.len() <= 32 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }),
+        _ => false,
+    });
+    if attempt {
+        ["transport", "result", "start_ms", "duration_ms"]
+            .iter()
+            .all(|&key| fields.contains_key(key))
+    } else {
+        fields.get("ended_at_ms").is_some_and(Value::is_u64)
+    }
 }
 
 fn telegram_history_fields(mut history: Value) -> Option<Value> {
     let rows = history.as_array_mut()?;
-    if rows.len() > 24 {
-        return None;
-    }
-    for row in rows {
-        let fields = row.as_object_mut()?;
-        // Never forward unrecognized fields, upstream addresses or free-form messages.
-        fields.retain(|key, v| match key.as_str() {
-            "id"
-            | "ended_at_ms"
-            | "duration_ms"
-            | "dc"
-            | "worker"
-            | "last_progress_ms"
-            | "bytes_from_clients"
-            | "bytes_from_upstreams"
-            | "socket_errno"
-            | "ws_close_code" => v.is_null() || v.is_u64(),
-            "is_media" | "telegram_response_seen" => v.is_null() || v.is_boolean(),
-            "cf_ray" => {
-                v.is_null()
-                    || v.as_str().is_some_and(|id| {
-                        id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())
-                    })
-            }
-            "route" | "end" | "timeout" | "socket_error" | "observer" => {
-                v.is_null()
-                    || v.as_str().is_some_and(|name| {
-                        name.len() <= 32
-                            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    })
-            }
-            _ => false,
-        });
-        if !fields.get("ended_at_ms").is_some_and(Value::is_u64) {
-            return None;
-        }
-    }
-    Some(history)
+    (rows.len() <= r2o_core::telegram_cf::HISTORY_LIMIT
+        && rows
+            .iter_mut()
+            .all(|row| filter_telegram_fields(row, false)))
+    .then_some(history)
 }
 
 fn read_telegram_stats(path: &Path) -> Option<Value> {
@@ -4250,6 +4275,60 @@ mod http_tests {
             telegram_history_fields(json!([row])),
             Some(json!([{"ended_at_ms":64,"worker":1,"cf_ray":"0123456789abcdef"}]))
         );
+    }
+
+    #[test]
+    fn telegram_history_preserves_route_evidence_without_private_text() {
+        let mut row = json!({"ended_at_ms":64, "route":null, "destination_ip":"2001:db8::1", "destination_port":5222,
+            "dc_lookup":"address_not_listed", "route_reason":"unverified_destination", "attempts_dropped":1,
+            "attempts":[{"candidate":2, "transport":"cloudflare_worker", "result":"http_error", "http_status":504,
+                "start_ms":1, "duration_ms":60, "destination_ip":"2001:db8::1","destination_port":5222}]});
+        let mut input = row.clone();
+        input["attempts"][0]["host"] = json!("private.example");
+        input["attempts"][0]["error"] = json!("secret");
+        input["attempts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"transport":"unknown", "result":"private"}));
+        input["client_ip"] = json!("192.0.2.1");
+        assert_eq!(telegram_history_fields(json!([input])), Some(json!([row])));
+        row["attempts"] = json!(vec![row["attempts"][0].clone(); 9]);
+        row["destination_ip"] = json!("private.example");
+        row["destination_port"] = json!(65536);
+        row["route_reason"] = json!("secret");
+        row["dc_lookup"] = json!("private");
+        let filtered = telegram_history_fields(json!([row])).unwrap();
+        assert_eq!(
+            filtered[0],
+            json!({"ended_at_ms":64,"route":null,"attempts_dropped":1})
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn telegram_history_reads_full_ring_larger_than_legacy_socket_limit() {
+        use r2o_core::telegram_cf::{ATTEMPT_LIMIT, HISTORY_BYTES, HISTORY_LIMIT};
+        use std::os::unix::net::UnixStream;
+        let attempt = json!({"transport":"cloudflare_worker","candidate":2,
+            "destination_ip":"2001:db8::1","destination_port":5222,"start_ms":123,
+            "duration_ms":5600,"result":"http_error","http_status":504});
+        let row = json!({"ended_at_ms":64,"destination_ip":"2001:db8::1","destination_port":5222,
+            "route":null,"route_reason":"require_worker_5222","dc_lookup":"resolved","end":"cf_exhausted",
+            "attempts":vec![attempt;ATTEMPT_LIMIT],"attempts_dropped":1});
+        let history = json!(vec![row; HISTORY_LIMIT]);
+        let raw = serde_json::to_vec(&history).unwrap();
+        assert!((16 * 1024..HISTORY_BYTES).contains(&raw.len()));
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            let mut query = [0; 8];
+            server.read_exact(&mut query).unwrap();
+            assert_eq!(&query, b"history\n");
+            server.write_all(&raw).unwrap();
+        });
+        let result = telegram_exchange(client, b"history\n", Duration::from_secs(2), HISTORY_BYTES)
+            .and_then(telegram_history_fields);
+        writer.join().unwrap();
+        assert_eq!(result, Some(history));
     }
 
     #[cfg(unix)]
