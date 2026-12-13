@@ -4,7 +4,7 @@ use std::net::{SocketAddr, SocketAddrV4};
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
-use tokio::net::{TcpSocket, TcpStream, lookup_host};
+use tokio::net::{TcpSocket, TcpStream};
 
 /// Ошибка исходящего TCP-подключения.
 #[derive(Debug, Clone)]
@@ -83,9 +83,11 @@ impl OutboundConnector {
     }
 
     async fn connect_tcp(&self, host: &str, port: u16) -> Result<TcpStream, OutboundError> {
-        let addresses = lookup_host((host, port)).await.map_err(|error| {
-            OutboundError::dns_failed(format!("Поиск адреса TCP-хоста: {error}"))
-        })?;
+        let addresses = crate::system_dns::lookup_host(host, port)
+            .await
+            .map_err(|error| {
+                OutboundError::dns_failed(format!("Поиск адреса TCP-хоста: {error}"))
+            })?;
         let mut last_error = None;
         let mut found_address = false;
         for address in addresses {

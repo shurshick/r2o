@@ -25,6 +25,7 @@ pub mod runtime;
 pub mod server;
 pub mod splitter;
 pub mod stats;
+mod system_dns;
 pub mod transparent;
 pub mod transparent_proxy;
 mod upstream;

@@ -25,7 +25,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpStream, lookup_host};
+use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use webpki_roots::TLS_SERVER_ROOTS;
@@ -413,7 +413,7 @@ async fn resolve_ips(host: &str) -> Result<Vec<IpAddr>, String> {
     let tls = doh_tls(None)?;
     let (secure, system) = tokio::join!(
         protected_address_lookup(host, &tls),
-        timeout(DNS_TIMEOUT, lookup_host((host, 443))),
+        timeout(DNS_TIMEOUT, crate::system_dns::lookup_host(host, 443)),
     );
     let mut result: Vec<_> = secure.into_iter().map(|(ip, _)| ip).collect();
     // Для загрузки списков резервный адрес проверяется HTTPS с именем источника.

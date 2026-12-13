@@ -249,7 +249,7 @@ where
 }
 
 async fn system_dns_lookup(domain: String) -> SystemDnsLookup {
-    tokio::task::spawn_blocking(move || system_dns_lookup_blocking(&domain))
+    crate::system_dns::run(move || system_dns_lookup_blocking(&domain))
         .await
         .unwrap_or(SystemDnsLookup::Failed)
 }
