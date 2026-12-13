@@ -47,6 +47,54 @@ nft_user_returns() {
       if (n[6]) print "ip6 daddr { " n[6] " } return comment \"r2o-user-" stamp "\""
     }' stamp="$USER_STAMP"
 }
+is_keenetic() {
+    [ "${R2O_PLATFORM:-}" = keenetic ] || {
+        [ -z "${R2O_PLATFORM:-}" ] && { [ -d /opt/etc/ndm ] || [ -x /bin/ndmc ]; }
+    }
+}
+
+# Обе семьи и карта DC используют один снимок под блокировкой Telegram.
+# Если фильтр задан, ошибка адаптера не должна разрешить все подключения.
+policy_marks() {
+    MARKS=all
+    cache=$RUNTIME/telegram-policy
+    if [ -z "${ONLY_MARK:-}" ] && { [ -z "${KEENETIC_POLICY_MODE:-}${KEENETIC_POLICY:-}" ] || ! is_keenetic; }; then
+        [ ! -f "$cache" ] || rm -f "$cache"
+        return 0
+    fi
+    MARKS=none
+    key="${R2O_PLATFORM:-}|${ONLY_MARK:-}|${KEENETIC_POLICY_MODE:-}|${KEENETIC_POLICY:-}"
+    ttl=${R2O_KEENETIC_POLICY_TTL:-60}
+    case "$ttl" in ''|*[!0-9]*) ttl=60 ;; esac
+    now=$(date +%s)
+    if [ "$action" != start ] && [ -f "$cache" ] && [ ! -L "$cache" ] &&
+        { IFS= read -r at && IFS= read -r previous && IFS= read -r saved; } < "$cache" &&
+        [ "$previous" = "$key" ] && [ "$now" -ge "$at" ] 2>/dev/null && [ $((now-at)) -lt "$ttl" ]; then
+        selected=$saved
+    else
+        selected=$("${R2O_FIREWALL:-$(dirname -- "$0")/r2o-firewall.sh}" telegram-marks) || selected=none
+        selected=$(printf '%s' "$selected" | tr '\n' ' ')
+        if [ "$ttl" -gt 0 ] && printf '%s\n' "$now" "$key" "$selected" >"$work/marks"; then
+            mv -f "$work/marks" "$cache" || rm -f "$cache"
+        elif [ -f "$cache" ]; then
+            rm -f "$cache"
+        fi
+    fi
+    if printf '%s\n' "$selected" | grep -Eq '^0x[0-9a-f]{1,8}(/0x[0-9a-f]{1,8}|( 0x[0-9a-f]{1,8})*)$'; then
+        MARKS=$selected
+    fi
+}
+
+nft_policy() {
+    case "$MARKS" in
+        all) return 0 ;;
+        none) guard= ;;
+        */*) guard="ct mark & ${MARKS#*/} != ${MARKS%/*} " ;;
+        *) guard="ct mark != { $(nft_list "$MARKS") } " ;;
+    esac
+    printf '%sreturn comment "r2o-policy-%s"\n' "$guard" "$POLICY_STAMP"
+}
+
 nft_redirects() {
     for port in $TCP_PORTS; do
         printf '\t\tip daddr @tg4 tcp dport %s redirect to :%s\n' "$port" "$PORT"
@@ -66,6 +114,7 @@ table inet $NFT_TABLE {
 	set tg6_pairs { type ipv6_addr . inet_service; }
 	chain pre {
 		type nat hook prerouting priority dstnat - 1; policy accept;
+		$(nft_policy)
 		$(nft_user_returns)
 		ip daddr . tcp dport @tg4_pairs counter redirect to :$PORT
 		ip6 daddr . tcp dport @tg6_pairs counter redirect to :$PORT
@@ -74,6 +123,7 @@ table inet $NFT_TABLE {
 	chain out {
 		type nat hook output priority -101; policy accept;
 		meta mark $OUTBOUND_MARK return
+		$(nft_policy)
 		$(nft_user_returns)
 		ip daddr . tcp dport @tg4_pairs counter redirect to :$PORT
 		ip6 daddr . tcp dport @tg6_pairs counter redirect to :$PORT
@@ -96,6 +146,10 @@ nft_owned() {
 nft_installed() {
     listed=$(nft list table inet "$NFT_TABLE" 2>/dev/null) || return 1
     nft_owned || return 1
+    if [ "$MARKS" != all ]; then
+        [ "$(printf '%s\n' "$listed" | grep -c "return comment \"r2o-policy-$POLICY_STAMP\"")" -eq 2 ] || return 1
+    elif printf '%s\n' "$listed" | grep -q 'r2o-policy-'; then return 1
+    fi
     if [ -n "$USER_CIDRS" ]; then
         [ "$(printf '%s\n' "$listed" | grep -c "r2o-user-$USER_STAMP")" -eq "$USER_RULES" ] || return 1
     elif printf '%s\n' "$listed" | grep -q 'r2o-user-'; then return 1
@@ -132,6 +186,8 @@ nft_up() {
         rc=1
     fi
     rm -f "$f"
+    # Не оставляем прежний безусловный перехват при отказе нового фильтра.
+    if [ "$rc" != 0 ] && [ "$MARKS" != all ]; then nft_stop || return 1; fi
     return "$rc"
 }
 
@@ -165,9 +221,7 @@ report_family() {
 }
 
 list_rules() {
-    if [ "${R2O_PLATFORM:-}" = keenetic ] || {
-        [ -z "${R2O_PLATFORM:-}" ] && { [ -d /opt/etc/ndm ] || [ -x /bin/ndmc ]; }
-    }; then
+    if is_keenetic; then
         "$(dirname -- "$0")/r2o-firewall.sh" list-rules "$1" "$2"
     elif [ "$1" = 4 ]; then
         iptables -t "$2" -S
@@ -185,10 +239,11 @@ family_read() {
 # Принимаем только точные сигнатуры предыдущего адаптера. Остальные правила,
 # включая переходы сторонних компонентов, не удаляем.
 legacy_rules() {
-    awk -v net="$net_set" -v pair="$pair_set" -v common="$OUTBOUND_COMMENT" -v owner="$OWNER" -v chain="$CHAIN" '
+    awk -v owned="$owned" -v net="$net_set" -v pair="$pair_set" -v common="$OUTBOUND_COMMENT" -v owner="$OWNER" -v chain="$CHAIN" '
         /^-A (PREROUTING|OUTPUT) / {
-            if ($0 == "-A PREROUTING -m comment --comment " owner " -j " chain ||
-                $0 == "-A OUTPUT -m mark ! --mark 0x31 -m comment --comment " owner " -j " chain ||
+            selector="(-m connmark --mark 0x[[:xdigit:]]+(/0x[[:xdigit:]]+)? )?"
+            if ($0 ~ ("^-A (PREROUTING |OUTPUT -m mark ! --mark 0x31 )" selector "-m comment --comment " owner " -j " chain "$") ||
+                (owned && $0 == "-A PREROUTING -j " chain) ||
                 $0 ~ ("^-A (PREROUTING|OUTPUT) -p tcp -m set --match-set " pair " dst,dst -j REDIRECT --to-ports? [0-9]+$") ||
                 $0 ~ ("^-A (PREROUTING|OUTPUT) -p tcp -m tcp --dport (443|5222) -m set --match-set " net " dst -j REDIRECT --to-ports? [0-9]+$") ||
                 $0 ~ ("^-A OUTPUT -m mark --mark (0x31|0x40000000) -m comment --comment " common " -j RETURN$"))
@@ -198,11 +253,21 @@ legacy_rules() {
 }
 
 family_hooks() {
-    printf '%s\n' "-A PREROUTING -m comment --comment $OWNER -j $CHAIN"
-    printf '%s\n' "-A OUTPUT -m mark ! --mark $OUTBOUND_MARK -m comment --comment $OWNER -j $CHAIN"
+    [ "$MARKS" != none ] || return 0
+    for hook in PREROUTING "OUTPUT -m mark ! --mark $OUTBOUND_MARK"; do
+        for selector in $MARKS; do
+            match=
+            if [ "$selector" != all ]; then match="-m connmark --mark $selector "; fi
+            printf '%s\n' "-A $hook ${match}-m comment --comment $OWNER -j $CHAIN"
+        done
+    done
 }
 
 family_rules() {
+    if [ "$MARKS" = none ]; then
+        printf '%s\n' "-A $CHAIN -m comment --comment $OWNER -j RETURN"
+        return 0
+    fi
     printf '%s\n' "$USER_CIDRS" | awk -v family="$family" -v chain="$CHAIN" '
         $1==family { print "-A " chain " -d " $2 " -j RETURN" }
     '
@@ -217,6 +282,14 @@ family_rules() {
         }
     '
     printf '%s\n' "-A $CHAIN -m comment --comment $OWNER -j RETURN"
+}
+
+family_installed() {
+    if [ "$MARKS" = none ]; then
+        report_family unavailable "Нет разрешённых меток. Перехват отключён."
+    else
+        report_family active "backend=iptables matching=exact"
+    fi
 }
 
 family_restore() {
@@ -249,6 +322,18 @@ legacy_ip6_reject_clear() {
     fi
 }
 
+# Атомарная замена могла не пройти, например при отсутствии xt_connmark.
+# Тогда отдельно снимаем устаревшие входы R2O, сохраняя исходную ошибку.
+detach_stale_hooks() {
+    [ "$mode" = apply ] && [ "$MARKS" != all ] && [ -s "$work/hooks" ] || return 0
+    if cmp -s "$work/hooks" "$work/expected-hooks"; then return 0; fi
+    {
+        printf '*nat\n'
+        sed 's/^-A /-D /' "$work/hooks"
+        printf 'COMMIT\n'
+    } | "${table}-restore" --noflush 2>> "$work/error"
+}
+
 family_apply() {
     family_tools "$1"
     mode=$2
@@ -271,7 +356,12 @@ family_apply() {
 
     owned=0
     if grep -Fxq -- "-N $CHAIN" "$work/current"; then
-        if ! grep -Fxq -- "-A $CHAIN -m comment --comment $OWNER -j RETURN" "$work/current"; then
+        if grep -Fxq -- "-A $CHAIN -m comment --comment $OWNER -j RETURN" "$work/current"; then
+            :
+        elif grep -Fxq -- "-A $CHAIN -m comment --comment \"$OWNER\" -j RETURN" "$work/current"; then
+            # Некоторые сборки xtables заключают даже одно слово в кавычки.
+            sed -i "s/--comment \"$OWNER\" /--comment $OWNER /g" "$work/current" || return 1
+        else
             report_family unavailable "backend=iptables chain=$CHAIN: цепочка принадлежит другому компоненту"
             return 1
         fi
@@ -285,19 +375,22 @@ family_apply() {
         if [ "$mode" = sync ] && { [ "$owned" = 0 ] || ! cmp -s "$work/hooks" "$work/expected-hooks"; }; then return 0; fi
         family_rules > "$work/desired" || return 1
         awk -v chain="$CHAIN" '$1 == "-A" && $2 == chain' "$work/current" > "$work/current-rules"
-        awk '$1 == "-A" && !seen[$2]++ && ($2 == "PREROUTING" || $2 == "OUTPUT")' "$work/current" > "$work/first"
+        awk 'FILENAME == ARGV[1] { needed[$2]++; next }
+            $1 == "-A" && needed[$2] > 0 { needed[$2]--; print }
+        ' "$work/expected-hooks" "$work/current" > "$work/first"
         if cmp -s "$work/hooks" "$work/expected-hooks" &&
             cmp -s "$work/hooks" "$work/first" &&
             cmp -s "$work/desired" "$work/current-rules"; then
-            report_family active "backend=iptables matching=exact"
+            family_installed
             return 0
         fi
-        if [ "$mode" != sync ] && [ -n "${R2O_TG_MANAGER:-}" ]; then
+        if [ "$mode" != sync ] && [ "$MARKS" != none ] && [ -n "${R2O_TG_MANAGER:-}" ]; then
             if "$R2O_TG_MANAGER" exec --root "$ROOT" --component r2o-telegram -- \
                 --check-transparent-sockets "$family" 2> "$work/error"; then
                 :
             else
                 code=$?
+                detach_stale_hooks
                 report_family unavailable "backend=iptables command=r2o-telegram --check-transparent-sockets $family exit=$code"
                 return 1
             fi
@@ -317,16 +410,21 @@ family_apply() {
         else
             cat "$work/desired"
             if [ "$mode" != sync ]; then
-                sed 's/^-A \([^ ]*\) /-I \1 1 /' "$work/expected-hooks"
+                # -I 1 вставляет в начало. Обратный порядок сохраняет сортировку
+                # нескольких меток, иначе очередной heal снова перепишет таблицу.
+                awk '{sub(/^-A /,""); hooks[NR]=$0}
+                    END {for(i=NR;i>0;i--) {sub(/ /," 1 ",hooks[i]); print "-I " hooks[i]}}
+                ' "$work/expected-hooks"
             fi
         fi
         printf 'COMMIT\n'
     } > "$work/transaction" || return 1
     if family_restore; then
-        if [ "$mode" != remove ]; then report_family active "backend=iptables matching=exact"; fi
+        if [ "$mode" != remove ]; then family_installed; fi
         return 0
     else
         code=$?
+        detach_stale_hooks
         report_family unavailable "backend=iptables command=${table}-restore --noflush exit=$code"
         return 1
     fi
@@ -486,7 +584,7 @@ while ! mkdir "$work" 2>/dev/null; do
         *) if ! kill -0 "$pid" 2>/dev/null && mkdir "$work/reap" 2>/dev/null; then
                rm -f "$work/pid" "$work/error" "$work/current" "$work/result" \
                    "$work/hooks" "$work/desired" "$work/expected-hooks" "$work/first" \
-                   "$work/current-rules" "$work/transaction" "$work/filter" "$work/rejects" "$work/nft-rules"
+                   "$work/current-rules" "$work/transaction" "$work/filter" "$work/rejects" "$work/nft-rules" "$work/marks"
                rmdir "$work/reap"
                if rmdir "$work" 2>/dev/null; then continue; fi
            fi ;;
@@ -506,6 +604,10 @@ USER_STAMP=
 USER_RULES=0
 case "$action" in
     start|heal|sync-dc-map)
+        policy_marks
+        if [ "$FW" = nft ] && [ "$MARKS" != all ]; then
+            POLICY_STAMP=$(printf '%s\n' "$MARKS" | cksum | awk '{print $1}')
+        fi
         if [ -s "${STATE_DIR:-$ROOT/state}/user-cidr.txt" ]; then
             USER_CIDRS=$("${R2O_FIREWALL:-$(dirname -- "$0")/r2o-firewall.sh}" user-cidrs) || exit 1
             if [ "$FW" = nft ]; then
@@ -528,7 +630,7 @@ case "${1:-}" in
         result=0
         stop || result=$?
         if [ "$result" = 0 ]; then
-            rm -f "$RUNTIME/telegram-firewall.ipv4" "$RUNTIME/telegram-firewall.ipv6"
+            rm -f "$RUNTIME/telegram-firewall.ipv4" "$RUNTIME/telegram-firewall.ipv6" "$RUNTIME/telegram-policy"
         fi
         exit "$result" ;;
     sync-dc-map)

@@ -19,6 +19,7 @@ IPV6_ENABLED=1
 MARK=45
 PROBE_MARK=46
 MEASURE_MARK=47
+# Фильтр общий для движка и прозрачного Telegram. Метка, метка/маска или none.
 ONLY_MARK=
 # Keenetic. Пустые значения сохраняют штатный режим. ONLY_MARK имеет приоритет.
 # KEENETIC_POLICY_MODE=include или exclude, KEENETIC_POLICY=Office,Guest,@default
@@ -40,6 +41,8 @@ DNS_PORTS=53,853
 DNS_DISCOVERY_ENDPOINTS=
 R2O_GATE=
 PANEL_LISTEN=127.0.0.1:8090
+# KeeneticOS 5.2+. Отдельный токен RCI одной строкой в файле с правами 600.
+# R2O_RCI_TOKEN_FILE=/opt/r2o/state/rci.token
 # Keenetic: кеш ответа NDM о DNS upstream и метки политики, секунды.
 # R2O_NDM_DNS_TTL=15
 # R2O_KEENETIC_POLICY_TTL=60

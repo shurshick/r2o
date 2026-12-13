@@ -469,6 +469,33 @@ pub fn read_log_rci() -> RciRead<String> {
 
 struct RciResponseTooLarge;
 
+// Передаём токен только в stdin curl. Аргументы процесса, ошибки запуска,
+// снимки состояния и временные файлы не должны содержать заголовок.
+fn rci_header(path: &Path) -> Result<String> {
+    use std::io::Read;
+
+    const LIMIT: u64 = 1024;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.len() > LIMIT {
+        return Err(error("нужен закрытый файл токена RCI"));
+    }
+    let mut text = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut text)?;
+    let token = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(&text);
+    if text.len() as u64 > LIMIT || token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(error("неверный формат токена RCI"));
+    }
+    Ok(format!("X-Ndma-Tkn: {token}\n"))
+}
+
 fn read_rci(
     request: &[&str],
     deadline: Instant,
@@ -491,8 +518,19 @@ fn read_rci(
         "--write-out",
         "\n%{http_code}",
     ];
+    let header = match env::var_os("R2O_RCI_TOKEN_FILE").filter(|p| !p.is_empty()) {
+        None => None,
+        Some(path) => {
+            let Ok(header) = rci_header(Path::new(&path)) else {
+                // Не откатываемся на анонимный HTTP при ошибке настроенного файла.
+                return Ok(RciRead::Unsupported);
+            };
+            args.extend(["--header", "@-"]);
+            Some(header)
+        }
+    };
     args.extend_from_slice(request);
-    let Ok(output) = invoke_before("curl", &args, None, deadline) else {
+    let Ok(output) = invoke_before("curl", &args, header.as_deref(), deadline) else {
         return Ok(RciRead::Unavailable);
     };
     if output.status.code() == Some(63) || output.stdout.len() > NDM_DNS_CACHE_MAX + 4 {

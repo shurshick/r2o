@@ -4372,6 +4372,7 @@ pub fn parse_config(
         "PROBE_MARK",
         "MEASURE_MARK",
         "ONLY_MARK",
+        "R2O_RCI_TOKEN_FILE",
         "KEENETIC_POLICY_MODE",
         "KEENETIC_POLICY",
         "FLOWS",
@@ -4419,6 +4420,7 @@ pub fn parse_config(
         "D2K_PPE_DEOFFLOAD",
     ];
     let ignored = [
+        "R2O_RCI_TOKEN_FILE",
         "KEENETIC_POLICY_MODE",
         "KEENETIC_POLICY",
         "CONTROL_SOCKET",

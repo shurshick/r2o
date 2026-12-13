@@ -1764,9 +1764,14 @@ fn config_parser_accepts_all_shipped_and_donor_known_keys() {
     let mut config = Config::default();
     parse_config(&path, &mut config, &[]).unwrap();
     assert!(config.unknown_keys.is_empty(), "{:?}", config.unknown_keys);
-    fs::write(&path, "CONNBYTES=auto\n").unwrap();
+    fs::write(
+        &path,
+        "CONNBYTES=auto\nR2O_RCI_TOKEN_FILE=/opt/r2o/state/rci.token\n",
+    )
+    .unwrap();
     config.connbytes = "0:1".into();
     parse_config(&path, &mut config, &[]).unwrap();
+    assert!(config.unknown_keys.is_empty(), "{:?}", config.unknown_keys);
     assert_eq!(config.connbytes, "0:8");
 }
 

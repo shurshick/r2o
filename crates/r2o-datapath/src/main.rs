@@ -1614,9 +1614,47 @@ mod app {
         Ok(())
     }
 
+    // Один набор селекторов для обеих таблиц NAT. Фильтры и их приоритет
+    // совпадают с запуском очередей, включая ONLY_MARK=none и маски.
+    fn telegram_marks() -> Result<(), Box<dyn Error>> {
+        use r2o_datapath::platform::PolicyMonitor;
+
+        if let Some(value) = std::env::var_os("ONLY_MARK").filter(|s| !s.is_empty()) {
+            let manual = value
+                .to_str()
+                .ok_or_else(|| invalid("неверная метка ONLY_MARK"))?;
+            if manual.starts_with('/') {
+                return Err(invalid("неверная метка ONLY_MARK"));
+            }
+            let policy = parse_only_mark(manual)?;
+            if !policy.found {
+                println!("none");
+            } else if policy.mask == u32::MAX {
+                println!("{:#x}", policy.mark);
+            } else {
+                println!("{:#x}/{:#x}", policy.mark, policy.mask);
+            }
+            return Ok(());
+        }
+        let mut policies =
+            PolicyMonitor::configured().ok_or_else(|| invalid("не задана политика Keenetic"))?;
+        let marks = policies.refresh();
+        if marks.is_empty() {
+            println!("none");
+        } else {
+            for mark in marks.iter() {
+                println!("{mark:#x}");
+            }
+        }
+        Ok(())
+    }
+
     pub fn run() -> Result<(), Box<dyn Error>> {
         let arguments = r2o_thread_arguments();
         if arguments.first().is_some_and(|arg| arg == "--platform") {
+            if arguments[1..] == ["telegram-marks"] {
+                return telegram_marks();
+            }
             return r2o_datapath::platform::cli(&arguments[1..]).map_err(Into::into);
         }
         if arguments

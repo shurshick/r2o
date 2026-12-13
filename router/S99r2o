@@ -161,7 +161,7 @@ export STATE_DIR="$STATE" R2O_META_STATE_DIR="$STATE" R2O_MANAGER="$MANAGER"
 export R2O_META_BUNDLED_RANGES="$SCRIPT_DIR/files/meta-ranges.txt"
 export R2O_DIR="$ROOT" R2O_CONFIG="$CONF" R2O_RUN_DIR="$RUN" R2O_PPE_ADAPTER="$PPE_ADAPTER" \
     R2O_RUNTIME_DIR="$RUNTIME" R2O_FIREWALL="$FIREWALL" R2O_DNS_MODE="$MODE" \
-    R2O_MEASUREMENT_LIMIT R2O_NDM_DNS_TTL R2O_KEENETIC_POLICY_TTL R2O_NDM_TRACE \
+    R2O_MEASUREMENT_LIMIT R2O_NDM_DNS_TTL R2O_KEENETIC_POLICY_TTL R2O_NDM_TRACE R2O_RCI_TOKEN_FILE \
     R2O_META_RANGES R2O_INSTAGRAM_SCHED_ATTEMPT DNS_DISCOVERY_ENDPOINTS
 
 if [ "${ACTION:-}" = includes ] || [ "${1:-}" = firewall-heal ]; then
@@ -1481,7 +1481,7 @@ telegram_reapply() (
     trap telegram_unlock EXIT
     telegram_configured || exit 0
     if telegram_ready; then
-        telegram_apply_firewall
+        telegram_apply_firewall "${1:-heal}"
     elif ! component_running r2o-telegram "$TG_PID"; then
         "$TG_FIREWALL" stop
     fi
@@ -1682,7 +1682,13 @@ case "${1:-}" in
         ;;
     settings-restart) settings_restart ;;
     policies) exec "$FIREWALL" "$@" ;;
-    policies-apply) engine_action policies_apply_locked ;;
+    policies-apply)
+        # Telegram может работать и при остановленном движке.
+        result=0
+        if [ "$TG_ENABLED" = 1 ]; then telegram_reapply start || result=1; fi
+        engine_action policies_apply_locked || result=1
+        exit "$result"
+        ;;
     reapply)
         reapply
         ;;
