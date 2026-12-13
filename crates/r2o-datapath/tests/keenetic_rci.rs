@@ -7,6 +7,23 @@ use std::{env, fs};
 // границу процесса curl, включая stdin, аргументы и POST журнала.
 #[test]
 fn rci_token() {
+    if env::var("R2O_TEST_RCI_CHILD").as_deref() == Ok("panel") {
+        let path = "state/rci.token";
+        let read = || assert!(matches!(read_log_rci(), RciRead::Snapshot(_)));
+        read();
+        fs::write(path, "fixture.test+/==").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        read();
+        fs::write(path, "invalid header").unwrap();
+        assert!(matches!(read_log_rci(), RciRead::Unsupported));
+        fs::remove_file(path).unwrap();
+        read();
+        assert_eq!(
+            fs::read_to_string("calls").unwrap(),
+            "legacy\nlog\nlegacy\n"
+        );
+        return;
+    }
     if env::var_os("R2O_TEST_RCI_CHILD").is_some() {
         let snapshot = |response| matches!(response, RciRead::Snapshot(_));
         assert!(snapshot(read_dns_status_rci()));
@@ -42,7 +59,13 @@ fn rci_token() {
     fs::write(&curl, r#"#!/bin/sh
 set -eu
 case "$*" in *fixture.test*|*rotated*|*X-Ndma-Tkn*) exit 1 ;; esac
-case "$*" in *'--header @-'*) ;; *) exit 2 ;; esac
+case "$*" in
+    *'--header @-'*) ;;
+    *) [ "$R2O_TEST_RCI_CHILD" = panel ] && [ ! -e state/rci.token ] || exit 2
+       echo legacy >> calls
+       printf '[]\n200'
+       exit 0 ;;
+esac
 IFS= read -r line
 if [ -f calls ] && [ "$(wc -l < calls)" -ge 3 ]; then
     [ "$line" = 'X-Ndma-Tkn: rotated' ]
@@ -58,15 +81,26 @@ esac
 printf 200
 "#).unwrap();
     fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
-    let status = Command::new(env::current_exe().unwrap())
+    let mut child = Command::new(env::current_exe().unwrap());
+    child
         .args(["--exact", "rci_token"])
         .current_dir(&dir)
-        .env("R2O_TEST_RCI_CHILD", "1")
-        .env("R2O_RCI_TOKEN_FILE", token)
+        .env("R2O_DIR", &dir)
         .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
         .env("KEENETIC_POLICY_MODE", "include")
         .env("KEENETIC_POLICY", "Office")
-        .env_remove("R2O_POLICY_HELPER")
+        .env_remove("R2O_POLICY_HELPER");
+    fs::create_dir(dir.join("state")).unwrap();
+    let panel = child
+        .env("R2O_TEST_RCI_CHILD", "panel")
+        .env_remove("R2O_RCI_TOKEN_FILE")
+        .status()
+        .unwrap();
+    assert!(panel.success());
+    fs::remove_file(dir.join("calls")).unwrap();
+    let status = child
+        .env("R2O_TEST_RCI_CHILD", "explicit")
+        .env("R2O_RCI_TOKEN_FILE", token)
         .status()
         .unwrap();
     fs::remove_dir_all(dir).unwrap();

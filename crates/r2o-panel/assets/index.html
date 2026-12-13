@@ -749,6 +749,21 @@
           <div id="diagnostics-body"></div>
         </details>
         <h3 class="sys-group">Сеть и модули</h3>
+        <section class="diag-history sys-policy" id="system-rci" aria-labelledby="rci-title" hidden>
+          <div class="diag-collector">
+            <div>
+              <div class="diag-collector-title">
+                <h3 id="rci-title">Токен RCI</h3>
+                <span class="diag-collection-state" id="rci-state" role="status"></span>
+              </div>
+              <p class="diag-history-note" id="rci-note"></p>
+            </div>
+            <div class="diag-history-actions">
+              <button type="button" class="btn" id="rci-edit" aria-haspopup="dialog">Добавить токен</button>
+              <button type="button" class="btn" id="rci-remove" data-variant="danger" aria-haspopup="dialog" hidden>Удалить</button>
+            </div>
+          </div>
+        </section>
         <section class="diag-history sys-policy" id="system-policies" aria-labelledby="policy-title" hidden>
           <div class="diag-collector">
             <div>
@@ -832,6 +847,24 @@
       <span>Поиск идёт по разделам, семействам и коробкам</span>
     </div>
   </div>
+</dialog>
+
+<dialog class="tg-worker-dialog" id="rci-dialog" aria-labelledby="rci-heading" aria-describedby="rci-help">
+  <h2 id="rci-heading">Добавить токен RCI</h2>
+  <form id="rci-form" autocomplete="off">
+    <p class="tg-worker-intro" id="rci-help"></p>
+    <div id="rci-entry">
+      <label class="tg-worker-field" for="rci-value">Токен доступа KeeneticOS
+        <input id="rci-value" type="password" placeholder="Вставьте токен" required autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="rci-hint rci-error">
+      </label>
+      <p class="tg-worker-note" id="rci-hint">Вводите токен только в доверенной локальной сети. HTTP не шифрует данные. После сохранения токен нельзя посмотреть в панели.</p>
+    </div>
+    <p id="rci-error" class="tg-worker-message" role="alert"></p>
+    <div class="tg-worker-footer">
+      <button class="btn" type="button" id="rci-cancel">Отмена</button>
+      <button class="btn" type="submit" id="rci-submit" data-variant="primary">Сохранить</button>
+    </div>
+  </form>
 </dialog>
 
 <dialog class="tg-worker-dialog sys-danger" id="access-dialog" aria-labelledby="access-heading" aria-describedby="access-warning">

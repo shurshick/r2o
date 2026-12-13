@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
+pub(super) const RCI_TOKEN: &str = "/api/panel/rci-token";
 const SETTINGS: &str = "/api/panel/keendns";
 const LOGIN: &str = "/api/panel/login";
 const COOKIE: &str = "__Host-r2o-panel";
@@ -200,7 +201,7 @@ fn restrict(
                 .eq_ignore_ascii_case(&access.host)
         })
     });
-    let setup = matches!(request.path, SETTINGS | VPN_SETTINGS);
+    let setup = matches!(request.path, SETTINGS | VPN_SETTINGS | RCI_TOKEN);
     if exact || proxied {
         let Some(password) = access
             .as_ref()
@@ -238,6 +239,12 @@ fn restrict(
             || (local_proxy && config.keenetic)
         {
             return Some(denied());
+        }
+        if request.path == RCI_TOKEN {
+            #[cfg(all(unix, feature = "keenetic"))]
+            return Some(rci_settings(config, request));
+            #[cfg(not(all(unix, feature = "keenetic")))]
+            return Some(text_response(404, "not found\n"));
         }
         return Some(settings(
             config,
@@ -428,6 +435,76 @@ fn remote_key(config: &Config, ip: IpAddr) -> Option<Password> {
         salt: digest[..16].try_into().ok()?,
         digest,
     })
+}
+
+#[cfg(all(unix, feature = "keenetic"))]
+fn rci_settings(config: &Config, request: &Request<'_>) -> Response {
+    use r2o_core::rci;
+    use std::fs;
+
+    if !config.keenetic {
+        return text_response(404, "not found\n");
+    }
+    if request.query_present || !matches!(request.method, "GET" | "POST") {
+        return error(400, "Некорректный запрос");
+    }
+    let path = config.manager_root.join(rci::PANEL_FILE);
+    let explicit = rci::configured_file();
+    // Путь никогда не берём из HTTP. Указанный вручную сторонний файл
+    // не открываем для редактирования и не удаляем.
+    if explicit.as_ref().is_some_and(|p| *p != path) {
+        return if request.method == "GET" {
+            private(json_response(200, &json!({"state":"external"})))
+        } else {
+            error(409, "Файл токена задан в конфигурации")
+        };
+    }
+    if !fs::symlink_metadata(config.manager_root.join("state")).is_ok_and(|m| m.is_dir()) {
+        return error(500, "Каталог настроек R2O недоступен");
+    }
+    let exists = match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        _ => return error(409, "Проверьте файл токена RCI на роутере"),
+    };
+    let status = |state: &str| {
+        private(json_response(
+            200,
+            &json!({"state":state,"explicit":explicit.is_some()}),
+        ))
+    };
+    if request.method == "GET" {
+        return status(if !exists {
+            "empty"
+        } else if rci::read_token(&path).is_ok() {
+            "saved"
+        } else {
+            "invalid"
+        });
+    }
+    if !same_origin(request) {
+        return denied();
+    }
+    let Some(input) = json_input(request).filter(|v| v.len() == 1) else {
+        return error(400, "Некорректные параметры токена");
+    };
+    if input.get("remove") == Some(&Value::Bool(true)) {
+        if exists && fs::remove_file(&path).is_err() {
+            return error(500, "Не удалось удалить токен RCI");
+        }
+        return status("empty");
+    }
+    let Some(token) = input
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|s| rci::valid_token(s))
+    else {
+        return error(400, "Вставьте только токен, без пробелов и переносов строк");
+    };
+    if r2o_write_config_atomically(&path, token.as_bytes(), None, "rci").is_err() {
+        return error(500, "Не удалось сохранить токен RCI");
+    }
+    status("saved")
 }
 
 fn settings(config: &Config, request: &Request<'_>, admin: Option<IpAddr>) -> Response {

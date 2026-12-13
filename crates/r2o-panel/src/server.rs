@@ -823,6 +823,7 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Result<Vec<u8>, u16>>
         Some(exclusions::PATH) => exclusions::MAX_REQUEST,
         Some(
             "/api/panel/access"
+            | remote_access::RCI_TOKEN
             | "/api/panel/policies"
             | "/api/panel/login"
             | "/api/panel/keendns/login"

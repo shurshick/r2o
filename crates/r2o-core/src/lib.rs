@@ -15,6 +15,8 @@ pub mod quic;
 pub mod quic_ranges;
 pub mod quic_snapshot;
 pub mod random;
+#[cfg(unix)]
+pub mod rci;
 pub mod stun;
 pub mod telegram_cf;
 pub mod telegram_mtproto;

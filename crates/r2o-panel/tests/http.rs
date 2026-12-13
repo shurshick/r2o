@@ -1943,6 +1943,79 @@ esac
 }
 
 #[test]
+#[cfg(unix)]
+fn rci_token_is_local_write_only_and_replaceable() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let temp = TempDir::new();
+    let mut config = Config::default();
+    config.manager_root = temp.0.clone();
+    config.control_enabled = true;
+    config.panel_listen = "router.local".into();
+    fs::create_dir(temp.file("state")).unwrap();
+    let file = temp.file("state/rci.token");
+    let path = "/api/panel/rci-token";
+    let good = r#"{"token":"test-fixture+/="}"#;
+    let remove = r#"{"remove":true}"#;
+    assert_eq!(proxy_post(&config, path, good).status, 404);
+    config.keenetic = true;
+    if !cfg!(feature = "keenetic") {
+        assert_eq!(proxy_post(&config, path, good).status, 404);
+        return;
+    }
+    config.control_enabled = false;
+    assert_eq!(proxy_post(&config, path, good).status, 403);
+    config.control_enabled = true;
+    let bad_origin = format!(
+        "POST {path} HTTP/1.1\r\nHost: router.local\r\nOrigin: http://other.local\r\nContent-Type: application/json\r\n\r\n{good}"
+    );
+    assert_eq!(handle_request(&config, bad_origin.as_bytes()).status, 403);
+    assert!(!file.exists());
+    let state = |response: r2o_panel::server::Response, expected: &str| {
+        assert_eq!(response.status, 200);
+        let raw = String::from_utf8(response.to_http_bytes()).unwrap();
+        assert!(raw.contains("Cache-Control: no-store"));
+        assert!(!raw.contains("test-fixture"));
+        let data: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(data, json!({"state":expected,"explicit":false}));
+    };
+    let get = || {
+        handle_request(
+            &config,
+            b"GET /api/panel/rci-token HTTP/1.1\r\nHost: router.local\r\n\r\n",
+        )
+    };
+    state(get(), "empty");
+    state(proxy_post(&config, path, good), "saved");
+    assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+    state(get(), "saved");
+    for invalid in ["", "a\nb", "a b", "a\rb", "🙂", &"a".repeat(1025)] {
+        let body = json!({"token":invalid}).to_string();
+        assert_eq!(proxy_post(&config, path, &body).status, 400);
+    }
+    assert_eq!(
+        proxy_post(&config, path, r#"{"token":"x","remove":true}"#).status,
+        400
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "test-fixture+/=");
+    fs::write(&file, "bad format").unwrap();
+    state(get(), "invalid");
+    state(
+        proxy_post(&config, path, r#"{"token":"test-fixture-new"}"#),
+        "saved",
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "test-fixture-new");
+    state(proxy_post(&config, path, remove), "empty");
+    assert!(!file.exists());
+    let other = temp.file("other");
+    fs::write(&other, "unchanged").unwrap();
+    symlink(&other, &file).unwrap();
+    assert_eq!(proxy_post(&config, path, good).status, 409);
+    assert_eq!(proxy_post(&config, path, remove).status, 409);
+    assert!(file.is_symlink());
+    assert_eq!(fs::read_to_string(other).unwrap(), "unchanged");
+}
+
+#[test]
 fn remote_access_requires_explicit_consent_and_private_ranges() {
     let temp = TempDir::new();
     let mut config = Config::default();

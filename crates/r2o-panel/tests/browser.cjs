@@ -1268,6 +1268,39 @@ esac
   await evaluate("document.querySelector('#access-switch').click()");
   await waitFor(() => evaluate("!document.querySelector('#access-switch').checked && !document.querySelector('#access-switch').disabled"), "отключение доступа");
   assert.equal(fs.readFileSync(path.join(managerRoot, "state/panel-access.json"), "utf8"), "null");
+  assert.equal(await evaluate("document.querySelector('#system-rci').hidden"), true, "в OpenWrt настройка RCI скрыта");
+  await call("Emulation.setDeviceMetricsOverride", { width: 320, height: 640, deviceScaleFactor: 1, mobile: true });
+  await evaluate(`(async () => {
+    window.beforeRci = window.fetch;
+    window.rciUpdates = [];
+    window.fetch = async (url, opts) => {
+      if (url === "/api/panel/access") return Response.json({keenetic:true,enabled:false});
+      if (url === "/api/panel/keendns") return Response.json({enabled:false});
+      if (url !== "/api/panel/rci-token") return window.beforeRci(url, opts);
+      if (!opts.body) return Response.json({state:"empty"});
+      const edit = JSON.parse(opts.body);
+      window.rciUpdates.push(edit);
+      return Response.json({state:edit.remove ? "empty" : "saved"});
+    };
+    await document.querySelector("#diagnostics").refreshSystem();
+  })()`);
+  await waitFor(() => evaluate("!document.querySelector('#system-rci').hidden"), "управление токеном на Keenetic");
+  await evaluate("document.querySelector('#rci-edit').click()");
+  assert.equal(await evaluate("document.activeElement.id === 'rci-value' && document.activeElement.type === 'password'"), true);
+  assert.equal(await evaluate("['system-rci','rci-dialog'].every(id => { const el = document.getElementById(id); return el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth; })"), true);
+  await evaluate("document.querySelector('#rci-value').value = 'bad value'; document.querySelector('#rci-submit').click()");
+  assert.equal(await evaluate("window.rciUpdates.length === 0 && !!document.querySelector('#rci-error').textContent"), true);
+  await evaluate("document.querySelector('#rci-value').value = 'example.fixture'; document.querySelector('#rci-submit').click()");
+  await waitFor(() => evaluate("!document.querySelector('#rci-dialog').open && !document.querySelector('#rci-value').value && !document.querySelector('#rci-remove').hidden"), "сохранение и очистка поля RCI");
+  await evaluate("document.querySelector('#rci-edit').click(); document.querySelector('#rci-value').value = 'cancelled'; document.querySelector('#rci-cancel').click()");
+  await waitFor(() => evaluate("!document.querySelector('#rci-value').value"), "очистка поля после отмены");
+  await evaluate("document.querySelector('#rci-remove').click()");
+  assert.equal(await evaluate("document.activeElement.id === 'rci-cancel' && window.rciUpdates.length === 1"), true);
+  await evaluate("document.querySelector('#rci-submit').click()");
+  await waitFor(() => evaluate("document.querySelector('#rci-remove').hidden"), "удаление токена после подтверждения");
+  assert.deepEqual(await evaluate("window.rciUpdates"), [{token:"example.fixture"},{remove:true}]);
+  await evaluate("window.fetch = window.beforeRci; delete window.beforeRci; delete window.rciUpdates; document.querySelector('#diagnostics').refreshSystem()");
+  await call("Emulation.clearDeviceMetricsOverride");
   // The host fixture is OpenWrt. Supply the same read-only policy data
   // as the Keenetic adapter and check that user titles stay plain text.
   await evaluate(`(() => {

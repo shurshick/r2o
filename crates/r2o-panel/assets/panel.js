@@ -6757,7 +6757,7 @@
     var busy = false, loading = false;
     async function api(path, body) {
       var res = await global.fetch("/api/panel/" + path, body ?
-        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } :
+        { method: "POST", redirect: "error", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } :
         { cache: "no-store" });
       if (res.status === 404 || res.status === 403 && !body) return null;
       var data = await res.json();
@@ -6832,6 +6832,90 @@
       try { await api("keendns", { disable: true }); this.hidden = true; }
       catch (err) { note.textContent = err.message; }
     };
+    var rci = get("system-rci"), rciDialog = get("rci-dialog"), rciForm = get("rci-form");
+    var token = get("rci-value"), editToken = get("rci-edit"), removeToken = get("rci-remove");
+    var submitToken = get("rci-submit"), cancelToken = get("rci-cancel"), tokenError = get("rci-error");
+    var tokenBusy = false, tokenState, tokenRequest = 0;
+    function renderToken(data) {
+      rci.hidden = !data;
+      if (!data) return;
+      tokenState = data;
+      var state = get("rci-state"), saved = data.state === "saved", invalid = data.state === "invalid";
+      var external = data.state === "external";
+      state.textContent = saved ? "Сохранён" : invalid ? "Проверьте файл" : external ? "Задан в config" : data.error ? "Недоступен" : "Не задан";
+      state.dataset.phase = saved ? "ready" : invalid || data.error ? "error" : "";
+      get("rci-note").textContent = data.error || (external ? "R2O использует другой файл из R2O_RCI_TOKEN_FILE. Панель его не меняет." :
+        invalid ? "Файл не читается или содержит неверные данные. Замените токен." :
+        data.explicit && !saved ? "Без токена запросы к RCI отключены, пока в config указан путь к файлу." :
+        "Для чтения журнала, настроек DNS и политик KeeneticOS 5.2 и новее.");
+      editToken.hidden = external || !!data.error;
+      editToken.textContent = saved || invalid ? "Заменить" : "Добавить токен";
+      removeToken.hidden = !saved && !invalid;
+    }
+    async function loadToken() {
+      if (tokenBusy || rciDialog.open) return;
+      var request = ++tokenRequest;
+      try {
+        var data = await api("rci-token");
+        if (request === tokenRequest) renderToken(data);
+      } catch (err) {
+        if (request === tokenRequest) renderToken({ error: err.message });
+      }
+    }
+    function openToken(remove) {
+      if (tokenBusy || rciDialog.open) return;
+      tokenRequest++;
+      rciForm.reset();
+      tokenError.textContent = "";
+      token.removeAttribute("aria-invalid");
+      get("rci-heading").textContent = remove ? "Удалить токен RCI?" : removeToken.hidden ? "Добавить токен RCI" : "Заменить токен RCI";
+      get("rci-help").textContent = remove ?
+        (tokenState.explicit ? "Запросы к RCI отключатся, пока в config указан путь к файлу." : "R2O снова будет обращаться к RCI без токена.") +
+          " Сам токен останется действующим в KeeneticOS." :
+        "В KeeneticOS откройте «Управление пользователями» → «Токены доступа». Создайте отдельный токен для R2O и вставьте его сюда.";
+      get("rci-entry").hidden = token.disabled = remove;
+      submitToken.textContent = remove ? "Удалить" : "Сохранить";
+      submitToken.dataset.variant = remove ? "danger" : "primary";
+      rciDialog.showModal();
+      (remove ? cancelToken : token).focus();
+    }
+    editToken.onclick = function () { openToken(false); };
+    removeToken.onclick = function () { openToken(true); };
+    token.oninput = function () { token.removeAttribute("aria-invalid"); tokenError.textContent = ""; };
+    cancelToken.onclick = function () { rciDialog.close(); };
+    rciDialog.oncancel = function (event) { if (tokenBusy) event.preventDefault(); };
+    rciDialog.onclose = function () {
+      if (rciDialog.open) return;
+      rciForm.reset();
+      if (removeToken.hidden) editToken.focus();
+    };
+    global.addEventListener("pagehide", function () { token.value = ""; });
+    rciForm.onsubmit = async function (event) {
+      event.preventDefault();
+      if (tokenBusy) return;
+      var remove = token.disabled;
+      if (!remove && !/^[!-~]{1,1024}$/.test(token.value.trim())) {
+        token.setAttribute("aria-invalid", "true");
+        tokenError.textContent = "Вставьте только токен, без пробелов и названия заголовка.";
+        token.focus();
+        return;
+      }
+      tokenBusy = token.readOnly = submitToken.disabled = cancelToken.disabled = true;
+      tokenError.textContent = "";
+      try {
+        var result = await api("rci-token", remove ? { remove: true } : { token: token.value.trim() });
+        if (!result) throw new Error("Настройка токена недоступна");
+        token.value = "";
+        renderToken(result);
+        if (!remove) get("rci-note").textContent = "R2O использует токен со следующего запроса к KeeneticOS.";
+        rciDialog.close();
+      } catch (err) {
+        tokenError.textContent = err.message;
+        if (!remove) token.focus();
+      } finally {
+        tokenBusy = token.readOnly = submitToken.disabled = cancelToken.disabled = false;
+      }
+    };
     function selected() {
       return Array.from(list.querySelectorAll("input:checked"), function (node) { return node.value; });
     }
@@ -6876,9 +6960,10 @@
         if (data) {
           render(data);
           if (data.keenetic) {
+            loadToken();
             var legacy = await api("keendns");
             get("legacy-off").hidden = !legacy || !legacy.enabled;
-          } else return;
+          } else { renderToken(null); return; }
         }
       } catch (err) { access.hidden = false; note.textContent = err.message; }
       refresh();

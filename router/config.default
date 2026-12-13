@@ -41,7 +41,8 @@ DNS_PORTS=53,853
 DNS_DISCOVERY_ENDPOINTS=
 R2O_GATE=
 PANEL_LISTEN=127.0.0.1:8090
-# KeeneticOS 5.2+. Отдельный токен RCI одной строкой в файле с правами 600.
+# KeeneticOS 5.2+. «Система → Токен RCI» использует state/rci.token без этой настройки.
+# Явный путь имеет приоритет. Файл содержит одну строку, права 600.
 # R2O_RCI_TOKEN_FILE=/opt/r2o/state/rci.token
 # Keenetic: кеш ответа NDM о DNS upstream и метки политики, секунды.
 # R2O_NDM_DNS_TTL=15
