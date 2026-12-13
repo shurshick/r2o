@@ -65,6 +65,8 @@ pub enum BridgeEnd {
     ClientReadError,
     ClientWriteError,
     UpstreamClosed,
+    /// End of the WebSocket stream without a Close frame.
+    UpstreamEof,
     UpstreamReadError,
     UpstreamSendError,
     Stalled,

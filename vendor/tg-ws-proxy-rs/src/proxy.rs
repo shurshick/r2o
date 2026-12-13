@@ -1889,6 +1889,10 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
                     }
                     return BridgeEnd::UpstreamReadError;
                 }
+                None
+                | Some(Err(tungstenite::Error::Protocol(
+                    tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+                ))) => return BridgeEnd::UpstreamEof,
                 _ => return BridgeEnd::UpstreamReadError,
             };
             if let Some((upstream, _)) = &mut download_ciphers {

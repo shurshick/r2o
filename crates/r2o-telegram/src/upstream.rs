@@ -243,7 +243,7 @@ fn bridge_end_label(reason: BridgeEnd) -> &'static str {
         BridgeEnd::ClientReadError => "client_read_error",
         BridgeEnd::ClientWriteError => "client_write_error",
         BridgeEnd::UpstreamClosed => "upstream_closed",
-        BridgeEnd::UpstreamReadError => "upstream_read_error",
+        BridgeEnd::UpstreamEof | BridgeEnd::UpstreamReadError => "upstream_read_error",
         BridgeEnd::UpstreamSendError => "upstream_send_error",
         BridgeEnd::Stalled => "stalled",
         BridgeEnd::TaskFailed => "task_failed",
@@ -258,6 +258,10 @@ fn local_proto(proto: tg_ws_proxy_rs::crypto::ProtoTag) -> ProtoTag {
     }
 }
 
+// Observed idle EOFs at ~92 s and ~125 s. Only classify an existing EOF,
+// never close a connection or move a reply deadline at this threshold.
+const WSS_IDLE_EOF: Duration = Duration::from_secs(90);
+
 #[derive(Default)]
 struct WssResponse {
     observer: Option<MtprotoResponseObserver>,
@@ -265,6 +269,7 @@ struct WssResponse {
     awaiting_reply: bool,
     first_sent: Option<Instant>,
     pending_since: Option<Instant>,
+    idle_since: Option<Instant>,
     confirmed: bool,
 }
 
@@ -294,6 +299,7 @@ impl WsObserver for WssFeedback {
             return;
         }
         let mut state = self.pending.lock().expect("MTProto response lock");
+        state.idle_since = None;
         state.awaiting_reply = true;
         if state.pending_since.is_none() && (!state.confirmed || self.watch_media) {
             let now = Instant::now();
@@ -309,6 +315,7 @@ impl WsObserver for WssFeedback {
         }
         self.telemetry.record_client_bytes(bytes as u64);
         let mut state = self.pending.lock().expect("MTProto response lock");
+        state.idle_since = None;
         // Only a completed write is progress. Repeated attempts alone cannot defer the timer.
         if state.progress_only
             && let Some(last) = &mut state.pending_since
@@ -331,12 +338,18 @@ impl WsObserver for WssFeedback {
         }
         self.telemetry.record_upstream_bytes(payload.len() as u64);
         let mut state = self.pending.lock().expect("MTProto response lock");
+        let now = Instant::now();
+        state.idle_since = None;
         // The observer is optional. Losing packet boundaries must not freeze
         // an outstanding deadline or manufacture a successful MTProto reply.
         if let Some(last) = &mut state.pending_since {
-            *last = Instant::now();
+            *last = now;
         }
         let Some(observer) = &mut state.observer else {
+            // On regular DCs parsing stops after the first complete reply.
+            if state.confirmed && !state.progress_only {
+                state.idle_since = Some(now);
+            }
             return;
         };
         let Ok(complete) = observer.observe(payload) else {
@@ -370,14 +383,20 @@ impl WsObserver for WssFeedback {
         // An ACK for an outstanding request must still wait for the full reply.
         if state.confirmed && (!self.watch_media || (!state.awaiting_reply && !partial)) {
             state.pending_since = None;
+            if !partial {
+                state.idle_since = Some(now);
+            }
         } else if partial && state.pending_since.is_none() {
-            state.pending_since = Some(Instant::now());
+            state.pending_since = Some(now);
             self.request.notify_one();
         }
     }
 
     fn client_write_resumed(&self) {
         let mut state = self.pending.lock().expect("MTProto response lock");
+        if let Some(last) = &mut state.idle_since {
+            *last = Instant::now();
+        }
         if let Some(last) = &mut state.pending_since {
             *last = Instant::now();
         }
@@ -385,6 +404,14 @@ impl WsObserver for WssFeedback {
 
     fn finished(&self, reason: BridgeEnd) {
         let state = self.pending.lock().expect("MTProto response lock");
+        if reason == BridgeEnd::UpstreamEof
+            && state
+                .idle_since
+                .is_some_and(|last| last.elapsed() >= WSS_IDLE_EOF)
+        {
+            self.telemetry.finish("upstream_idle_eof", None);
+            return;
+        }
         let timeout = (reason == BridgeEnd::Stalled).then_some(if state.progress_only {
             "no_byte_progress"
         } else if state.confirmed {
@@ -400,7 +427,9 @@ impl WsObserver for WssFeedback {
             BridgeEnd::UpstreamClosed if state.pending_since.is_some() => {
                 ("mtproto_upstream_error", "WSS закрыт до полного ответа")
             }
-            BridgeEnd::UpstreamReadError => ("mtproto_upstream_error", "ошибка чтения WSS"),
+            BridgeEnd::UpstreamEof | BridgeEnd::UpstreamReadError => {
+                ("mtproto_upstream_error", "ошибка чтения WSS")
+            }
             BridgeEnd::UpstreamSendError => ("mtproto_upstream_error", "ошибка отправки WSS"),
             _ => return,
         };
@@ -1352,14 +1381,24 @@ mod tests {
     #[tokio::test]
     async fn encrypted_media_roundtrip_records_worker_and_proxy_close() {
         for path in [MediaPath::Worker, MediaPath::Proxy, MediaPath::Failover] {
-            tokio::time::timeout(Duration::from_secs(8), media_roundtrip(path))
+            tokio::time::timeout(Duration::from_secs(8), media_roundtrip(path, false))
                 .await
                 .unwrap();
         }
     }
 
+    #[tokio::test]
+    async fn idle_eof_after_delivered_response_keeps_the_proxy_healthy() {
+        tokio::time::timeout(
+            Duration::from_secs(133),
+            media_roundtrip(MediaPath::Proxy, true),
+        )
+        .await
+        .unwrap();
+    }
+
     #[allow(clippy::result_large_err)]
-    async fn media_roundtrip(path: MediaPath) {
+    async fn media_roundtrip(path: MediaPath, idle_eof: bool) {
         use futures_util::{SinkExt, StreamExt};
         use tg_ws_proxy_rs::{crypto, pool::WsPool, proxy};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1376,6 +1415,7 @@ mod tests {
                 "--cf-worker-domain media-worker.example",
                 "0123456789abcdef",
             ),
+            MediaPath::Proxy if idle_eof => ("--cf-domain idle-proxy.example", "eefcba9876543210"),
             MediaPath::Proxy => ("--cf-domain media-proxy.example", "fedcba9876543210"),
             MediaPath::Failover => (
                 "--cf-worker-domain unavailable.example --cf-domain fallback.example",
@@ -1420,9 +1460,11 @@ mod tests {
         let len = 24u32 + 64 * 1024;
         let mut data = vec![0x31; len as usize + 4];
         data[..4].copy_from_slice(&len.to_le_bytes());
+        let delivered = Notify::new();
         let client = async {
+            let dc = if idle_eof { 4 } else { -4 };
             let (init, mut enc, mut dec) =
-                crypto::generate_client_handshake(&secret, -4, crypto::ProtoTag::Intermediate);
+                crypto::generate_client_handshake(&secret, dc, crypto::ProtoTag::Intermediate);
             phone.write_all(&init).await.unwrap();
             let mut upload = data.clone();
             crate::crypto::apply_keystream(&mut enc, &mut upload);
@@ -1431,6 +1473,7 @@ mod tests {
             phone.read_exact(&mut got).await.unwrap();
             crate::crypto::apply_keystream(&mut dec, &mut got);
             assert_eq!(got.as_slice(), data.as_slice());
+            delivered.notify_one();
             assert_eq!(phone.read(&mut [0]).await.unwrap(), 0);
         };
         let server = async {
@@ -1491,6 +1534,13 @@ mod tests {
             for chunk in received.chunks(3071) {
                 ws.send(Message::Binary(chunk.to_vec())).await.unwrap();
             }
+            if idle_eof {
+                delivered.notified().await;
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(125)).await;
+                tokio::time::resume();
+                return; // Drop the socket without a WebSocket Close frame.
+            }
             ws.close(Some(CloseFrame {
                 code: 1000.into(),
                 reason: "private".into(),
@@ -1524,8 +1574,22 @@ mod tests {
         assert_eq!(selected["transport"], row["route"]);
         assert_eq!(selected["result"], "connected");
         assert_eq!(row["dc_lookup"], "mtproto");
-        assert_eq!(row["end"], "upstream_closed");
-        assert_eq!(row["ws_close_code"], 1000);
+        if idle_eof {
+            assert_eq!(row["end"], "upstream_idle_eof");
+            assert!(row["ws_close_code"].is_null());
+            assert!(
+                crate::ws_client::confirmed_cf_route(
+                    "kws4.idle-proxy.example",
+                    &crate::ws_client::cf_proxy_scope(4, false),
+                    CfTransportMode::Plain,
+                    &[],
+                )
+                .is_some()
+            );
+        } else {
+            assert_eq!(row["end"], "upstream_closed");
+            assert_eq!(row["ws_close_code"], 1000);
+        }
         assert!(row["timeout"].is_null());
         assert_eq!(row["telegram_response_seen"], true);
         assert_eq!(row["bytes_from_clients"], data.len());
@@ -1553,6 +1617,51 @@ mod tests {
         };
         feedback.start(tg_ws_proxy_rs::crypto::ProtoTag::Intermediate, None);
         (feedback, stats)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_eof_never_excuses_active_or_failed_wss_sessions() {
+        let mut reply = [1; 44];
+        reply[..4].copy_from_slice(&40u32.to_le_bytes());
+        for case in [
+            "first",
+            "recent",
+            "upload",
+            "partial",
+            "malformed",
+            "read",
+            "send",
+        ] {
+            let (feedback, stats) = ws_feedback(matches!(case, "partial" | "malformed"));
+            feedback.upload(44);
+            if case != "first" {
+                feedback.download(&reply);
+            }
+            tokio::time::advance(Duration::from_secs(125)).await;
+            let reason = match case {
+                "read" => BridgeEnd::UpstreamReadError,
+                "send" => BridgeEnd::UpstreamSendError,
+                _ => BridgeEnd::UpstreamEof,
+            };
+            match case {
+                "recent" => feedback.download(&reply),
+                "upload" => {
+                    feedback.upload(44);
+                    feedback.sent(44);
+                }
+                "partial" => feedback.download(&reply[..8]),
+                "malformed" => feedback.download(&[0; 4]),
+                _ => {}
+            }
+            tokio::time::advance(Duration::from_secs(if case == "recent" { 89 } else { 125 }))
+                .await;
+            feedback.finished(reason);
+            assert_eq!(
+                stats.snapshot().active_sessions[0].stage,
+                "mtproto_upstream_error",
+                "{case}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

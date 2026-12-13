@@ -6025,6 +6025,7 @@
             routing_cancelled: "Подбор маршрута прерван", dc_unavailable: "Нет адреса для DC",
             client_closed: "Клиент закрыл соединение", client_read_error: "Ошибка чтения от клиента",
             client_write_error: "Ошибка записи клиенту", upstream_closed: "Сервер закрыл соединение",
+            upstream_idle_eof: "Сервер закрыл соединение после простоя",
             upstream_read_error: "Ошибка чтения от сервера", upstream_send_error: "Ошибка отправки серверу",
             task_failed: "Задача прервана", stalled: "Тайм-аут", released: "Сессия завершена" }[r.end] || r.end;
           var timeout = { first_response: "первый ответ", media_response: "ответ медиа",
