@@ -445,6 +445,7 @@ fn tcp_order_nfq_lifecycle() {
             &mut confirmed,
             None,
             Some(R2O_VERBY_PROBE),
+            false,
         )
         .unwrap();
     assert!(confirmed);

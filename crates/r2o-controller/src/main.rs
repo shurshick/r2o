@@ -6338,6 +6338,141 @@ fn r2o_discovery_existing_binding_blocks_outcome(
         && !volume_recovery
 }
 
+/// Снять с runtime конкурирующие привязки того же имени, семьи, транспорта
+/// и TCP-профиля, когда семейная проверка уже доказала другой план. Без этой
+/// пометки `r2o_discovery_existing_binding_blocks_outcome` считает цель
+/// покрытой старым планом и не даёт сохранить проверенный результат.
+#[cfg(unix)]
+fn r2o_mark_conflicting_name_bindings(
+    catalog: &mut Catalog,
+    target: &r2o_controller::discovery::DiscoveryTarget,
+    keep_plan_id: Option<&str>,
+    now: i64,
+    mono: std::time::Instant,
+) -> usize {
+    let target_shape = r2o_core::control::r2o_link_shape_tcp_base(target.shape);
+    let target_profile = target.tcp_profile();
+    let mut marked = 0_usize;
+    for record in &mut catalog.boxes {
+        let mut changed = false;
+        for binding in &mut record.bindings {
+            if !binding.enabled
+                || binding.level < 3
+                || binding.recheck_since.is_some()
+                || binding.kind != target.binding_kind()
+                || binding.target != target.host
+                || r2o_catalog_binding_transport(binding) != 6
+                || r2o_catalog_binding_family(binding) != target.family
+                || r2o_core::control::r2o_link_shape_tcp_base(binding.shape) != target_shape
+                || !r2o_controller::discovery::binding_matches_tcp_profile(binding, target_profile)
+                || keep_plan_id.is_some_and(|keep| binding.plan_id == keep)
+            {
+                continue;
+            }
+            binding.recheck_since = Some(now.max(1));
+            binding.recheck_mono = Some(mono);
+            changed = true;
+            marked += 1;
+        }
+        if changed {
+            record.updated = record.updated.max(now.max(1));
+        }
+    }
+    marked
+}
+
+#[cfg(all(test, unix))]
+mod conflicting_binding_tests {
+    use super::*;
+
+    fn binding(
+        target: &str,
+        plan_id: &str,
+        shape: u8,
+        profile: u8,
+    ) -> r2o_controller::catalog::Binding {
+        r2o_controller::catalog::Binding {
+            kind: "name".into(),
+            target: target.into(),
+            plan_id: plan_id.into(),
+            level: 3,
+            enabled: true,
+            endpoint: "142.251.1.198:443".into(),
+            port: 443,
+            transport: 6,
+            family: 4,
+            shape,
+            tcp_profile: profile,
+            ..r2o_controller::catalog::Binding::default()
+        }
+    }
+
+    #[test]
+    fn verified_family_plan_marks_only_competing_name_bindings() {
+        let mut catalog = Catalog {
+            boxes: vec![r2o_controller::catalog::BoxRecord {
+                bindings: vec![
+                    binding(
+                        "yt3.ggpht.com",
+                        "old-plan",
+                        SHAPE_ECH_TCP,
+                        control::TCP_PROFILE_TS,
+                    ),
+                    binding(
+                        "yt3.ggpht.com",
+                        "old-plan",
+                        SHAPE_ECH_NO_TS,
+                        control::TCP_PROFILE_NO_TS,
+                    ),
+                    binding(
+                        "i.ytimg.com",
+                        "old-plan",
+                        SHAPE_ECH_TCP,
+                        control::TCP_PROFILE_TS,
+                    ),
+                    binding(
+                        "yt3.ggpht.com",
+                        "keep-plan",
+                        SHAPE_ECH_TCP,
+                        control::TCP_PROFILE_TS,
+                    ),
+                ],
+                ..r2o_controller::catalog::BoxRecord::default()
+            }],
+            ..Catalog::default()
+        };
+        let target = r2o_controller::discovery::DiscoveryTarget {
+            host: "yt3.ggpht.com".into(),
+            endpoint: "209.85.233.198:443".into(),
+            family: 4,
+            shape: SHAPE_ECH_TS,
+            tcp_profile: control::TCP_PROFILE_TS,
+        };
+        let marked = r2o_mark_conflicting_name_bindings(
+            &mut catalog,
+            &target,
+            Some("keep-plan"),
+            100,
+            std::time::Instant::now(),
+        );
+        assert_eq!(marked, 1);
+        assert!(catalog.boxes[0].bindings[0].recheck_since.is_some());
+        assert!(catalog.boxes[0].bindings[1].recheck_since.is_none());
+        assert!(catalog.boxes[0].bindings[2].recheck_since.is_none());
+        assert!(catalog.boxes[0].bindings[3].recheck_since.is_none());
+        assert_eq!(
+            r2o_mark_conflicting_name_bindings(
+                &mut catalog,
+                &target,
+                Some("keep-plan"),
+                101,
+                std::time::Instant::now(),
+            ),
+            0
+        );
+    }
+}
+
 #[cfg(unix)]
 fn domain_member(name: &str, suffix: &str) -> bool {
     name == suffix
@@ -42432,7 +42567,11 @@ impl ControlClient {
             _ => None,
         };
         let mut confirmed = false;
-        self.apply_confirmed_discovery_outcome(
+        // Пометка конкурирующих привязок ниже меняет каталог до проверки
+        // покрытия. Если сохранение всё же не состоится, возвращаем каталог
+        // без пометок, чтобы не снять рабочий план без замены.
+        let backup = catalog.clone();
+        let result = self.apply_confirmed_discovery_outcome(
             DiscoveryOutcome {
                 target: target.clone(),
                 plan_text: Some(candidate.plan_text.clone()),
@@ -42466,7 +42605,12 @@ impl ControlClient {
             &mut confirmed,
             persistence,
             Some(r2o_confirmed_verified_by(&outcome.result)),
-        )
+            true,
+        );
+        if matches!(result, Ok(None)) {
+            *catalog = backup;
+        }
+        result
     }
 
     fn apply_discovery_outcome_with_input_and_persistence(
@@ -42567,6 +42711,7 @@ impl ControlClient {
             confirmed,
             persistence,
             verified_by,
+            false,
         )
     }
 
@@ -42581,6 +42726,7 @@ impl ControlClient {
         confirmed: &mut bool,
         persistence: Option<&mut R2oCatalogPersistence>,
         verified_by: Option<u8>,
+        replace_conflicting: bool,
     ) -> Result<Option<CompiledCatalog>, Box<dyn Error>> {
         let confirmed_at = std::time::Instant::now();
         let group_block_proven = outcome.group_block_proven;
@@ -42611,12 +42757,37 @@ impl ControlClient {
             );
             return Ok(None);
         }
-        if r2o_discovery_existing_binding_blocks_outcome(
-            catalog,
-            &binding_target,
-            input,
-            outcome.volume_recovery || outcome.volume_box_id.is_some(),
-        ) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs() as i64;
+        let keep_plan_id = r2o_catalog_plan_id(&source_text);
+        if replace_conflicting {
+            let marked = r2o_mark_conflicting_name_bindings(
+                catalog,
+                &binding_target,
+                keep_plan_id.as_deref(),
+                now,
+                std::time::Instant::now(),
+            );
+            if marked > 0 {
+                println!(
+                    "проверенный план для {} заменяет {} конкурирующих привязок",
+                    outcome.target.host, marked
+                );
+            }
+        }
+        // Проверенный семейный план уже получил живой ServerHello на этой
+        // цели. Номинальное покрытие другой формой (MODERN→ECH) не должно
+        // блокировать замену: datapath выбирает план по контексту провода,
+        // а не по базовой форме.
+        if !replace_conflicting
+            && r2o_discovery_existing_binding_blocks_outcome(
+                catalog,
+                &binding_target,
+                input,
+                outcome.volume_recovery || outcome.volume_box_id.is_some(),
+            )
+        {
             println!(
                 "автопоиск пропущен: каталог уже покрывает {}",
                 outcome.target.host
@@ -42624,14 +42795,31 @@ impl ControlClient {
             return Ok(None);
         }
 
-        let (_lock, previous) =
+        let (_lock, mut previous) =
             locked_catalog_for_persistence(catalog_path, catalog, persistence.as_deref())?;
-        if r2o_discovery_existing_binding_blocks_outcome(
-            &previous,
-            &binding_target,
-            input,
-            outcome.volume_recovery || outcome.volume_box_id.is_some(),
-        ) {
+        if replace_conflicting {
+            let marked = r2o_mark_conflicting_name_bindings(
+                &mut previous,
+                &binding_target,
+                keep_plan_id.as_deref(),
+                now,
+                std::time::Instant::now(),
+            );
+            if marked > 0 {
+                println!(
+                    "проверенный план для {} заменяет {} конкурирующих привязок на диске",
+                    outcome.target.host, marked
+                );
+            }
+        }
+        if !replace_conflicting
+            && r2o_discovery_existing_binding_blocks_outcome(
+                &previous,
+                &binding_target,
+                input,
+                outcome.volume_recovery || outcome.volume_box_id.is_some(),
+            )
+        {
             *catalog = previous;
             println!(
                 "автопоиск пропущен: другой контроллер уже сохранил план для {}",
@@ -42640,9 +42828,6 @@ impl ControlClient {
             return Ok(None);
         }
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs() as i64;
         let mut updated = previous;
         let plan_id =
             r2o_controller::discovery::add_measured_binding_with_fingerprint_in_box_without_group(
