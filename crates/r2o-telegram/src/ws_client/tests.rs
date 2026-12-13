@@ -747,7 +747,7 @@ async fn auto_сохраняет_ws_когда_tls_отклоняет_sni() {
         let tcp = TcpStream::connect(plain_addr).await.unwrap();
         let request = websocket_request(host, &path, false, false).unwrap();
         let (ws, _) = plain_handshake_and_upgrade(tcp, request).await.unwrap();
-        WsConnectResult::Connected(ws)
+        WsConnectResult::Connected(ws, None)
     };
     let tls = async {
         let tcp = TcpStream::connect(tls_addr).await.unwrap();
@@ -763,7 +763,7 @@ async fn auto_сохраняет_ws_когда_tls_отклоняет_sni() {
     )
     .await
     .unwrap();
-    assert!(matches!(ws, WsConnectResult::Connected(_)));
+    assert!(matches!(ws, WsConnectResult::Connected(..)));
     tls_server.await.unwrap();
     plain_server.await.unwrap();
 }
@@ -860,4 +860,20 @@ async fn cf_proxy_media_preserves_503_when_the_other_host_is_cooling() {
     let (result, _) = TEST_WS_PORT.scope(local.port(), dial).await;
     assert!(matches!(result, WsConnectResult::HttpStatus(503)));
     server.await.unwrap();
+}
+
+#[test]
+fn cf_ray_retains_only_the_numeric_request_id() {
+    assert_eq!(
+        super::cf_ray_id("0123456789abcdef-ABC"),
+        Some(0x0123456789abcdef)
+    );
+    for raw in [
+        "1234",
+        "+123456789abcdef",
+        "bad.example/path?secret=1",
+        "ffff0000ffff0000:extra",
+    ] {
+        assert_eq!(super::cf_ray_id(raw), None);
+    }
 }

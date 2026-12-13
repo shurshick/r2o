@@ -5852,7 +5852,7 @@
     diagnosticTime.setAttribute("data-tg-check-time", "");
     var diagnosticCenters = el(doc, "div", "tg-check-centers");
     diagnosticCenters.setAttribute("data-tg-check-centers", "");
-    diagnostics.append(diagnosticSummary, diagnosticState, diagnosticTime, diagnosticActions, diagnosticCenters);
+    diagnostics.append(diagnosticSummary, diagnosticState, diagnosticTime, diagnosticActions, diagnosticCenters, telegramHistory(doc));
 
     var firewall = el(doc, "div", "tg-firewall");
     firewall.setAttribute("data-tg-firewall", "");
@@ -5999,6 +5999,57 @@
         ui.flowDetails.hidden = !lines.length;
       }
     }
+  }
+
+  function telegramHistory(doc) {
+    var block = el(doc, "details", "tg-history"), rows = el(doc, "ol", "tg-check-routes");
+    var status = el(doc, "p", "tg-check-time"), refresh = el(doc, "button", "btn ghost", "Обновить");
+    refresh.type = "button";
+    status.setAttribute("role", "status");
+    block.append(el(doc, "summary", "", "Завершённые сессии"), refresh, status, rows);
+    async function load() {
+      if (refresh.disabled) return;
+      refresh.disabled = true;
+      status.textContent = "Загружаем историю…";
+      try {
+        var reply = await doc.defaultView.fetch("/tunnel/history", { cache: "no-store" });
+        if (!reply.ok) throw new Error();
+        var history = await reply.json();
+        if (!Array.isArray(history)) throw new Error();
+        status.textContent = history.length ? "Последние сессии · " + history.length : "Завершённых сессий пока нет.";
+        rows.replaceChildren();
+        history.slice(-24).reverse().forEach(function (r) {
+          var row = el(doc, "li", "tg-check-route");
+          var route = { cloudflare_proxy: "CF Proxy", cloudflare_worker: "Worker", cloudflare_h2: "CF HTTP/2",
+            direct_wss: "Прямой WSS", tcp_fallback: "TCP", tcp_passthrough: "TCP" }[r.route] || "Без маршрута";
+          var end = { client_closed: "Клиент закрыл соединение", client_read_error: "Ошибка чтения от клиента",
+            client_write_error: "Ошибка записи клиенту", upstream_closed: "Сервер закрыл соединение",
+            upstream_read_error: "Ошибка чтения от сервера", upstream_send_error: "Ошибка отправки серверу",
+            task_failed: "Задача прервана", stalled: "Тайм-аут", released: "Сессия завершена" }[r.end] || r.end;
+          var timeout = { first_response: "первый ответ", media_response: "ответ медиа",
+            no_byte_progress: "нет передачи данных", session_idle: "нет активности" }[r.timeout] || r.timeout;
+          var observer = { watching: "Ожидание MTProto", confirmed: "MTProto подтверждён",
+            progress_only: "Только контроль передачи", invalid: "Ошибка разбора" }[r.observer];
+          var title = [(r.dc ? "DC" + r.dc : "DC неизвестен") + (r.is_media ? " · медиа" : ""),
+            route + (r.worker ? " №" + r.worker : ""), localTime(r.ended_at_ms)].join(" · ");
+          row.append(el(doc, "strong", "tg-check-name", title),
+            el(doc, "span", "", [end, timeout, r.socket_error, r.socket_errno && "errno " + r.socket_errno,
+              r.ws_close_code && "WS " + r.ws_close_code].filter(Boolean).join(" · ")),
+            el(doc, "span", "", ["↑ " + telegramBytes(r.bytes_from_clients), "↓ " + telegramBytes(r.bytes_from_upstreams),
+              observer, r.last_progress_ms && "последняя передача за " + telegramMilliseconds(r.ended_at_ms - r.last_progress_ms) + " до конца",
+              r.cf_ray && "CF-Ray " + r.cf_ray].filter(Boolean).join(" · ")));
+          rows.appendChild(row);
+        });
+      } catch (_) {
+        rows.replaceChildren();
+        status.textContent = "История недоступна. Проверьте, запущен ли обновлённый прокси.";
+      } finally {
+        refresh.disabled = false;
+      }
+    }
+    refresh.addEventListener("click", load);
+    block.addEventListener("toggle", function () { if (block.open) load(); });
+    return block;
   }
 
   function renderTelegramDiagnostics(root, report) {

@@ -2135,6 +2135,9 @@ main { min-width: 0; }
 .tg-diagnostic-actions:empty, .tg-check-time:empty, .tg-firewall[hidden] { display: none; }
 .tg-config .btn { font-size: .8rem; white-space: normal; }
 .tg-check-centers:not(:empty) { margin-top: 14px; }
+.tg-history { border-top: 1px solid var(--line); }
+.tg-history > summary { padding: 12px 0; font-size: .84rem; font-weight: 650; }
+.tg-history .tg-check-routes { overflow: auto; max-height: min(60vh, 30rem); }
 .tg-check-dc { border-top: 1px solid var(--line); --result: var(--warn); }
 .tg-check-dc summary { font-size: .84rem; font-weight: 650; padding: 12px 0; }
 .tg-check-dc summary::before { color: var(--result); }

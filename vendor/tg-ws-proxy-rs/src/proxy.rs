@@ -1772,6 +1772,9 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
         let mut bytes = UploadCounter::new(Arc::clone(&bytes_up));
         async move {
             if let Err(e) = ws_sink.send(Message::Binary(relay_init.to_vec())).await {
+                if let (Some(observer), tungstenite::Error::Io(error)) = (&observer, &e) {
+                    observer.socket_error(error);
+                }
                 warn!(%label, %e, "failed to send relay init");
                 return BridgeEnd::UpstreamSendError;
             }
@@ -1787,7 +1790,12 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
             loop {
                 let n = match reader.read(&mut buf).await {
                     Ok(0) => break,
-                    Err(_) => return BridgeEnd::ClientReadError,
+                    Err(error) => {
+                        if let Some(observer) = &observer {
+                            observer.socket_error(&error);
+                        }
+                        return BridgeEnd::ClientReadError;
+                    }
                     Ok(n) => n,
                 };
                 let chunk = &mut buf[..n];
@@ -1809,8 +1817,15 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
                     if let Some(observer) = &observer {
                         observer.upload(sent);
                     }
-                    if ws_sink.send(Message::Binary(packet)).await.is_err() {
+                    if let Err(error) = ws_sink.send(Message::Binary(packet)).await {
+                        if let (Some(observer), tungstenite::Error::Io(error)) = (&observer, &error)
+                        {
+                            observer.socket_error(error);
+                        }
                         return BridgeEnd::UpstreamSendError;
+                    }
+                    if let Some(observer) = &observer {
+                        observer.sent(sent);
                     }
                     bytes.add(sent);
                 }
@@ -1819,9 +1834,17 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
                 }
             }
             for packet in splitter.iter_mut().flat_map(MsgSplitter::flush) {
-                if ws_sink.send(Message::Binary(packet)).await.is_err() {
+                let sent = packet.len();
+                if let Err(error) = ws_sink.send(Message::Binary(packet)).await {
+                    if let (Some(observer), tungstenite::Error::Io(error)) = (&observer, &error) {
+                        observer.socket_error(error);
+                    }
                     return BridgeEnd::UpstreamSendError;
                 }
+                if let Some(observer) = &observer {
+                    observer.sent(sent);
+                }
+                bytes.add(sent);
             }
             let _ = ws_sink.close().await;
             BridgeEnd::ClientClosed
@@ -1849,6 +1872,9 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 Some(Ok(Message::Close(frame))) => {
                     use tungstenite::protocol::frame::coding::CloseCode;
+                    if let (Some(observer), Some(frame)) = (&observer, &frame) {
+                        observer.close_code(frame.code.into());
+                    }
                     return if frame
                         .is_none_or(|f| matches!(f.code, CloseCode::Normal | CloseCode::Away))
                     {
@@ -1856,6 +1882,12 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
                     } else {
                         BridgeEnd::UpstreamReadError
                     };
+                }
+                Some(Err(tungstenite::Error::Io(error))) => {
+                    if let Some(observer) = &observer {
+                        observer.socket_error(&error);
+                    }
+                    return BridgeEnd::UpstreamReadError;
                 }
                 _ => return BridgeEnd::UpstreamReadError,
             };
@@ -1882,7 +1914,10 @@ async fn bridge_ws(reader: ClientReader, writer: ClientWriter, params: WsBridgeP
                     result
                 }
             };
-            if result.is_err() {
+            if let Err(error) = result {
+                if let Some(observer) = &observer {
+                    observer.socket_error(&error);
+                }
                 return BridgeEnd::ClientWriteError;
             }
             bytes_down += data.len() as u64;
@@ -2194,6 +2229,7 @@ async fn bridge_tcp(
     // Send relay init to the remote Telegram server.
     if let Err(e) = rem_writer.write_all(relay_init).await {
         if let Some(observer) = &observer {
+            observer.socket_error(&e);
             observer.failed(false);
         }
         warn!("[{}] TCP fallback: send relay init failed: {}", label, e);
@@ -2224,7 +2260,12 @@ async fn bridge_tcp(
             loop {
                 let n = match reader.read(&mut buf).await {
                     Ok(0) => return BridgeEnd::ClientClosed,
-                    Err(_) => return BridgeEnd::ClientReadError,
+                    Err(error) => {
+                        if let Some(observer) = &observer {
+                            observer.socket_error(&error);
+                        }
+                        return BridgeEnd::ClientReadError;
+                    }
                     Ok(n) => n,
                 };
                 let chunk = &mut buf[..n];
@@ -2232,7 +2273,10 @@ async fn bridge_tcp(
                 clt_dec.apply_keystream(chunk);
                 tg_enc.apply_keystream(chunk);
 
-                if rem_writer.write_all(chunk).await.is_err() {
+                if let Err(error) = rem_writer.write_all(chunk).await {
+                    if let Some(observer) = &observer {
+                        observer.socket_error(&error);
+                    }
                     return BridgeEnd::UpstreamSendError;
                 }
 
@@ -2250,7 +2294,12 @@ async fn bridge_tcp(
         loop {
             let n = match rem_reader.read(&mut buf).await {
                 Ok(0) => return BridgeEnd::UpstreamClosed,
-                Err(_) => return BridgeEnd::UpstreamReadError,
+                Err(error) => {
+                    if let Some(observer) = &observer {
+                        observer.socket_error(&error);
+                    }
+                    return BridgeEnd::UpstreamReadError;
+                }
                 Ok(n) => n,
             };
             let chunk = &mut buf[..n];
@@ -2258,7 +2307,10 @@ async fn bridge_tcp(
             tg_dec.apply_keystream(chunk);
             clt_enc.apply_keystream(chunk);
 
-            if writer.write_all(chunk).await.is_err() {
+            if let Err(error) = writer.write_all(chunk).await {
+                if let Some(observer) = &observer {
+                    observer.socket_error(&error);
+                }
                 return BridgeEnd::ClientWriteError;
             }
 
@@ -2270,6 +2322,9 @@ async fn bridge_tcp(
     };
 
     let closed_by = join_bridge(upload, download).await;
+    if let Some(observer) = &observer {
+        observer.finished(closed_by);
+    }
     let bytes_up = *bytes_up.lock().unwrap();
 
     log_session_closed(

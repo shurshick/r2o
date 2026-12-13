@@ -43,6 +43,62 @@ fn pack(bytes: &[u8]) -> io::Result<Vec<u8>> {
     })
 }
 
+// Build-time only. Keep quoted text, escapes, license comments, descendant
+// combinators and the spaces around +/- in calc(). Do not rewrite selectors.
+fn compact_css(source: &[u8]) -> Vec<u8> {
+    let mut css = Vec::with_capacity(source.len());
+    let mut bytes = source.iter().copied().peekable();
+    let mut quote = None;
+    let mut space = Vec::new();
+    let separator = |b| matches!(b, b'{' | b'}' | b';');
+    while let Some(b) = bytes.next() {
+        if quote.is_none() {
+            if b.is_ascii_whitespace() {
+                space.push(b);
+                continue;
+            }
+            if b == b'/' && bytes.peek() == Some(&b'*') {
+                bytes.next();
+                let keep = bytes.peek() == Some(&b'!');
+                if keep {
+                    css.extend_from_slice(b"/*!");
+                    bytes.next();
+                }
+                while let Some(c) = bytes.next() {
+                    if keep {
+                        css.push(c);
+                    }
+                    if c == b'*' && bytes.peek() == Some(&b'/') {
+                        bytes.next();
+                        if keep {
+                            css.push(b'/');
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
+            if !space.is_empty()
+                && !separator(b)
+                && css.last().is_some_and(|&prev| !separator(prev))
+            {
+                css.extend_from_slice(&space);
+            }
+            space.clear();
+            if matches!(b, b'"' | b'\'') {
+                quote = Some(b);
+            }
+        } else if quote == Some(b) {
+            quote = None;
+        }
+        css.push(b);
+        if b == b'\\' {
+            css.extend(bytes.next());
+        }
+    }
+    css
+}
+
 fn prepare_script(path: &Path, bytes: Vec<u8>) -> io::Result<Vec<u8>> {
     let allocator = Allocator::default();
     let source = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
@@ -140,6 +196,8 @@ fn main() -> io::Result<()> {
             && !matches!(name.as_str(), "gsap.js" | "marked.js")
         {
             bytes = prepare_script(&path, bytes)?;
+        } else if path.extension() == Some(OsStr::new("css")) {
+            bytes = compact_css(&bytes);
         }
         let (payload, tag, plain) = if matches!(
             path.extension().and_then(OsStr::to_str),

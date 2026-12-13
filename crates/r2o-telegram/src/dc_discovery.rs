@@ -259,7 +259,7 @@ async fn fetch_from_worker(
         },
     )
     .await;
-    let crate::ws_client::WsConnectResult::Connected(ws) = result else {
+    let crate::ws_client::WsConnectResult::Connected(ws, _) = result else {
         return Err(format!("Worker не установил WSS-соединение: {result:?}"));
     };
     info!(

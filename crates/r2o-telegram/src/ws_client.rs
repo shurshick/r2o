@@ -511,12 +511,19 @@ fn ordered_records(base: String, dash_one: String, is_media: bool) -> Vec<String
     }
 }
 
+// Only the public request identifier, never the URL, headers or location suffix.
+fn cf_ray_id(raw: &str) -> Option<u64> {
+    let id = raw.split('-').next()?;
+    (id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| u64::from_str_radix(id, 16).ok())?
+}
+
 /// Результат попытки WebSocket-соединения.
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum WsConnectResult {
     /// WebSocket-соединение установлено.
-    Connected(TgWsStream),
+    Connected(TgWsStream, Option<u64>),
     /// Сервер вернул перенаправление (301/302/303/307/308).
     /// Telegram иногда делает это при недоступности WS; вызывающий код должен
     /// перейти на прямой TCP.
@@ -640,7 +647,12 @@ async fn connect_ws_with_path(
     match tokio::time::timeout(timeout, attempt).await {
         Ok(Ok((ws, response))) if response.status().as_u16() == 101 => {
             crate::stats::global().record_wss_established();
-            WsConnectResult::Connected(ws)
+            let ray = response
+                .headers()
+                .get("cf-ray")
+                .and_then(|v| v.to_str().ok())
+                .and_then(cf_ray_id);
+            WsConnectResult::Connected(ws, ray)
         }
         Ok(Ok((_, response)))
             if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) =>
@@ -1060,7 +1072,7 @@ async fn connect_cf_with_path_mode(
                 )
                 .await
                 {
-                    WsConnectResult::Connected(ws) => Ok(ws),
+                    WsConnectResult::Connected(ws, ray) => Ok((ws, ray)),
                     error => Err(error),
                 }
             }
@@ -1111,14 +1123,14 @@ async fn connect_cf_with_path_mode(
                 cooldowns.fail(route_key, opts.fail_cooldown);
                 last_non_redirect = Some(WsConnectResult::ConnectTimedOut(reason));
             }
-            WsConnectResult::Cooling | WsConnectResult::Connected(_) => {
+            WsConnectResult::Cooling | WsConnectResult::Connected(..) => {
                 unreachable!("race returns successful streams separately")
             }
         }
     }
 
-    if let Some((_, ws)) = winner {
-        return WsConnectResult::Connected(ws);
+    if let Some((_, (ws, ray))) = winner {
+        return WsConnectResult::Connected(ws, ray);
     }
 
     last_non_redirect.unwrap_or_else(|| {
@@ -1219,12 +1231,12 @@ async fn cf_transport_result(
     first: WsConnectResult,
     other: impl Future<Output = WsConnectResult>,
 ) -> WsConnectResult {
-    if matches!(first, WsConnectResult::Connected(_)) {
+    if matches!(first, WsConnectResult::Connected(..)) {
         return first;
     }
     let second = other.await;
     match (&first, &second) {
-        (_, WsConnectResult::Connected(_) | WsConnectResult::HttpStatus(429)) => second,
+        (_, WsConnectResult::Connected(..) | WsConnectResult::HttpStatus(429)) => second,
         // Пропуск попытки по таймеру не отменяет фактический отказ другого порта.
         (WsConnectResult::HttpStatus(429), _) | (_, WsConnectResult::Cooling) => first,
         (WsConnectResult::Cooling, _) => second,
@@ -1413,7 +1425,7 @@ pub(crate) async fn connect_ws_for_dc_with_outbound(
             match connect_ws_with_path(&ip, &domain, None, "/apiws", true, true, timeout, outbound)
                 .await
             {
-                WsConnectResult::Connected(ws) => Ok(ws),
+                WsConnectResult::Connected(ws, _) => Ok(ws),
                 result => {
                     log_ws_domain_failure(dc, is_media, &domain, &result);
                     Err(result)
@@ -1450,7 +1462,7 @@ pub(crate) async fn connect_ws_for_dc_with_outbound(
 fn log_ws_domain_failure(dc: u32, is_media: bool, domain: &str, result: &WsConnectResult) {
     let media = media_tag(is_media);
     match result {
-        WsConnectResult::Connected(_) | WsConnectResult::Cooling => {}
+        WsConnectResult::Connected(..) | WsConnectResult::Cooling => {}
         WsConnectResult::Redirect(code) => warn!(
             "DC{}{}: домен {} ответил кодом HTTP {} (перенаправление)",
             dc, media, domain, code
@@ -1538,7 +1550,7 @@ pub(crate) async fn connect_cf_domain_with_outbound_opts(
         };
         if matches!(
             result,
-            WsConnectResult::Connected(_) | WsConnectResult::HttpStatus(429)
+            WsConnectResult::Connected(..) | WsConnectResult::HttpStatus(429)
         ) {
             return (result, host);
         }
@@ -1667,7 +1679,7 @@ pub(crate) async fn connect_cf_ws_for_dc_with_outbound_ordered(
         )
         .await
         {
-            WsConnectResult::Connected(ws) => return (Some(ws), Some(domain), false),
+            WsConnectResult::Connected(ws, _) => return (Some(ws), Some(domain), false),
             WsConnectResult::Cooling => continue,
             WsConnectResult::Redirect(code) => {
                 warn!(

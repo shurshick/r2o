@@ -594,6 +594,19 @@ esac
 
   await call("Page.navigate", { url: `http://localhost:${port}/` });
   await waitFor(() => evaluate("document.readyState === 'complete' && !!document.querySelector('#app')"), "загрузка страницы R2O");
+  for (const file of ["panel.css", "supporter-gallery.css"]) {
+    const source = fs.readFileSync(path.join(assets, file), "utf8");
+    assert.equal(await evaluate(`(async () => {
+      const rules = css => {
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync(css);
+        return Array.from(sheet.cssRules, r => r.cssText);
+      };
+      const delivered = await (await fetch("/assets/" + ${JSON.stringify(file)})).text();
+      const expected = rules(${JSON.stringify(source)});
+      return expected.length > 0 && JSON.stringify(expected) === JSON.stringify(rules(delivered));
+    })()`), true, "состав и порядок правил CSS после сборки " + file);
+  }
   await evaluate("document.fonts.ready.then(() => true)");
   await waitFor(() => evaluate("!!document.querySelector('#telegram-body')?.dataset.state"), "первый снимок панели");
   await verifyPanelInteraction(call, evaluate, press);
@@ -1694,6 +1707,17 @@ esac
   await waitFor(() => evaluate(
     "(() => { const body = document.querySelector('#telegram-body'); const c = document.querySelector('#telegram-body canvas.tg-flow-canvas'); return !!body && !!body.dataset.state && !!document.querySelector('.tg-hero') && !!c && c.width >= 300 && document.querySelectorAll('.tg-route').length === 4; })()"
   ), "новый экран Telegram-прокси и карта маршрутов смонтированы");
+  await evaluate(`(() => {
+    window.historyFetch = window.fetch;
+    window.fetch = (url, opts) => url !== "/tunnel/history" ? window.historyFetch(url, opts) : Promise.resolve(Response.json([{
+      dc: 2, is_media: true, route: "cloudflare_worker", worker: 2, ended_at_ms: Date.now(),
+      observer: "progress_only", end: "client_closed", ws_close_code: 1000, cf_ray: "0123456789abcdef"
+    }]));
+    document.querySelector(".tg-history summary").click();
+  })()`);
+  await waitFor(() => evaluate("document.querySelector('.tg-history').textContent.includes('CF-Ray 0123456789abcdef')"), "история сессий Telegram");
+  assert.match(await evaluate("document.querySelector('.tg-history').textContent"), /DC2 · медиа · Worker №2.*Клиент закрыл соединение · WS 1000.*Только контроль передачи/);
+  await evaluate("window.fetch = window.historyFetch; delete window.historyFetch; document.querySelector('.tg-history summary').click()");
   assert.equal(await evaluate("document.querySelectorAll('.tg-stat').length"), 6, "у прокси шесть ровных карточек состояния");
   assert.equal(await evaluate("document.querySelector('#telegram').textContent.toLowerCase().includes('туннель')"), false, "в разделе Telegram больше нет слова «туннель»");
   await waitFor(() => evaluate("document.querySelector('.tg-check-details')?.textContent.includes('DC5')"), "диагностика маршрутов Telegram DC1–DC5");

@@ -17,6 +17,7 @@ const MAX_COUNTER_KEYS: usize = 96;
 const MAX_TTFB_SAMPLES: usize = 128;
 const MAX_ACTIVE_ROUTE_SESSIONS: usize = 64;
 const MAX_ROUTE_EVENTS: usize = 6;
+const HISTORY_LIMIT: usize = 24;
 /// C `TG_ROUTE_HEALTH_COOLDOWN_MS`.
 const R2O_ROUTE_COOLDOWN_MS: u32 = 30_000;
 /// C `TG_CLIENT_LATENCY_SAMPLE_COUNT`.
@@ -132,6 +133,7 @@ pub struct RuntimeStats {
     cf_fetched_at: AtomicCounterU64,
     next_route_session_id: AtomicCounterU64,
     route_sessions: Mutex<BTreeMap<u64, RouteSession>>,
+    history: Mutex<VecDeque<ClosedSession>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -214,7 +216,48 @@ pub struct ActiveRouteEvent {
     pub failure_stage: u32,
 }
 
+// Do not retain free-form error/close text, hosts, addresses or per-attempt logs.
+#[derive(Default, Serialize)]
+struct SessionDetails {
+    worker: Option<u16>,
+    #[serde(serialize_with = "serialize_ray")]
+    cf_ray: Option<u64>,
+    last_progress_ms: Option<u64>,
+    observer: &'static str,
+    end: &'static str,
+    timeout: Option<&'static str>,
+    socket_errno: Option<i32>,
+    socket_error: Option<String>,
+    ws_close_code: Option<u16>,
+}
+
+fn serialize_ray<S: serde::Serializer>(
+    ray: &Option<u64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match ray {
+        Some(id) => serializer.collect_str(&format_args!("{id:016x}")),
+        None => serializer.serialize_none(),
+    }
+}
+
+#[derive(Serialize)]
+struct ClosedSession {
+    id: u64,
+    ended_at_ms: u64,
+    duration_ms: u64,
+    dc: Option<u32>,
+    is_media: Option<bool>,
+    route: Option<&'static str>,
+    bytes_from_clients: u64,
+    bytes_from_upstreams: u64,
+    telegram_response_seen: bool,
+    #[serde(flatten)]
+    details: SessionDetails,
+}
+
 struct RouteSession {
+    details: SessionDetails,
     snapshot: ActiveRouteSession,
     next_event_sequence: u64,
 }
@@ -222,6 +265,11 @@ struct RouteSession {
 impl RouteSession {
     fn new(id: u64) -> Self {
         Self {
+            details: SessionDetails {
+                observer: "inactive",
+                end: "released",
+                ..SessionDetails::default()
+            },
             snapshot: ActiveRouteSession {
                 id,
                 dc: None,
@@ -654,6 +702,12 @@ impl RuntimeStats {
         self.cf_fetched_at.store(fetched_at, Ordering::Release);
     }
 
+    // Separate request keeps history off the frequently polled stats path.
+    pub(crate) fn history_json(&self) -> serde_json::Result<Vec<u8>> {
+        let history = self.history.lock().expect("история Telegram занята");
+        serde_json::to_vec(&*history)
+    }
+
     /// Снимок строгой D2O-схемы `stats_socket.c` плюс R2O-расширения панели.
     pub fn stats_snapshot(&self) -> R2oStatsSnapshot {
         let now_ms = monotonic_ms();
@@ -903,6 +957,49 @@ pub struct ConnectionTelemetry {
 }
 
 impl ConnectionTelemetry {
+    fn update_details(&self, f: impl FnOnce(&mut SessionDetails)) {
+        if self.tracked
+            && let Some(session) = self
+                .stats
+                .route_sessions
+                .lock()
+                .expect("маршруты заняты")
+                .get_mut(&self.id)
+        {
+            f(&mut session.details);
+        }
+    }
+
+    pub(crate) fn set_ws_route(&self, worker: Option<u16>, ray: Option<u64>) {
+        self.update_details(|d| {
+            d.worker = worker;
+            d.cf_ray = ray;
+            d.observer = "watching";
+        });
+    }
+
+    pub(crate) fn set_observer(&self, observer: &'static str) {
+        self.update_details(|d| d.observer = observer);
+    }
+
+    pub(crate) fn socket_error(&self, error: &std::io::Error) {
+        self.update_details(|d| {
+            d.socket_errno = error.raw_os_error();
+            d.socket_error = Some(format!("{:?}", error.kind()));
+        });
+    }
+
+    pub(crate) fn ws_close_code(&self, code: u16) {
+        self.update_details(|d| d.ws_close_code = Some(code));
+    }
+
+    pub(crate) fn finish(&self, end: &'static str, timeout: Option<&'static str>) {
+        self.update_details(|d| {
+            d.end = end;
+            d.timeout = timeout;
+        });
+    }
+
     pub fn record_client_bytes(&self, bytes: u64) {
         self.stats
             .bytes_from_clients
@@ -917,6 +1014,9 @@ impl ConnectionTelemetry {
             .expect("маршруты заняты")
             .get_mut(&self.id)
         {
+            if bytes > 0 {
+                session.details.last_progress_ms = Some(monotonic_ms());
+            }
             session.snapshot.bytes_from_clients =
                 session.snapshot.bytes_from_clients.saturating_add(bytes);
         }
@@ -936,6 +1036,9 @@ impl ConnectionTelemetry {
             .expect("маршруты заняты")
             .get_mut(&self.id)
         {
+            if bytes > 0 {
+                session.details.last_progress_ms = Some(monotonic_ms());
+            }
             session.snapshot.bytes_from_upstreams =
                 session.snapshot.bytes_from_upstreams.saturating_add(bytes);
         }
@@ -1193,11 +1296,43 @@ impl Drop for RouteAttemptGuard {
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         if self.telemetry.tracked {
-            self.stats
+            let session = self
+                .stats
                 .route_sessions
                 .lock()
                 .expect("маршруты заняты")
                 .remove(&self.telemetry.id);
+            if let Some(RouteSession {
+                snapshot,
+                mut details,
+                ..
+            }) = session
+            {
+                let ended_at_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                let now = monotonic_ms();
+                details.last_progress_ms = details
+                    .last_progress_ms
+                    .map(|last| ended_at_ms.saturating_sub(now.saturating_sub(last)));
+                let mut history = self.stats.history.lock().expect("история Telegram занята");
+                if history.len() == HISTORY_LIMIT {
+                    history.pop_front();
+                }
+                history.push_back(ClosedSession {
+                    id: snapshot.id,
+                    ended_at_ms,
+                    duration_ms: now.saturating_sub(self.telemetry.accepted_at_us / 1000),
+                    dc: snapshot.dc,
+                    is_media: snapshot.is_media,
+                    route: snapshot.selected_transport,
+                    bytes_from_clients: snapshot.bytes_from_clients,
+                    bytes_from_upstreams: snapshot.bytes_from_upstreams,
+                    telegram_response_seen: snapshot.telegram_response_seen,
+                    details,
+                });
+            }
         }
         self.stats.active_connections.fetch_sub(1, Ordering::AcqRel);
     }
@@ -1286,6 +1421,12 @@ pub(crate) async fn serve_with_runtime(
                 });
             } else {
                 write_socket_response(&mut stream, b"{\"error\":\"diagnostics busy\"}").await;
+            }
+            continue;
+        }
+        if request == b"history\n" {
+            if let Ok(response) = stats.history_json() {
+                write_socket_response(&mut stream, &response).await;
             }
             continue;
         }
@@ -1520,6 +1661,51 @@ mod tests {
     use super::{AtomicCounterI64, AtomicCounterU64, RuntimeStats};
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn history_is_bounded_and_does_not_retain_private_text() {
+        let stats = Arc::new(RuntimeStats::new());
+        for _ in 0..super::HISTORY_LIMIT + 3 {
+            let guard = stats.connection_started();
+            let t = guard.telemetry();
+            t.set_dc(2, true);
+            t.select_transport("fallback", "cloudflare_worker");
+            t.set_upstream(
+                Some("private.example/?key=sensitive"),
+                "192.0.2.1".parse().unwrap(),
+                "ws/80",
+            );
+            t.set_ws_route(Some(3), Some(0x0123456789abcdef));
+            t.record_client_bytes(100);
+            t.record_upstream_bytes(256);
+            t.socket_error(&std::io::Error::other("sensitive"));
+            t.set_observer("progress_only");
+            t.ws_close_code(1001);
+            t.finish("client_read_error", None);
+        }
+        let bytes = stats.history_json().unwrap();
+        assert!(bytes.len() < 16 * 1024);
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(
+            !text.contains("sensitive") && !text.contains("192.0.2.1") && !text.contains("private")
+        );
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(rows.len(), super::HISTORY_LIMIT);
+        let r = &rows[0];
+        assert_eq!(r["id"], 4);
+        assert_eq!(r["dc"], 2);
+        assert_eq!(r["is_media"], true);
+        assert_eq!(r["cf_ray"], "0123456789abcdef");
+        assert_eq!(r["worker"], 3);
+        assert_eq!(r["route"], "cloudflare_worker");
+        assert_eq!(r["ws_close_code"], 1001);
+        assert_eq!(r["bytes_from_clients"], 100);
+        assert_eq!(r["bytes_from_upstreams"], 256);
+        assert_eq!(r["observer"], "progress_only");
+        assert_eq!(r["socket_error"], "Other");
+        assert!(r["last_progress_ms"].as_u64().unwrap() <= r["ended_at_ms"].as_u64().unwrap());
+        assert!(stats.stats_snapshot().active_sessions.is_empty());
+    }
 
     #[test]
     fn counters_keep_atomic_api_semantics_on_every_target() {

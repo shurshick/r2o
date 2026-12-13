@@ -146,6 +146,7 @@ pub(crate) struct RouteFeedback {
     direct_key: DirectRouteKey,
     kind: RouteFeedbackKind,
     edge: Option<(String, SocketAddr)>,
+    pub(crate) ray_id: Option<u64>,
     probe: Option<Arc<Mutex<Option<RecoveryProbe>>>>,
 }
 
@@ -173,6 +174,7 @@ impl RouteFeedback {
             direct_key: direct_route_key(dc, is_media, target_ip),
             kind: RouteFeedbackKind::Direct { cooldown },
             edge: None,
+            ray_id: None,
             probe: None,
         }
     }
@@ -187,6 +189,7 @@ impl RouteFeedback {
         Self {
             direct_key: direct_route_key(dc, is_media, target_ip),
             edge: None,
+            ray_id: None,
             probe: None,
             kind: RouteFeedbackKind::CfWorker {
                 route_key: (
@@ -211,6 +214,7 @@ impl RouteFeedback {
         Self {
             direct_key: direct_route_key(dc, is_media, &target_ip),
             edge: None,
+            ray_id: None,
             probe: None,
             kind: RouteFeedbackKind::CfProxy {
                 route_key: (dc, is_media, target_ip, domain.clone()),
@@ -231,6 +235,11 @@ impl RouteFeedback {
         if let Some(probe) = &self.probe {
             probe.lock().unwrap().take();
         }
+    }
+
+    fn with_ray(mut self, ray: Option<u64>) -> Self {
+        self.ray_id = ray;
+        self
     }
 
     pub(crate) fn with_edge(mut self, host: String, ws: &TgWsStream) -> Self {
@@ -529,7 +538,7 @@ fn cf_failure_action(result: &WsConnectResult) -> CfFailureAction {
         WsConnectResult::HttpStatus(503) => CfFailureAction::ServiceUnavailable,
         WsConnectResult::HttpStatus(404) => CfFailureAction::RouteNotFound,
         WsConnectResult::HttpStatus(_) | WsConnectResult::Redirect(_) => CfFailureAction::Rotate,
-        WsConnectResult::Connected(_) | WsConnectResult::Cooling => CfFailureAction::Rotate,
+        WsConnectResult::Connected(..) | WsConnectResult::Cooling => CfFailureAction::Rotate,
         WsConnectResult::Failed(_)
         | WsConnectResult::DnsFailed(_)
         | WsConnectResult::ConnectTimedOut(_)
@@ -1301,7 +1310,7 @@ impl Route<'_> {
             };
 
             match result {
-                WsConnectResult::Connected(ws) => {
+                WsConnectResult::Connected(ws, ray) => {
                     if let Some(attempt) = attempt {
                         attempt.finish("connected");
                     }
@@ -1318,6 +1327,7 @@ impl Route<'_> {
                         self.timeouts.cf_fail_cooldown,
                     )
                     .with_edge(worker_domain.to_string(), &ws)
+                    .with_ray(ray)
                     .with_probe(_probe.map(|_permit| RecoveryProbe::Worker { _permit }));
                     return Some((ws, feedback));
                 }
@@ -1483,7 +1493,9 @@ impl Route<'_> {
                         },
                     );
                     match tokio::time::timeout(timeout, connect).await {
-                        Ok((WsConnectResult::Connected(ws), host)) => Ok((ws, host, _probe)),
+                        Ok((WsConnectResult::Connected(ws, ray), host)) => {
+                            Ok((ws, host, ray, _probe))
+                        }
                         Ok((result, _)) => Err(CfCandidateFailure::Connect(Box::new(result))),
                         Err(_) => Err(CfCandidateFailure::Connect(Box::new(
                             WsConnectResult::TimedOut,
@@ -1552,7 +1564,7 @@ impl Route<'_> {
             }
         }
 
-        if let Some((domain, (ws, host, probe))) = winner {
+        if let Some((domain, (ws, host, ray, probe))) = winner {
             if let Some(attempt) = attempt {
                 attempt.finish("connected");
             }
@@ -1569,6 +1581,7 @@ impl Route<'_> {
                 self.timeouts.cf_fail_cooldown,
             )
             .with_edge(host, &ws)
+            .with_ray(ray)
             .with_probe((probe.is_some() || _route_probe.is_some()).then(|| {
                 RecoveryProbe::Proxy {
                     _route: _route_probe,

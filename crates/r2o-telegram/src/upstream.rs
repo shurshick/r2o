@@ -252,6 +252,17 @@ impl RouterPolicy for Policy {
                         _ => ("fallback", "cloudflare_proxy"),
                     };
                     telemetry.select_transport(branch, transport);
+                    let worker = feedback.edge().and_then(|(host, _)| {
+                        if transport != "cloudflare_worker" {
+                            return None;
+                        }
+                        self.config
+                            .cf_worker_domains()
+                            .iter()
+                            .position(|v| v == host)
+                            .and_then(|i| u16::try_from(i + 1).ok())
+                    });
+                    telemetry.set_ws_route(worker, feedback.ray_id);
                     if let Some((host, edge)) = feedback.edge() {
                         telemetry.set_upstream(
                             Some(host),
@@ -286,6 +297,7 @@ impl RouterPolicy for Policy {
                     route,
                 } => {
                     telemetry.select_transport("fallback", "cloudflare_h2");
+                    telemetry.set_observer("watching");
                     telemetry.set_upstream(Some(&client.host), client.peer.ip(), "h2/443");
                     RouterUpstream::Media(Box::new(RouterMedia {
                         client,
@@ -376,6 +388,19 @@ impl TcpFeedback {
     }
 }
 
+fn bridge_end_label(reason: BridgeEnd) -> &'static str {
+    match reason {
+        BridgeEnd::ClientClosed => "client_closed",
+        BridgeEnd::ClientReadError => "client_read_error",
+        BridgeEnd::ClientWriteError => "client_write_error",
+        BridgeEnd::UpstreamClosed => "upstream_closed",
+        BridgeEnd::UpstreamReadError => "upstream_read_error",
+        BridgeEnd::UpstreamSendError => "upstream_send_error",
+        BridgeEnd::Stalled => "stalled",
+        BridgeEnd::TaskFailed => "task_failed",
+    }
+}
+
 impl TcpObserver for TcpFeedback {
     fn connected(&self) {
         if let TcpPath::Fallback {
@@ -392,6 +417,8 @@ impl TcpObserver for TcpFeedback {
     }
 
     fn failed(&self, timed_out: bool) {
+        self.telemetry
+            .finish("tcp_connect_error", timed_out.then_some("tcp_connect"));
         match &self.path {
             TcpPath::Passthrough(key) => transparent_proxy::record_direct_tcp_failure(*key),
             TcpPath::Fallback {
@@ -417,6 +444,14 @@ impl TcpObserver for TcpFeedback {
     fn download(&self, bytes: usize) {
         self.telemetry.record_upstream_bytes(bytes as u64);
     }
+
+    fn socket_error(&self, error: &io::Error) {
+        self.telemetry.socket_error(error);
+    }
+
+    fn finished(&self, reason: BridgeEnd) {
+        self.telemetry.finish(bridge_end_label(reason), None);
+    }
 }
 
 fn local_proto(proto: tg_ws_proxy_rs::crypto::ProtoTag) -> ProtoTag {
@@ -430,6 +465,8 @@ fn local_proto(proto: tg_ws_proxy_rs::crypto::ProtoTag) -> ProtoTag {
 #[derive(Default)]
 struct WssResponse {
     observer: Option<MtprotoResponseObserver>,
+    progress_only: bool,
+    awaiting_reply: bool,
     first_sent: Option<Instant>,
     pending_since: Option<Instant>,
     confirmed: bool,
@@ -457,8 +494,11 @@ impl WsObserver for WssFeedback {
     }
 
     fn upload(&self, bytes: usize) {
-        self.telemetry.record_client_bytes(bytes as u64);
+        if bytes == 0 {
+            return;
+        }
         let mut state = self.pending.lock().expect("MTProto response lock");
+        state.awaiting_reply = true;
         if state.pending_since.is_none() && (!state.confirmed || self.watch_media) {
             let now = Instant::now();
             state.first_sent.get_or_insert(now);
@@ -467,18 +507,46 @@ impl WsObserver for WssFeedback {
         }
     }
 
+    fn sent(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.telemetry.record_client_bytes(bytes as u64);
+        let mut state = self.pending.lock().expect("MTProto response lock");
+        // Only a completed write is progress. Repeated attempts alone cannot defer the timer.
+        if state.progress_only
+            && let Some(last) = &mut state.pending_since
+        {
+            *last = Instant::now();
+        }
+    }
+
+    fn socket_error(&self, error: &io::Error) {
+        self.telemetry.socket_error(error);
+    }
+
+    fn close_code(&self, code: u16) {
+        self.telemetry.ws_close_code(code);
+    }
+
     fn download(&self, payload: &[u8]) {
         if payload.is_empty() {
             return;
         }
         self.telemetry.record_upstream_bytes(payload.len() as u64);
         let mut state = self.pending.lock().expect("MTProto response lock");
+        // The observer is optional. Losing packet boundaries must not freeze
+        // an outstanding deadline or manufacture a successful MTProto reply.
+        if let Some(last) = &mut state.pending_since {
+            *last = Instant::now();
+        }
         let Some(observer) = &mut state.observer else {
             return;
         };
         let Ok(complete) = observer.observe(payload) else {
-            // Keep the outstanding deadline when this stream cannot be verified.
             state.observer = None;
+            state.progress_only = true;
+            self.telemetry.set_observer("progress_only");
             return;
         };
         let partial = observer.packet_pending();
@@ -488,6 +556,7 @@ impl WsObserver for WssFeedback {
         if complete && !state.confirmed {
             let latency = started.elapsed();
             state.confirmed = true;
+            self.telemetry.set_observer("confirmed");
             self.telemetry.mark_mtproto_response(latency);
             routing::record_mtproto_response_with_client_latency(
                 &self.feedback,
@@ -498,13 +567,16 @@ impl WsObserver for WssFeedback {
                 state.observer = None;
             }
         }
-        if state.confirmed && (!self.watch_media || (complete && !partial)) {
+        if complete {
+            state.awaiting_reply = false;
+        }
+        // An unsolicited split ACK stops being partial on its last byte.
+        // An ACK for an outstanding request must still wait for the full reply.
+        if state.confirmed && (!self.watch_media || (!state.awaiting_reply && !partial)) {
             state.pending_since = None;
-        } else if partial || state.pending_since.is_some() {
-            // Quick ACKs and fragments are progress, but do not finish a response.
-            if state.pending_since.replace(Instant::now()).is_none() {
-                self.request.notify_one();
-            }
+        } else if partial && state.pending_since.is_none() {
+            state.pending_since = Some(Instant::now());
+            self.request.notify_one();
         }
     }
 
@@ -517,7 +589,16 @@ impl WsObserver for WssFeedback {
 
     fn finished(&self, reason: BridgeEnd) {
         let state = self.pending.lock().expect("MTProto response lock");
+        let timeout = (reason == BridgeEnd::Stalled).then_some(if state.progress_only {
+            "no_byte_progress"
+        } else if state.confirmed {
+            "media_response"
+        } else {
+            "first_response"
+        });
+        self.telemetry.finish(bridge_end_label(reason), timeout);
         let (stage, message) = match reason {
+            BridgeEnd::Stalled if state.progress_only => ("ws_idle", "нет передачи данных WSS"),
             BridgeEnd::Stalled if state.confirmed => ("media_stall", "загрузка медиа остановилась"),
             BridgeEnd::Stalled => ("mtproto_timeout", "истекло ожидание первого ответа MTProto"),
             BridgeEnd::UpstreamClosed if state.pending_since.is_some() => {
@@ -585,6 +666,7 @@ impl MediaBridge for RouterMedia {
                 )
                 .await
             {
+                telemetry.finish(error.stage, error.timeout);
                 if error.is_upstream_failure() {
                     route.failed(&zone);
                     runtime.stats().record_mtproto_failure(error.stage);
@@ -1006,6 +1088,152 @@ mod tests {
         .unwrap();
     }
 
+    #[tokio::test]
+    async fn encrypted_media_roundtrip_records_worker_and_proxy_close() {
+        for worker in [true, false] {
+            tokio::time::timeout(Duration::from_secs(8), media_roundtrip(worker))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn media_roundtrip(worker: bool) {
+        use futures_util::{SinkExt, StreamExt};
+        use tg_ws_proxy_rs::{crypto, pool::WsPool, proxy};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tungstenite::{
+            Message,
+            handshake::server::{Request, Response},
+            protocol::CloseFrame,
+        };
+
+        let mode = if worker {
+            "--cf-worker-domain media-worker.example"
+        } else {
+            "--cf-domain media-proxy.example"
+        };
+        let config = Config::try_from_cli_line(&format!(
+            "{mode} --cf-ip 127.0.0.1 --cf-transport plain --tcp-fallback-timeout 0"
+        ))
+        .unwrap();
+        let runtime = Runtime::new(crate::outbound::OutboundConnector::direct())
+            .with_cf_ips(config.cf_ips.clone())
+            .with_cf_transport(config.cf_transport)
+            .with_cf_worker_domains(config.cf_worker_domains.clone())
+            .with_cf_domain_pool(config.cf_domains.clone(), false, Default::default());
+        let stats = Arc::clone(runtime.stats());
+        let mut router = tg_ws_proxy_rs::config::Config::embedded_defaults();
+        let secret = [0x42; 16];
+        router.secrets.push(hex::encode(secret));
+        router.router = Some(Arc::new(Policy {
+            config: Arc::new(config),
+            runtime: Arc::new(runtime),
+            interception_ip: None,
+        }));
+        let edge = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = edge.local_addr().unwrap().port();
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut phone = TcpStream::connect(local.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (tcp, peer) = local.accept().await.unwrap();
+        let bridge = crate::ws_client::TEST_WS_PORT.scope(
+            port,
+            proxy::handle_client(
+                tcp,
+                peer,
+                Arc::new(router),
+                Arc::new(WsPool::new(0, Duration::ZERO)),
+            ),
+        );
+        let ray = if worker {
+            "0123456789abcdef"
+        } else {
+            "fedcba9876543210"
+        };
+        // Intermediate transport, 24-byte MTProto prefix and full AES blocks.
+        let len = 24u32 + 64 * 1024;
+        let mut data = vec![0x31; len as usize + 4];
+        data[..4].copy_from_slice(&len.to_le_bytes());
+        let client = async {
+            let (init, mut enc, mut dec) =
+                crypto::generate_client_handshake(&secret, -4, crypto::ProtoTag::Intermediate);
+            phone.write_all(&init).await.unwrap();
+            let mut upload = data.clone();
+            crate::crypto::apply_keystream(&mut enc, &mut upload);
+            phone.write_all(&upload).await.unwrap();
+            let mut got = vec![0u8; data.len()];
+            phone.read_exact(&mut got).await.unwrap();
+            crate::crypto::apply_keystream(&mut dec, &mut got);
+            assert_eq!(got.as_slice(), data.as_slice());
+            assert_eq!(phone.read(&mut [0]).await.unwrap(), 0);
+        };
+        let server = async {
+            let (conn, _) = edge.accept().await.unwrap();
+            let mut ws =
+                tokio_tungstenite::accept_hdr_async(conn, |_: &Request, mut res: Response| {
+                    res.headers_mut()
+                        .insert("CF-Ray", format!("{ray}-TEST").parse().unwrap());
+                    if !worker {
+                        res.headers_mut()
+                            .insert("Sec-WebSocket-Protocol", "binary".parse().unwrap());
+                    }
+                    Ok(res)
+                })
+                .await
+                .unwrap();
+            let init: [u8; 64] = ws
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .try_into()
+                .unwrap();
+            let mut received = Vec::new();
+            while received.len() < data.len() {
+                received.extend(ws.next().await.unwrap().unwrap().into_data());
+            }
+            let mut decrypt = crate::crypto::make_cipher(&init[8..40], &init[40..56]);
+            crate::crypto::apply_keystream(&mut decrypt, &mut [0; 64]);
+            crate::crypto::apply_keystream(&mut decrypt, &mut received);
+            assert_eq!(received.as_slice(), data.as_slice());
+            let mut cipher = crate::crypto::direct_server_stream_cipher(&init);
+            crate::crypto::apply_keystream(&mut cipher, &mut received);
+            for chunk in received.chunks(3071) {
+                ws.send(Message::Binary(chunk.to_vec())).await.unwrap();
+            }
+            ws.close(Some(CloseFrame {
+                code: 1000.into(),
+                reason: "private".into(),
+            }))
+            .await
+            .unwrap();
+        };
+        tokio::join!(bridge, client, server);
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&stats.history_json().unwrap()).unwrap();
+        let row = rows.iter().find(|r| r["cf_ray"] == ray).unwrap();
+        assert_eq!(row["worker"].as_u64(), worker.then_some(1));
+        assert_eq!(
+            row["route"],
+            if worker {
+                "cloudflare_worker"
+            } else {
+                "cloudflare_proxy"
+            }
+        );
+        assert_eq!(row["end"], "upstream_closed");
+        assert_eq!(row["ws_close_code"], 1000);
+        assert!(row["timeout"].is_null());
+        assert_eq!(row["telegram_response_seen"], true);
+        assert_eq!(row["bytes_from_clients"], data.len());
+        assert_eq!(row["bytes_from_upstreams"], data.len());
+        assert!(!row.to_string().contains("private"));
+    }
+
     fn ws_feedback(media: bool) -> (WssFeedback, Arc<RuntimeStats>) {
         let stats = Arc::new(RuntimeStats::new());
         let guard = stats.connection_started();
@@ -1023,24 +1251,82 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn first_reply_deadline_survives_fragment_and_empty_frame_on_regular_dc() {
-        let (feedback, stats) = ws_feedback(false);
+    async fn malformed_header_falls_back_to_progress_without_faking_a_reply() {
+        for confirmed in [false, true] {
+            let (feedback, stats) = ws_feedback(true);
+            feedback.upload(44);
+            if confirmed {
+                let mut valid = vec![40, 0, 0, 0];
+                valid.resize(44, 1);
+                feedback.download(&valid);
+                feedback.upload(44);
+            }
+            let limit = if confirmed {
+                crate::bridge::MEDIA_RESPONSE_TIMEOUT
+            } else {
+                crate::bridge::FIRST_RESPONSE_TIMEOUT
+            };
+            let timeout = feedback.wait_for_stall();
+            tokio::pin!(timeout);
+            assert!(futures_util::poll!(&mut timeout).is_pending());
+            for data in [[0; 4], [1; 4], [2; 4], [3; 4]] {
+                tokio::time::advance(limit - Duration::from_secs(1)).await;
+                feedback.download(&data);
+                assert!(futures_util::poll!(&mut timeout).is_pending());
+            }
+            assert_eq!(
+                stats.snapshot().active_sessions[0].telegram_response_seen,
+                confirmed
+            );
+            tokio::time::advance(limit - Duration::from_secs(1)).await;
+            feedback.download(&[]);
+            assert!(futures_util::poll!(&mut timeout).is_pending());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(futures_util::poll!(&mut timeout).is_ready());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn split_quick_ack_does_not_confirm_a_reply_or_disable_timeout() {
+        let (feedback, stats) = ws_feedback(true);
         feedback.upload(44);
         let timeout = feedback.wait_for_stall();
         tokio::pin!(timeout);
-        assert!(futures_util::poll!(&mut timeout).is_pending());
-        tokio::time::advance(Duration::from_secs(8)).await;
-        feedback.download(&[40, 0, 0, 0, 1]);
-        tokio::time::advance(Duration::from_secs(8)).await;
-        feedback.download(&[]);
-        feedback.upload(44);
-        assert!(futures_util::poll!(&mut timeout).is_pending());
-        tokio::time::advance(Duration::from_secs(2)).await;
+        for b in [1, 0, 0, 128] {
+            tokio::time::advance(Duration::from_secs(6)).await;
+            feedback.download(&[b]);
+            assert!(futures_util::poll!(&mut timeout).is_pending());
+        }
+        assert!(!stats.snapshot().active_sessions[0].telegram_response_seen);
+        tokio::time::advance(crate::bridge::FIRST_RESPONSE_TIMEOUT).await;
         assert!(futures_util::poll!(&mut timeout).is_ready());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_reply_deadline_survives_fragment_and_empty_frame_on_regular_dc() {
+        let (feedback, stats) = ws_feedback(false);
+        feedback.upload(44);
+        {
+            let timeout = feedback.wait_for_stall();
+            tokio::pin!(timeout);
+            assert!(futures_util::poll!(&mut timeout).is_pending());
+            tokio::time::advance(Duration::from_secs(8)).await;
+            feedback.download(&[40, 0, 0, 0, 1]);
+            tokio::time::advance(Duration::from_secs(8)).await;
+            feedback.download(&[]);
+            feedback.upload(44);
+            assert!(futures_util::poll!(&mut timeout).is_pending());
+            tokio::time::advance(Duration::from_secs(2)).await;
+            assert!(futures_util::poll!(&mut timeout).is_ready());
+        }
         feedback.finished(BridgeEnd::Stalled);
         let session = &stats.snapshot().active_sessions[0];
         assert!(!session.telegram_response_seen);
         assert_eq!(session.stage, "mtproto_timeout");
+        drop(feedback);
+        let history: serde_json::Value =
+            serde_json::from_slice(&stats.history_json().unwrap()).unwrap();
+        assert_eq!(history[0]["timeout"], "first_response");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1079,6 +1365,65 @@ mod tests {
         assert!(futures_util::poll!(&mut timeout).is_pending());
         tokio::time::advance(crate::bridge::FIRST_RESPONSE_TIMEOUT).await;
         assert!(futures_util::poll!(&mut timeout).is_ready());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn split_unsolicited_ack_after_media_does_not_arm_a_new_deadline() {
+        let (feedback, _) = ws_feedback(true);
+        feedback.upload(44);
+        let mut frame = vec![40, 0, 0, 0];
+        frame.resize(44, 1);
+        frame.extend([1, 0]);
+        feedback.download(&frame);
+        feedback.download(&[0, 128]);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let timeout = feedback.wait_for_stall();
+        tokio::pin!(timeout);
+        assert!(futures_util::poll!(&mut timeout).is_pending());
+        feedback.upload(44);
+        feedback.download(&[1, 0]);
+        feedback.download(&[0, 128]);
+        tokio::time::advance(crate::bridge::MEDIA_RESPONSE_TIMEOUT).await;
+        assert!(futures_util::poll!(&mut timeout).is_ready());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_successful_writes_extend_an_unparsed_upload() {
+        let (feedback, stats) = ws_feedback(true);
+        feedback.upload(44);
+        feedback.download(&[0; 4]);
+        let timeout = feedback.wait_for_stall();
+        tokio::pin!(timeout);
+        for _ in 0..5 {
+            tokio::time::advance(Duration::from_secs(8)).await;
+            feedback.sent(4096);
+            assert!(futures_util::poll!(&mut timeout).is_pending());
+        }
+        tokio::time::advance(Duration::from_secs(9)).await;
+        feedback.upload(44);
+        feedback.sent(0);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(futures_util::poll!(&mut timeout).is_ready());
+        assert_eq!(
+            stats.snapshot().active_sessions[0].bytes_from_clients,
+            20480
+        );
+        assert!(!stats.snapshot().active_sessions[0].telegram_response_seen);
+    }
+
+    #[tokio::test]
+    async fn client_error_records_errno_without_charging_the_dc() {
+        let (feedback, stats) = ws_feedback(true);
+        feedback.upload(44);
+        feedback.socket_error(&io::Error::from_raw_os_error(libc::ECONNRESET));
+        feedback.finished(BridgeEnd::ClientReadError);
+        drop(feedback);
+        let history: serde_json::Value =
+            serde_json::from_slice(&stats.history_json().unwrap()).unwrap();
+        assert_eq!(history[0]["end"], "client_read_error");
+        assert_eq!(history[0]["socket_errno"], libc::ECONNRESET);
+        assert!(history[0]["timeout"].is_null());
+        assert_eq!(stats.snapshot().mtproto_failure, 0);
     }
 
     #[test]

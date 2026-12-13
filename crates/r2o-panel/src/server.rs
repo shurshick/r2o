@@ -423,6 +423,15 @@ fn route_request(config: &Config, request: Request<'_>, stream: Option<&TcpStrea
         }
         return api_diagnostics(config, &request);
     }
+    if request.path == "/tunnel/history" {
+        if request.method != "GET" {
+            return text_response(405, "method not allowed\n");
+        }
+        return match read_telegram_history(&config.telegram_stats_path) {
+            Some(rows) => diagnostic_response(200, serde_json::to_vec(&rows).unwrap_or_default()),
+            None => diagnostic_response(503, b"{\"available\":false}".to_vec()),
+        };
+    }
     if request.path == "/tunnel/stats" {
         if request.method != "GET" {
             return text_response(405, "method not allowed\n");
@@ -947,12 +956,19 @@ fn api_diagnostics(config: &Config, request: &Request<'_>) -> Response {
             .header("X-R2O-Diagnostics-Paused", diagnostics_paused(&dir));
     }
     let paused = diagnostics_paused(&dir);
-    let Some(report) =
+    let Some(mut report) =
         diagnostic_export::collect(&dir, request.query == "download", paused == "true")
     else {
         return diagnostic_response(503, b"{\"enabled\":true,\"pending\":true}".to_vec())
             .header("X-R2O-Diagnostics-Paused", paused);
     };
+    if request.query == "download"
+        && paused != "true"
+        && report.is_object()
+        && let Some(history) = read_telegram_history(&config.telegram_stats_path)
+    {
+        report["telegram_sessions"] = history;
+    }
     let response = diagnostic_response(200, serde_json::to_vec(&report).unwrap_or_default())
         .header("X-R2O-Diagnostics-Paused", paused);
     if request.query == "download" {
@@ -3599,47 +3615,103 @@ fn read_telegram_socket(
     #[cfg(unix)]
     {
         use std::os::unix::net::UnixStream;
-        let mut stream = UnixStream::connect(path).ok()?;
-        let deadline = std::time::Instant::now() + timeout;
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(1250)));
-        stream.write_all(request).ok()?;
-        let mut raw = Vec::with_capacity(2048);
-        let mut chunk = [0u8; 4096];
-        let mut complete = false;
-        while raw.len() < limit {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return None;
-            }
-            let _ = stream.set_read_timeout(Some(remaining));
-            match stream.read(&mut chunk) {
-                Ok(0) => {
-                    complete = true;
-                    break;
-                }
-                Ok(read) => raw.extend_from_slice(&chunk[..read]),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    return None;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return None,
-            }
-        }
-        if !complete || raw.is_empty() || raw.len() >= limit {
-            return None;
-        }
-        serde_json::from_slice(&raw).ok()
+        telegram_exchange(UnixStream::connect(path).ok()?, request, timeout, limit)
     }
     #[cfg(not(unix))]
     {
         let _ = (path, request, timeout, limit);
         None
     }
+}
+
+#[cfg(unix)]
+fn telegram_exchange(
+    mut stream: std::os::unix::net::UnixStream,
+    request: &[u8],
+    timeout: Duration,
+    limit: usize,
+) -> Option<Value> {
+    let deadline = std::time::Instant::now() + timeout;
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1250)));
+    stream.write_all(request).ok()?;
+    let mut raw = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 4096];
+    let mut complete = false;
+    while raw.len() < limit {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                complete = true;
+                break;
+            }
+            Ok(read) => raw.extend_from_slice(&chunk[..read]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return None;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    if !complete || raw.is_empty() || raw.len() >= limit {
+        return None;
+    }
+    serde_json::from_slice(&raw).ok()
+}
+
+fn read_telegram_history(path: &Path) -> Option<Value> {
+    read_telegram_socket(path, b"history\n", Duration::from_millis(350), 16 * 1024)
+        .and_then(telegram_history_fields)
+}
+
+fn telegram_history_fields(mut history: Value) -> Option<Value> {
+    let rows = history.as_array_mut()?;
+    if rows.len() > 24 {
+        return None;
+    }
+    for row in rows {
+        let fields = row.as_object_mut()?;
+        // Never forward unrecognized fields, upstream addresses or free-form messages.
+        fields.retain(|key, v| match key.as_str() {
+            "id"
+            | "ended_at_ms"
+            | "duration_ms"
+            | "dc"
+            | "worker"
+            | "last_progress_ms"
+            | "bytes_from_clients"
+            | "bytes_from_upstreams"
+            | "socket_errno"
+            | "ws_close_code" => v.is_null() || v.is_u64(),
+            "is_media" | "telegram_response_seen" => v.is_null() || v.is_boolean(),
+            "cf_ray" => {
+                v.is_null()
+                    || v.as_str().is_some_and(|id| {
+                        id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+            }
+            "route" | "end" | "timeout" | "socket_error" | "observer" => {
+                v.is_null()
+                    || v.as_str().is_some_and(|name| {
+                        name.len() <= 32
+                            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    })
+            }
+            _ => false,
+        });
+        if !fields.get("ended_at_ms").is_some_and(Value::is_u64) {
+            return None;
+        }
+    }
+    Some(history)
 }
 
 fn read_telegram_stats(path: &Path) -> Option<Value> {
@@ -4167,6 +4239,72 @@ mod http_tests {
         assert!(result.is_err());
         assert!(started.elapsed() >= Duration::from_millis(4900));
         assert!(started.elapsed() < Duration::from_secs(7));
+    }
+
+    #[test]
+    fn telegram_history_filters_legacy_data_and_bounds_rows() {
+        let row = json!({"ended_at_ms":64,"worker":1,"cf_ray":"0123456789abcdef","upstream_host":"private","reason":"private","socket_error":"https://private"});
+        assert!(telegram_history_fields(json!({"error":"unsupported request"})).is_none());
+        assert!(telegram_history_fields(json!(vec![row.clone(); 25])).is_none());
+        assert_eq!(
+            telegram_history_fields(json!([row])),
+            Some(json!([{"ended_at_ms":64,"worker":1,"cf_ray":"0123456789abcdef"}]))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn telegram_history_handles_fragmented_and_truncated_streams() {
+        use std::os::unix::net::UnixStream;
+        for valid in [true, false] {
+            let (client, mut server) = UnixStream::pair().unwrap();
+            let writer = std::thread::spawn(move || {
+                let mut request = [0; 8];
+                server.read_exact(&mut request).unwrap();
+                assert_eq!(&request, b"history\n");
+                server
+                    .write_all(br#"[{"ended_at_ms":64,"worker":2,"reason":""#)
+                    .unwrap();
+                if valid {
+                    server.write_all(br#"private"}]"#).unwrap();
+                }
+            });
+            let rows = telegram_exchange(client, b"history\n", Duration::from_secs(2), 16 * 1024)
+                .and_then(telegram_history_fields);
+            writer.join().unwrap();
+            assert_eq!(rows, valid.then(|| json!([{"ended_at_ms":64,"worker":2}])));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn telegram_history_is_on_demand_and_skips_sensitive_fields() {
+        use std::os::unix::net::UnixListener;
+        let path = std::env::temp_dir().join(format!("tg-history-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut query = [0; 8];
+            stream.read_exact(&mut query).unwrap();
+            assert_eq!(&query, b"history\n");
+            stream.write_all(br#"[{"ended_at_ms":64,"worker":1,"cf_ray":"0123456789abcdef","upstream_host":"private","reason":"private","socket_error":"https://private"}]"#).unwrap();
+        });
+        let config = Config {
+            telegram_stats_path: path.clone(),
+            ..Config::default()
+        };
+        let response = handle_request(
+            &config,
+            b"GET /tunnel/history HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(response.status, 200);
+        let rows: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(
+            rows,
+            json!([{"ended_at_ms":64,"worker":1,"cf_ray":"0123456789abcdef"}])
+        );
+        server.join().unwrap();
+        fs::remove_file(path).unwrap();
     }
 
     #[cfg(unix)]

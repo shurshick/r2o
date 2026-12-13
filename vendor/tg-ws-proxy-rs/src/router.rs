@@ -54,6 +54,8 @@ pub trait TcpObserver: Send + Sync {
     fn failed(&self, timed_out: bool);
     fn upload(&self, bytes: usize);
     fn download(&self, bytes: usize);
+    fn socket_error(&self, _error: &std::io::Error) {}
+    fn finished(&self, _reason: BridgeEnd) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +74,9 @@ pub trait WsObserver: Send + Sync {
     fn start(&self, proto: ProtoTag, reply_cipher: Option<AesCtr256>);
     fn upload(&self, bytes: usize);
     fn download(&self, payload: &[u8]);
+    fn sent(&self, _bytes: usize) {}
+    fn socket_error(&self, _error: &std::io::Error) {}
+    fn close_code(&self, _code: u16) {}
     fn client_write_resumed(&self);
     fn finished(&self, reason: BridgeEnd);
     fn wait_for_stall(&self) -> BoxFuture<'_, ()>;
