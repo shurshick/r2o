@@ -28,7 +28,8 @@ const MAX_REQUESTS: usize = 3;
 const MEDIA_STREAM_WINDOW: usize = 128 * 1024;
 const WINDOW: usize = 512 * 1024;
 const SMALL_WINDOW: usize = 64 * 1024;
-const SETUP_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const SETUP_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const MAX_SETUP_TIMEOUT: Duration = Duration::from_secs(6);
 const FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(4);
 const RESPONSE_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -201,13 +202,13 @@ pub(crate) async fn connect(
     runtime: &Runtime,
     dc: u32,
     zone: &str,
+    deadline: tokio::time::Instant,
 ) -> Result<Option<(MediaClient, Duration)>, MediaError> {
     if CONNECTIONS.available_permits() == 0 {
         return Ok(None);
     }
     let budget = runtime.stats().memory_budget();
     let host = format!("kws{dc}.{zone}");
-    let deadline = tokio::time::Instant::now() + SETUP_TIMEOUT;
     let ips = if runtime.cf_ips().is_empty() {
         tokio::time::timeout_at(
             deadline,
@@ -267,7 +268,7 @@ async fn connect_edge(
         .try_acquire()
         .map_err(|e| MediaError::new("capacity", e))?;
     let window = reserve_media_window(&buffers).map_err(|e| MediaError::new("capacity", e))?;
-    let timeout = SETUP_TIMEOUT;
+    let timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
     let tcp = tokio::time::timeout_at(deadline, runtime.outbound().connect(ip, 443, timeout))
         .await
         .map_err(|_| MediaError::new("tcp", "тайм-аут TCP для /api"))?

@@ -115,10 +115,16 @@ pub(crate) fn resolve_intercept(
 }
 
 pub(crate) fn dc_candidate_for_unmapped(destination: SocketAddr) -> Option<u32> {
-    // Точный адрес подтвердил DC5 в аутентифицированном help.getConfig.
-    (destination.port() == 443
-        && destination.ip().to_canonical() == Ipv4Addr::new(91, 108, 56, 137))
-    .then_some(5)
+    // Оба адреса подтвердили this_dc=5 в зашифрованном help.getConfig,
+    // но отсутствуют в dcOptions. Не распространять на всю подсеть.
+    const DC5: [Ipv4Addr; 2] = [
+        Ipv4Addr::new(91, 108, 56, 137),
+        Ipv4Addr::new(91, 108, 56, 140),
+    ];
+    match (destination.ip().to_canonical(), destination.port()) {
+        (std::net::IpAddr::V4(ip), 443) if DC5.contains(&ip) => Some(5),
+        _ => None,
+    }
 }
 
 async fn wait_for_client_reset(client: &TcpStream) {
@@ -369,7 +375,11 @@ mod tests {
     #[test]
     fn unmapped_addresses_cannot_be_confirmed_by_hint_alone() {
         let store = DcMapStore::without_cache("/tmp/tg-transparent-unmapped-test.json");
-        for (address, dc) in [("149.154.167.43", 2), ("91.108.56.137", 5)] {
+        for (address, dc) in [
+            ("149.154.167.43", 2),
+            ("91.108.56.137", 5),
+            ("91.108.56.140", 5),
+        ] {
             for hint in [None, Some(dc)] {
                 let error = store
                     .resolve_for_transparent_with_source(address.parse().unwrap(), 443, true, hint)
@@ -465,11 +475,18 @@ mod tests {
 
     #[test]
     fn unmapped_cloudflare_route_requires_the_exact_verified_endpoint() {
-        for address in ["91.108.56.137:443", "[::ffff:91.108.56.137]:443"] {
+        for address in [
+            "91.108.56.137:443",
+            "[::ffff:91.108.56.137]:443",
+            "91.108.56.140:443",
+            "[::ffff:91.108.56.140]:443",
+        ] {
             assert_eq!(dc_candidate_for_unmapped(address.parse().unwrap()), Some(5));
         }
         for address in [
             "91.108.56.137:5222",
+            "91.108.56.140:5222",
+            "91.108.56.141:443",
             "8.8.8.8:443",
             "149.154.167.199:443",
             "[2001:b28:f23c:f001::be]:443",

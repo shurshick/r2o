@@ -478,7 +478,7 @@ async fn probe_route(runtime: &Runtime, spec: RouteSpec, deadline: Instant) -> R
         return RouteDiagnostic::unverified(spec.transport);
     }
     if spec.transport == "cf-h2" {
-        return probe_h2(runtime, &spec, &domain).await;
+        return probe_h2(runtime, &spec, &domain, deadline).await;
     }
     if spec.transport == "cf-worker"
         && spec.is_media
@@ -538,11 +538,17 @@ fn route_requires_target_ip(spec: &RouteSpec) -> bool {
     spec.transport != "cf-proxy"
 }
 
-async fn probe_h2(runtime: &Runtime, spec: &RouteSpec, zone: &str) -> RouteDiagnostic {
+async fn probe_h2(
+    runtime: &Runtime,
+    spec: &RouteSpec,
+    zone: &str,
+    deadline: Instant,
+) -> RouteDiagnostic {
     let mut result = RouteDiagnostic::empty("cf-h2", Some(format!("kws{}.{zone}", spec.dc)), None);
     result.wire = Some("h2/443");
     result.sni = Some(zone.to_owned());
-    match crate::cf_h2::connect(runtime, spec.dc, zone).await {
+    let deadline = deadline.min(Instant::now() + crate::cf_h2::MAX_SETUP_TIMEOUT);
+    match crate::cf_h2::connect(runtime, spec.dc, zone, deadline).await {
         Ok(Some((client, latency))) => {
             result.selected_ip = Some(client.peer.ip());
             result.mtproto_ms = Some(latency.as_millis() as u64);

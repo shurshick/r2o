@@ -657,6 +657,17 @@ impl<'a> Route<'a> {
     }
 }
 
+fn media_dial_budget(remaining: Duration, parallel: bool) -> (Duration, Duration) {
+    if parallel {
+        (
+            remaining.min(crate::cf_h2::MAX_SETUP_TIMEOUT),
+            (remaining / 4).min(Duration::from_secs(1)),
+        )
+    } else {
+        ((remaining / 2).min(crate::cf_h2::SETUP_TIMEOUT), remaining)
+    }
+}
+
 async fn first_wss_success<D, C, T>(primary: D, backup: C, hedge_delay: Duration) -> Option<T>
 where
     D: std::future::Future<Output = Option<T>>,
@@ -847,33 +858,45 @@ impl Route<'_> {
         if worker.is_some() {
             return worker;
         }
-        // Оставить время на KWS, если HTTP/2 не подтвердит /api.
-        let now = Instant::now();
-        let media_deadline = now + deadline.saturating_duration_since(now) / 2;
-        if let Ok(Some(upstream)) = timeout_at(media_deadline, self.cf_media(media_deadline)).await
-        {
-            return Some(upstream);
-        }
-
-        timeout_at(deadline, self.cf_proxy(dst, reason, deadline))
-            .await
-            .ok()
-            .flatten()
-            .map(|(ws, feedback)| Upstream::Ws {
-                ws: Box::new(ws),
-                framing: WsFraming::Packets,
-                route_type: "WSS через Cloudflare proxy",
-                feedback,
-            })
-    }
-
-    async fn cf_media(&self, deadline: Instant) -> Option<Upstream> {
-        if !self.is_media
+        let wss = async {
+            timeout_at(deadline, self.cf_proxy(dst, reason, deadline))
+                .await
+                .ok()
+                .flatten()
+                .map(|(ws, feedback)| Upstream::Ws {
+                    ws: Box::new(ws),
+                    framing: WsFraming::Packets,
+                    route_type: "WSS через Cloudflare proxy",
+                    feedback,
+                })
+        };
+        if !has_proxy
+            || !self.is_media
             || !(1..=5).contains(&self.dc)
             || self.config.cf_transport == CfTransportMode::Plain
         {
-            return None;
+            return wss.await;
         }
+
+        // Пока H2 подтверждает resPQ, можно подготовить WSS того же DC.
+        // Клиентские данные получит только победитель. При нехватке слотов
+        // оставляем вторую половину бюджета для последовательной попытки.
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        let permit = HedgePermit::try_acquire(self.hedging_budget());
+        let (h2_budget, delay) = media_dial_budget(remaining, permit.is_some());
+        let media_deadline = now + h2_budget;
+        let h2 = async move {
+            let _permit = permit;
+            timeout_at(media_deadline, self.cf_media(media_deadline))
+                .await
+                .ok()
+                .flatten()
+        };
+        first_wss_success(Box::pin(h2), Box::pin(wss), delay).await
+    }
+
+    async fn cf_media(&self, deadline: Instant) -> Option<Upstream> {
         let pool = self.runtime.cf_domains();
         let qualifies = |zone: &str| {
             !self.runtime.cf_domain_pool().is_rate_limited(zone)
@@ -894,7 +917,7 @@ impl Route<'_> {
                 deadline,
             )
         });
-        let result = crate::cf_h2::connect(self.runtime, self.dc, zone).await;
+        let result = crate::cf_h2::connect(self.runtime, self.dc, zone, deadline).await;
         if let Some(dial) = dial {
             match &result {
                 Ok(Some(_)) => dial.finish("connected", None),
@@ -1607,6 +1630,39 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn media_setup_keeps_time_for_wss_under_the_same_deadline() {
+        use tokio::time::{Instant, sleep, timeout};
+        let second = Duration::from_secs;
+        for (parallel, remaining, h2_time, winner, elapsed) in [
+            (true, 10, 4, "h2", 4),    // медленный H2 успевает подтвердить resPQ
+            (true, 10, 12, "wss", 5),  // WSS стартует до тайм-аута H2
+            (false, 10, 12, "wss", 7), // без свободного слота попытки последовательны
+            (true, 4, 12, "timeout", 4),
+            (false, 4, 12, "timeout", 4),
+        ] {
+            let (setup, delay) = super::media_dial_budget(second(remaining), parallel);
+            let start = Instant::now();
+            let h2 = async {
+                timeout(setup, sleep(second(h2_time)))
+                    .await
+                    .ok()
+                    .map(|_| "h2")
+            };
+            let wss = async {
+                sleep(second(4)).await;
+                Some("wss")
+            };
+            let selected = timeout(second(remaining), first_wss_success(h2, wss, delay))
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or("timeout");
+            assert_eq!(selected, winner);
+            assert_eq!(start.elapsed(), second(elapsed));
+        }
+    }
+
     #[tokio::test]
     async fn first_success_cancels_the_losing_attempt() {
         let direct_cancelled = Arc::new(AtomicBool::new(false));
@@ -2036,7 +2092,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "требуется изолированный сетевой namespace с портом 80"]
     #[allow(clippy::result_large_err)]
     async fn отказ_worker_переключает_на_cf_proxy() {
         use crate::config::Config;
@@ -2047,12 +2102,13 @@ mod tests {
         let config = Config::try_from_cli_line(
             "--cf-domain pool.example --cf-worker-domain worker.example --cf-ip 127.0.0.1 --cf-transport plain",
         ).unwrap();
-        let runtime = Runtime::new(config.outbound_connector())
+        let runtime = Runtime::new(OutboundConnector::direct())
             .with_cf_ips(config.cf_ips.clone())
             .with_cf_transport(config.cf_transport)
             .with_cf_domain_pool(config.cf_domains.clone(), false, std::path::PathBuf::new())
             .with_cf_worker_domains(config.cf_worker_domains.clone());
-        let listener = TcpListener::bind("127.0.0.1:80").await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let worker =
@@ -2093,10 +2149,13 @@ mod tests {
         );
         let upstream = tokio::time::timeout(
             Duration::from_secs(4),
-            route.connect(
-                "149.154.167.51:443".parse().unwrap(),
-                super::WorkerPort::Standard,
-                true,
+            crate::ws_client::TEST_WS_PORT.scope(
+                port,
+                route.connect(
+                    "149.154.167.51:443".parse().unwrap(),
+                    super::WorkerPort::Standard,
+                    true,
+                ),
             ),
         )
         .await

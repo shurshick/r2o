@@ -1371,16 +1371,16 @@ fn should_retry_cf_domain(result: &WsConnectResult) -> bool {
 
 /// Имена CF-прокси возвращаются в порядке попытки для каждой зоны.
 ///
-/// Media сначала пробует `kws{N}-1`, затем `kws{N}`: не каждая зона содержит
-/// отдельную media-запись, поэтому базовое имя остаётся fallback. Номер DC не
-/// переназначается, включая нестандартные идентификаторы из официальной карты.
+/// В зоне может не быть отдельной записи для медиа. Сначала используем
+/// базовое имя того же DC, сохраняя `kws{N}-1` в резерве для медиа.
+/// Нестандартные номера DC из официальной карты не переназначаются.
 pub fn cf_ws_domains(dc: u32, cf_domains: &[String], is_media: bool) -> Vec<String> {
     let mut hosts = Vec::with_capacity(cf_domains.len() * if is_media { 2 } else { 1 });
     for cf_domain in cf_domains {
+        hosts.push(format!("kws{dc}.{cf_domain}"));
         if is_media {
             hosts.push(format!("kws{dc}-1.{cf_domain}"));
         }
-        hosts.push(format!("kws{dc}.{cf_domain}"));
     }
     hosts
 }
@@ -1393,25 +1393,54 @@ pub(crate) async fn connect_cf_domain_with_outbound_opts(
     outbound: &OutboundConnector,
     opts: CfDialOpts<'_>,
 ) -> (WsConnectResult, String) {
-    let hosts = cf_ws_domains(dc, &[cf_domain.to_string()], is_media);
+    let mut hosts = cf_ws_domains(dc, &[cf_domain.to_string()], is_media);
     let route_scope = cf_proxy_scope(dc, is_media);
+    // Только подтверждённый ответ MTProto на этом маршруте меняет порядок.
+    if let [base, alias] = hosts.as_slice() {
+        let confirmed =
+            |host: &str| confirmed_cf_route(host, &route_scope, opts.transport, opts.cf_ips);
+        if confirmed(alias) > confirmed(base) {
+            hosts.swap(0, 1);
+        }
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut last_result = WsConnectResult::Cooling;
-    for host in hosts {
-        let result =
-            connect_cf_with_path(&host, "/apiws", &route_scope, true, timeout, outbound, opts)
-                .await;
+    for (index, host) in hosts.into_iter().enumerate() {
+        // Один зависший DNS, Upgrade или повтор не должен отнять весь бюджет зоны.
+        let until = if is_media && index == 0 {
+            deadline - (timeout / 3).min(Duration::from_secs(2))
+        } else {
+            deadline
+        };
+        let dial = || {
+            let remaining = until.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::timeout_at(
+                until,
+                connect_cf_with_path(
+                    &host,
+                    "/apiws",
+                    &route_scope,
+                    true,
+                    remaining,
+                    outbound,
+                    opts,
+                ),
+            )
+        };
+        let result = dial().await.unwrap_or(WsConnectResult::TimedOut);
         // Auto уже проверяет plain и TLS; повтор всего хоста только добавил бы
         // ещё один полный тайм-аут. Явный транспорт сохраняет прежний повтор.
-        let result = if opts.transport != CfTransportMode::Auto && should_retry_cf_domain(&result) {
+        let result = if opts.transport != CfTransportMode::Auto
+            && should_retry_cf_domain(&result)
+            && tokio::time::Instant::now() < until
+        {
             debug!(
                 "DC{}{}: повторная попытка CF-хоста {}",
                 dc,
                 media_tag(is_media),
                 host
             );
-            match connect_cf_with_path(&host, "/apiws", &route_scope, true, timeout, outbound, opts)
-                .await
-            {
+            match dial().await.unwrap_or(WsConnectResult::TimedOut) {
                 WsConnectResult::Cooling => result,
                 retry => retry,
             }

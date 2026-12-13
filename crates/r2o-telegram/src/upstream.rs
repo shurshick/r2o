@@ -751,7 +751,7 @@ mod tests {
                 "{address}"
             );
         }
-        let target = "91.108.56.140:443".parse().unwrap();
+        let target = "91.108.56.142:443".parse().unwrap();
         assert!(policy.intercepted_route(target, &mut [0; 64]).is_none());
         let mut repaired = header;
         repaired[0] = 0xef;
@@ -777,7 +777,11 @@ mod tests {
         };
         const RESPONSE_SIZE: usize = 4 + 24 + 64 * 1024;
         let policy = intercept_policy("exact-worker.example");
-        for (ip, expected_dc) in [("149.154.165.136", -4), ("91.108.56.140", 0)] {
+        for (ip, expected_dc) in [
+            ("149.154.165.136", -4),
+            ("91.108.56.140", 5),
+            ("91.108.56.142", 0),
+        ] {
             let destination = SocketAddr::new(ip.parse().unwrap(), 443);
             // The final bytes of an ordinary obfuscated2 header are padding,
             // not a request for DC2.
@@ -808,7 +812,12 @@ mod tests {
                 let mut ws =
                     tokio_tungstenite::accept_hdr_async(conn, |req: &Request, res: Response| {
                         assert_eq!(req.headers()["Host"], "exact-worker.example");
-                        let suffix = if dc_idx == 0 { "" } else { "&dc=4&media=1" };
+                        let suffix = match dc_idx {
+                            0 => "",
+                            -4 => "&dc=4&media=1",
+                            5 => "&dc=5&media=0",
+                            _ => unreachable!(),
+                        };
                         assert_eq!(
                             req.uri().path_and_query().unwrap().as_str(),
                             format!("/apiws?dst={ip}{suffix}")
@@ -883,10 +892,86 @@ mod tests {
                 assert_eq!(row["dc_lookup"], "address_not_listed");
                 assert_eq!(row["route_reason"], "require_worker_443");
             } else {
-                assert_eq!(row["dc"], 4);
-                assert_eq!(row["is_media"], true);
+                assert_eq!(row["dc"], expected_dc.unsigned_abs());
+                assert_eq!(row["is_media"], expected_dc < 0);
             }
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn verified_dc5_uses_proxy_after_worker_504() {
+        use tungstenite::handshake::server::{Request, Response};
+        let policy = intercept_policy("dc5-worker.example");
+        let destination = "91.108.56.140:443".parse().unwrap();
+        let mut header = crate::crypto::generate_relay_init(ProtoTag::Intermediate, -2);
+        let Some(InterceptedRoute::Tunnel {
+            dc_idx,
+            worker_port,
+            ..
+        }) = policy.intercepted_route(destination, &mut header)
+        else {
+            panic!("no DC5 route");
+        };
+        assert_eq!(dc_idx, 5);
+        let edge = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = edge.local_addr().unwrap().port();
+        let server = async {
+            let (socket, _) = edge.accept().await.unwrap();
+            let failed =
+                tokio_tungstenite::accept_hdr_async(socket, |req: &Request, _: Response| {
+                    assert_eq!(req.headers()["Host"], "dc5-worker.example");
+                    assert_eq!(req.uri().query(), Some("dst=91.108.56.140&dc=5&media=0"));
+                    Err(tungstenite::http::Response::builder()
+                        .status(504)
+                        .body(None)
+                        .unwrap())
+                })
+                .await;
+            assert!(failed.is_err());
+            let (socket, _) = edge.accept().await.unwrap();
+            tokio_tungstenite::accept_hdr_async(socket, |req: &Request, mut res: Response| {
+                assert_eq!(req.headers()["Host"], "kws5.reserve.example");
+                assert_eq!(req.uri().path_and_query().unwrap().as_str(), "/apiws");
+                res.headers_mut()
+                    .insert("Sec-WebSocket-Protocol", "binary".parse().unwrap());
+                Ok(res)
+            })
+            .await
+            .unwrap()
+        };
+        let request = RouteRequest {
+            peer: "127.0.0.1:31235".parse().unwrap(),
+            destination,
+            dc: dc_idx.unsigned_abs().into(),
+            media: dc_idx < 0,
+            intercepted: true,
+            worker_port,
+        };
+        let dial = crate::ws_client::TEST_WS_PORT.scope(port, policy.select_upstream(request));
+        let (selected, _) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(dial, server) })
+                .await
+                .unwrap();
+        assert!(matches!(
+            selected,
+            Some(RouterUpstream::Ws {
+                packet_framing: true,
+                ..
+            })
+        ));
+        drop(selected);
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&policy.runtime.stats().history_json().unwrap()).unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r["destination_ip"] == "91.108.56.140" && r["route"] == "cloudflare_proxy")
+            .unwrap();
+        assert_eq!(row["dc"], 5);
+        assert_eq!(row["route"], "cloudflare_proxy");
+        assert_eq!(row["attempts"].as_array().unwrap().len(), 2);
+        assert_eq!(row["attempts"][0]["http_status"], 504);
+        assert_eq!(row["attempts"][1]["result"], "connected");
     }
 
     #[tokio::test]
@@ -1168,12 +1253,12 @@ mod tests {
             interception_ip: None,
         };
         let server = tokio::spawn(async move {
-            let first_host = if media {
+            let second_host = if media {
                 "kws2-1.retry.example"
             } else {
                 "kws2.retry.example"
             };
-            for (index, host) in [first_host, "kws2.retry.example"].into_iter().enumerate() {
+            for (index, host) in ["kws2.retry.example", second_host].into_iter().enumerate() {
                 let accept = if index == 0 {
                     &listener
                 } else {
@@ -1257,17 +1342,24 @@ mod tests {
         .unwrap();
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum MediaPath {
+        Worker,
+        Proxy,
+        Failover,
+    }
+
     #[tokio::test]
     async fn encrypted_media_roundtrip_records_worker_and_proxy_close() {
-        for worker in [true, false] {
-            tokio::time::timeout(Duration::from_secs(8), media_roundtrip(worker))
+        for path in [MediaPath::Worker, MediaPath::Proxy, MediaPath::Failover] {
+            tokio::time::timeout(Duration::from_secs(8), media_roundtrip(path))
                 .await
                 .unwrap();
         }
     }
 
     #[allow(clippy::result_large_err)]
-    async fn media_roundtrip(worker: bool) {
+    async fn media_roundtrip(path: MediaPath) {
         use futures_util::{SinkExt, StreamExt};
         use tg_ws_proxy_rs::{crypto, pool::WsPool, proxy};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1278,10 +1370,17 @@ mod tests {
             protocol::CloseFrame,
         };
 
-        let mode = if worker {
-            "--cf-worker-domain media-worker.example"
-        } else {
-            "--cf-domain media-proxy.example"
+        let worker = path == MediaPath::Worker;
+        let (mode, ray) = match path {
+            MediaPath::Worker => (
+                "--cf-worker-domain media-worker.example",
+                "0123456789abcdef",
+            ),
+            MediaPath::Proxy => ("--cf-domain media-proxy.example", "fedcba9876543210"),
+            MediaPath::Failover => (
+                "--cf-worker-domain unavailable.example --cf-domain fallback.example",
+                "abcd0123456789ef",
+            ),
         };
         let config = Config::try_from_cli_line(&format!(
             "{mode} --cf-ip 127.0.0.1 --cf-transport plain --tcp-fallback-timeout 0"
@@ -1317,11 +1416,6 @@ mod tests {
                 Arc::new(WsPool::new(0, Duration::ZERO)),
             ),
         );
-        let ray = if worker {
-            "0123456789abcdef"
-        } else {
-            "fedcba9876543210"
-        };
         // Intermediate transport, 24-byte MTProto prefix and full AES blocks.
         let len = 24u32 + 64 * 1024;
         let mut data = vec![0x31; len as usize + 4];
@@ -1340,9 +1434,32 @@ mod tests {
             assert_eq!(phone.read(&mut [0]).await.unwrap(), 0);
         };
         let server = async {
+            if path == MediaPath::Failover {
+                // Отказ обоих назначений Worker до отправки клиентских данных.
+                for ip in ["149.154.164.250", "149.154.167.91"] {
+                    let (conn, _) = edge.accept().await.unwrap();
+                    let rejected =
+                        tokio_tungstenite::accept_hdr_async(conn, |req: &Request, _: Response| {
+                            assert_eq!(req.headers()["Host"], "unavailable.example");
+                            assert_eq!(
+                                req.uri().query().unwrap(),
+                                format!("dst={ip}&dc=4&media=1")
+                            );
+                            Err(tungstenite::http::Response::builder()
+                                .status(504)
+                                .body(None)
+                                .unwrap())
+                        })
+                        .await;
+                    assert!(rejected.is_err());
+                }
+            }
             let (conn, _) = edge.accept().await.unwrap();
             let mut ws =
-                tokio_tungstenite::accept_hdr_async(conn, |_: &Request, mut res: Response| {
+                tokio_tungstenite::accept_hdr_async(conn, |req: &Request, mut res: Response| {
+                    if path == MediaPath::Failover {
+                        assert_eq!(req.headers()["Host"], "kws4.fallback.example");
+                    }
                     res.headers_mut()
                         .insert("CF-Ray", format!("{ray}-TEST").parse().unwrap());
                     if !worker {
@@ -1394,8 +1511,18 @@ mod tests {
                 "cloudflare_proxy"
             }
         );
-        assert_eq!(row["attempts"][0]["transport"], row["route"]);
-        assert_eq!(row["attempts"][0]["result"], "connected");
+        let attempts = row["attempts"].as_array().unwrap();
+        assert_eq!(
+            attempts.len(),
+            if path == MediaPath::Failover { 3 } else { 1 }
+        );
+        for attempt in &attempts[..attempts.len() - 1] {
+            assert_eq!(attempt["transport"], "cloudflare_worker");
+            assert_eq!(attempt["http_status"], 504);
+        }
+        let selected = attempts.last().unwrap();
+        assert_eq!(selected["transport"], row["route"]);
+        assert_eq!(selected["result"], "connected");
         assert_eq!(row["dc_lookup"], "mtproto");
         assert_eq!(row["end"], "upstream_closed");
         assert_eq!(row["ws_close_code"], 1000);

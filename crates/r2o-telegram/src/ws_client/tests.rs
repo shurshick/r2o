@@ -804,3 +804,66 @@ fn cf_ray_retains_only_the_numeric_request_id() {
         assert_eq!(super::cf_ray_id(raw), None);
     }
 }
+
+#[tokio::test]
+#[allow(clippy::result_large_err)]
+async fn slow_media_host_leaves_time_for_alias_and_only_mtproto_changes_priority() {
+    use tungstenite::handshake::server::{Request, Response};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = listener.local_addr().unwrap();
+    let zone = "slow-media.example";
+    let base = "kws4.slow-media.example";
+    let alias = "kws4-1.slow-media.example";
+    let opts = CfDialOpts {
+        cf_ips: &[local.ip()],
+        transport: CfTransportMode::Plain,
+        // Изолировать приоритет от паузы после тайм-аута первого хоста.
+        fail_cooldown: Duration::ZERO,
+        ca_bundle: None,
+    };
+    let outbound = OutboundConnector::direct();
+    let dial = || {
+        connect_cf_domain_with_outbound_opts(
+            4,
+            zone,
+            true,
+            Duration::from_millis(900),
+            &outbound,
+            opts,
+        )
+    };
+    let server = async {
+        // Не отвечаем на первый Upgrade, пока не придёт запрос к резервному имени.
+        let (_stalled, _) = listener.accept().await.unwrap();
+        for expected in [alias, base, alias] {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_hdr_async(socket, |req: &Request, mut res: Response| {
+                assert_eq!(req.headers()["Host"], expected);
+                res.headers_mut()
+                    .insert("Sec-WebSocket-Protocol", "binary".parse().unwrap());
+                Ok(res)
+            })
+            .await
+            .unwrap();
+        }
+    };
+    let client = async {
+        let (first, host) = tokio::time::timeout(Duration::from_millis(900), dial())
+            .await
+            .unwrap();
+        assert!(matches!(first, WsConnectResult::Connected(..)));
+        assert_eq!(host, alias);
+        assert_eq!(dial().await.1, base);
+        confirm_cf_ws(
+            alias,
+            &cf_proxy_scope(4, true),
+            SocketAddr::new(local.ip(), 80),
+        );
+        assert_eq!(dial().await.1, alias);
+    };
+    tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(TEST_WS_PORT.scope(local.port(), client), server);
+    })
+    .await
+    .unwrap();
+}
