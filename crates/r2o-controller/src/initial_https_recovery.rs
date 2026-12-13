@@ -199,11 +199,11 @@ mod tests {
                 epoch: [3; 16],
             },
         };
-        client.pending_applied_events.push_back(applied.clone());
+        client.remember_applied_event(applied.clone());
         recovery.service(&mut client, now, &hellos, &probes, &gate, 47);
         assert!(recovery.checks.is_empty());
         applied.trial_id = [1; 16];
-        client.pending_applied_events.push_back(applied);
+        client.remember_applied_event(applied);
         recovery.service(&mut client, now, &hellos, &probes, &gate, 47);
         assert!(recovery.replies.is_empty());
         assert_eq!(

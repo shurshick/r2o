@@ -907,6 +907,7 @@ pub enum R2oFetchHttpOutcome {
 /// Ошибка прямого HTTPS-замера с отдельной отметкой локального отказа.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct R2oFetchError {
+    pub connect_error: Option<io::ErrorKind>,
     pub message: String,
     pub local_refusal: bool,
 }
@@ -914,6 +915,7 @@ pub struct R2oFetchError {
 impl From<String> for R2oFetchError {
     fn from(message: String) -> Self {
         Self {
+            connect_error: None,
             message,
             local_refusal: false,
         }
@@ -1826,9 +1828,16 @@ pub fn r2o_fetch_with_encoding(
     options: &FetchOptions,
     r2o_encoding: R2oFetchEncoding,
 ) -> Result<FetchResult, String> {
+    r2o_fetch_with_encoding_detailed(options, r2o_encoding).map_err(|error| error.message)
+}
+
+pub fn r2o_fetch_with_encoding_detailed(
+    options: &FetchOptions,
+    r2o_encoding: R2oFetchEncoding,
+) -> Result<FetchResult, R2oFetchError> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    r2o_fetch_with_roots_and_encoding(options, r2o_encoding, roots)
+    r2o_fetch_with_roots_and_encoding_detailed(options, r2o_encoding, roots)
 }
 
 /// Проверить двусторонний обмен WebSocket после Hello, сохранив общий срок зонда.
@@ -1836,6 +1845,13 @@ pub fn r2o_fetch_rtc_transport(
     options: &FetchOptions,
     probe: R2oRtcProbe,
 ) -> Result<FetchResult, String> {
+    r2o_fetch_rtc_transport_detailed(options, probe).map_err(|error| error.message)
+}
+
+pub fn r2o_fetch_rtc_transport_detailed(
+    options: &FetchOptions,
+    probe: R2oRtcProbe,
+) -> Result<FetchResult, R2oFetchError> {
     let deadline = Instant::now()
         .checked_add(options.deadline)
         .ok_or_else(|| "срок проверки WebSocket слишком велик".to_owned())?;
@@ -1852,7 +1868,6 @@ pub fn r2o_fetch_rtc_transport(
             rtc_transport: probe,
         }),
     )
-    .map_err(|error| error.message)
 }
 
 /// Выполнить HTTPS GET и сохранить признак локального отказа SO_MARK для CLI.
@@ -1862,6 +1877,7 @@ pub fn r2o_fetch_detailed(options: &FetchOptions) -> Result<FetchResult, R2oFetc
     r2o_fetch_with_roots_and_encoding_detailed(options, R2oFetchEncoding::Identity, roots)
 }
 
+#[cfg(test)]
 fn r2o_fetch_with_roots_and_encoding(
     options: &FetchOptions,
     r2o_encoding: R2oFetchEncoding,
@@ -2098,6 +2114,7 @@ fn r2o_fetch_with_roots_and_encoding_detailed_with_timeouts(
         .ok_or_else(|| "срок ожидания слишком велик".to_owned())?;
     let socket = connect_target(address, options.mark, remaining(deadline)?).map_err(|error| {
         R2oFetchError {
+            connect_error: (!error.local_refusal).then_some(error.source.kind()),
             message: if error.local_refusal {
                 "метка измерительного сокета не поставилась".into()
             } else {

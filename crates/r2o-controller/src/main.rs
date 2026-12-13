@@ -9218,6 +9218,7 @@ enum HttpSearchCommand {
         reply: SyncSender<Result<(), String>>,
     },
     CollectApplied {
+        group: Option<GroupProofWindow>,
         trial_id: [u8; 16],
         timeout: std::time::Duration,
         deadline: std::time::Instant,
@@ -10647,6 +10648,43 @@ struct R2oFamilyRecoveryTask {
 }
 
 #[cfg(unix)]
+struct ReceivedApplied {
+    event: control::AppliedEvent,
+    at: std::time::Instant,
+}
+
+// У установленного плана trial_id нулевой, как и у обычных клиентских
+// соединений. Проверяем время получения и точный поток, не изымая чужой APPLIED.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+struct GroupProofWindow {
+    endpoint: std::net::SocketAddr,
+    since: std::time::Instant,
+    local_port: u16,
+    plan_id: [u8; 16],
+    shape: u8,
+}
+
+#[cfg(unix)]
+impl GroupProofWindow {
+    fn accepts(self, received: &ReceivedApplied) -> bool {
+        let event = &received.event;
+        received.at >= self.since
+            && self.local_port != 0
+            && event.trial_id == [0; 16]
+            && event.execution_id != 0
+            && event.binding.is_known()
+            && !event.binding.temporary
+            && event.binding.family == event.key[0]
+            && event.key[37] == 6
+            && control::r2o_link_shape_tcp_base(event.binding.shape)
+                == control::r2o_link_shape_tcp_base(self.shape)
+            && r2o_plan_id_is_ours(self.plan_id, event.plan_id)
+            && applied_tcp_endpoint_matches(event, self.endpoint, self.local_port)
+    }
+}
+
+#[cfg(unix)]
 struct R2oFamilyRecoveryCandidate {
     prepared: Option<PreparedCandidate>,
     plan_id: [u8; 16],
@@ -12028,19 +12066,109 @@ fn r2o_discovery_verifies_ranged_transfer(
     }
 }
 
+// Наблюдение APPLIED и протокольная проверка независимы. В частности,
+// неудачный повтор ClientHello не отменяет факт исполнения первой пробы.
+#[cfg(unix)]
+#[derive(Default)]
+struct TrialEvidence {
+    trial_id: Option<[u8; 16]>,
+    local_port: u16,
+    execution: Option<bool>,
+    protocol: Option<bool>,
+    status: Option<u16>,
+    failure: Option<&'static str>,
+    refusal: Option<u8>,
+}
+
+#[cfg(unix)]
+impl TrialEvidence {
+    fn connect_failed(&mut self, kind: std::io::ErrorKind) {
+        self.failure = Some(if kind == std::io::ErrorKind::TimedOut {
+            "connect_timeout"
+        } else {
+            "connect_error"
+        });
+    }
+
+    fn observe_response(&mut self, fetch: &r2o_controller::fetch::FetchResult) {
+        self.local_port = fetch.local_port;
+        self.protocol = Some(family_protocol_verified(fetch));
+        self.status = Some(fetch.status).filter(|s| *s != 0);
+    }
+
+    fn reason(&self) -> &'static str {
+        if let Some(reason) = self.failure {
+            return reason;
+        }
+        match (self.execution, self.protocol) {
+            (None, _) => "procedure_error",
+            (Some(false), _) => "missing_applied",
+            (Some(true), Some(true)) => "verified",
+            (Some(true), Some(false)) => "protocol_rejected",
+            (Some(true), None) => "procedure_error",
+        }
+    }
+
+    fn log(
+        &self,
+        phase: &str,
+        target: &r2o_controller::discovery::DiscoveryTarget,
+        plan_id: [u8; 16],
+        started_ms: u128,
+        elapsed: std::time::Duration,
+        accepted: bool,
+    ) {
+        let trial = self.trial_id.map_or_else(
+            || "-".into(),
+            |id| format!("{:032x}", u128::from_be_bytes(id)),
+        );
+        let state = |v| match v {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "unknown",
+        };
+        let refusal = self.refusal.map_or_else(
+            || "-".into(),
+            |code| {
+                format!(
+                    "{}({code})",
+                    r2o_datapath::flow_journal::r2o_refuse_text(code)
+                )
+            },
+        );
+        let http = self
+            .status
+            .map_or_else(|| "-".into(), |status| status.to_string());
+        println!(
+            "семейная проба {} {}: этап={phase} start_ms={started_ms} elapsed_ms={} plan_id={:032x} trial_id={trial} local_port={} APPLIED={} reason={} refusal={refusal} protocol={} http={http} подтверждение={accepted}",
+            target.host,
+            target.endpoint,
+            elapsed.as_millis(),
+            u128::from_be_bytes(plan_id),
+            self.local_port,
+            state(self.execution),
+            self.reason(),
+            state(self.protocol)
+        );
+    }
+}
+
+#[cfg(unix)]
+fn family_protocol_verified(fetch: &r2o_controller::fetch::FetchResult) -> bool {
+    if fetch.dns_probe.is_some() {
+        return fetch.verified_dns_reply();
+    }
+    fetch.verified_tls_only()
+        || r2o_verified_http_response(fetch)
+        || r2o_complete_protocol_response(fetch)
+}
+
 #[cfg(unix)]
 fn r2o_family_recovery_decision(
     result: &Result<r2o_controller::fetch::FetchResult, String>,
     applied: bool,
 ) -> R2oFamilyRecoveryDecision {
-    let response_complete = result.as_ref().is_ok_and(|fetch| {
-        if fetch.dns_probe.is_some() {
-            return fetch.verified_dns_reply();
-        }
-        fetch.verified_tls_only()
-            || r2o_verified_http_response(fetch)
-            || r2o_complete_protocol_response(fetch)
-    });
+    let response_complete = result.as_ref().is_ok_and(family_protocol_verified);
     if response_complete && applied {
         R2oFamilyRecoveryDecision::Verified
     } else {
@@ -12395,6 +12523,7 @@ fn r2o_family_recovery_fetch(
     wire_len: Option<usize>,
     deadline: std::time::Instant,
     rtc_transport: R2oRtcProbe,
+    evidence: &mut TrialEvidence,
 ) -> Result<r2o_controller::fetch::FetchResult, String> {
     let endpoint = target
         .endpoint
@@ -12411,14 +12540,23 @@ fn r2o_family_recovery_fetch(
         mark: confirm_mark,
     };
     if rtc_transport != R2oRtcProbe::Disabled {
-        r2o_controller::fetch::r2o_fetch_rtc_transport(&options, rtc_transport)
+        r2o_controller::fetch::r2o_fetch_rtc_transport_detailed(&options, rtc_transport)
     } else {
-        r2o_controller::fetch::r2o_fetch_with_encoding(
+        r2o_controller::fetch::r2o_fetch_with_encoding_detailed(
             &options,
             r2o_controller::fetch::r2o_verification_encoding(probe_path),
         )
     }
-    .map_err(|error| format!("проверка известного семейного плана не завершилась: {error}"))
+    .inspect(|fetch| evidence.observe_response(fetch))
+    .map_err(|error| {
+        if let Some(kind) = error.connect_error {
+            evidence.connect_failed(kind);
+        }
+        format!(
+            "проверка известного семейного плана не завершилась: {}",
+            error.message
+        )
+    })
 }
 
 #[cfg(unix)]
@@ -12581,7 +12719,15 @@ fn r2o_family_recovery_run(
         };
         // На одном адресе сравниваем одинаковый этап WebSocket до и после плана.
         match r2o_rtc_recheck_control(
-            r2o_family_recovery_fetch(&task.target, Some(mark), "/", wire_len, deadline, probe),
+            r2o_family_recovery_fetch(
+                &task.target,
+                Some(mark),
+                "/",
+                wire_len,
+                deadline,
+                probe,
+                &mut Default::default(),
+            ),
             destination,
         ) {
             Ok(control) => Some((mark, control, wire_len, probe)),
@@ -12615,7 +12761,13 @@ fn r2o_family_recovery_run(
         }
         outcome.plan_id = candidate.plan_id;
         let trial_started = std::time::Instant::now();
+        let started_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let mut evidence = TrialEvidence::default();
         let trial = if candidate.group_plan {
+            evidence.trial_id = Some([0; 16]);
             let result = r2o_family_recovery_fetch(
                 &task.target,
                 task.confirm_mark,
@@ -12623,46 +12775,50 @@ fn r2o_family_recovery_run(
                 None,
                 deadline,
                 rtc_transport,
+                &mut evidence,
             );
-            let applied_started = std::time::Instant::now();
-            let applied = r2o_collect_controller_applied_events_until(
-                commands,
-                [0; 16],
-                r2o_probe_time_left(
-                    Some(deadline),
-                    r2o_family_transfer_applied_grace(&result, rtc_transport),
-                ),
-                |event| {
-                    result.as_ref().is_ok_and(|fetch| {
-                        r2o_family_applied_flow_matches(
-                            event,
-                            &task.target,
-                            fetch.local_port,
-                            candidate.plan_id,
-                            [0; 16],
-                        )
-                    })
-                },
-            )
-            .map(|events| {
-                std::time::Instant::now() < deadline
-                    && events.iter().any(|event| {
-                        r2o_family_applied_flow_matches(
-                            event,
-                            &task.target,
-                            result.as_ref().map_or(0, |fetch| fetch.local_port),
-                            candidate.plan_id,
-                            [0; 16],
-                        )
-                    })
-            });
-            println!(
-                "этапы семейной пробы {}: план={:02x?}, сеть={} мкс, APPLIED={} мкс",
-                task.target.host,
-                candidate.plan_id,
-                applied_started.duration_since(trial_started).as_micros(),
-                applied_started.elapsed().as_micros(),
-            );
+            let applied = match &result {
+                Ok(fetch) => {
+                    let window = GroupProofWindow {
+                        endpoint: destination,
+                        since: trial_started,
+                        local_port: fetch.local_port,
+                        plan_id: candidate.plan_id,
+                        shape: task.target.shape,
+                    };
+                    let matches = |events: &[control::AppliedEvent]| {
+                        events.iter().any(|event| {
+                            r2o_family_applied_flow_matches(
+                                event,
+                                &task.target,
+                                fetch.local_port,
+                                candidate.plan_id,
+                                [0; 16],
+                            )
+                        })
+                    };
+                    let grace = r2o_probe_time_left(
+                        Some(deadline),
+                        r2o_family_transfer_applied_grace(&result, rtc_transport),
+                    );
+                    collect_applied_in_window(commands, [0; 16], grace, Some(window), matches).map(
+                        |events| {
+                            let observed = matches(&events);
+                            if !grace.is_zero() {
+                                evidence.execution = Some(observed);
+                            } else {
+                                evidence.failure = Some("protocol_rejected");
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                evidence.failure = Some("deadline");
+                                return false;
+                            }
+                            observed
+                        },
+                    )
+                }
+                Err(_) => Ok(false),
+            };
             match applied {
                 Ok(applied) => (result, applied),
                 Err(error) => (Err(error), false),
@@ -12677,6 +12833,7 @@ fn r2o_family_recovery_run(
                 task.client_hello.as_deref(),
                 Some(deadline),
                 rtc_transport,
+                &mut evidence,
             )
         };
         outcome.result = trial.0;
@@ -12688,7 +12845,15 @@ fn r2o_family_recovery_run(
             && std::time::Instant::now() < deadline
         {
             let control = r2o_rtc_recheck_control(
-                r2o_family_recovery_fetch(&task.target, Some(mark), "/", wire_len, deadline, probe),
+                r2o_family_recovery_fetch(
+                    &task.target,
+                    Some(mark),
+                    "/",
+                    wire_len,
+                    deadline,
+                    probe,
+                    &mut Default::default(),
+                ),
                 destination,
             );
             match control {
@@ -12700,6 +12865,15 @@ fn r2o_family_recovery_run(
                     outcome.rtc_recheck_confirmed = true;
                 }
                 _ => {
+                    evidence.failure = Some("rtc_control");
+                    evidence.log(
+                        "rtc",
+                        &task.target,
+                        candidate.plan_id,
+                        started_ms,
+                        trial_started.elapsed(),
+                        false,
+                    );
                     outcome.result =
                         Err("после кандидата прямой обрыв WebSocket не подтверждён".into());
                     return outcome;
@@ -12707,13 +12881,17 @@ fn r2o_family_recovery_run(
             }
         }
         let decision = outcome.decision();
-        println!(
-            "семейная проба {}: попытка={}, длительность={} мс, APPLIED={}, подтверждение={}",
-            task.target.host,
-            index + 1,
-            trial_started.elapsed().as_millis(),
-            outcome.applied,
-            decision == R2oFamilyRecoveryDecision::Verified
+        evidence.log(
+            if candidate.group_plan {
+                "group"
+            } else {
+                "sibling"
+            },
+            &task.target,
+            candidate.plan_id,
+            started_ms,
+            trial_started.elapsed(),
+            decision == R2oFamilyRecoveryDecision::Verified,
         );
         if candidate.group_plan {
             if decision == R2oFamilyRecoveryDecision::Verified {
@@ -12770,6 +12948,7 @@ fn r2o_family_recovery_sibling_trial(
     client_hello: Option<&[u8]>,
     probe_deadline: Option<std::time::Instant>,
     rtc_transport: R2oRtcProbe,
+    evidence: &mut TrialEvidence,
 ) -> (Result<r2o_controller::fetch::FetchResult, String>, bool) {
     let ech = r2o_is_ech_shape(target.shape);
     if ech && client_hello.is_none() {
@@ -12818,8 +12997,10 @@ fn r2o_family_recovery_sibling_trial(
                 R2oFamilyTrialBudget::Transfer(deadline)
             }
         }),
+        evidence,
     );
     if r2o_budget_mark_from_result(&result) == R2O_CAT_BUDGET_CUT {
+        evidence.failure = Some("flow_budget");
         return (Err("семейная проба не прошла бюджет потока".into()), false);
     }
     if r2o_family_recovery_decision(&result, applied) == R2oFamilyRecoveryDecision::Verified {
@@ -12828,7 +13009,13 @@ fn r2o_family_recovery_sibling_trial(
                 fetch.r2o_volume_observation.replay_proof = fetch.handshake_verified;
             }
         } else if let Some(client_hello) = client_hello {
-            match r2o_discovery_client_shape_trial(
+            let mut replay = TrialEvidence::default();
+            let start = std::time::Instant::now();
+            let started_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let replay_result = r2o_discovery_client_shape_trial(
                 target,
                 r2o_plan_wire_shape(target.shape, has_timestamp),
                 prepared,
@@ -12836,7 +13023,20 @@ fn r2o_family_recovery_sibling_trial(
                 confirm_mark,
                 commands,
                 probe_deadline,
-            ) {
+                &mut replay,
+            );
+            replay.log(
+                "replay",
+                target,
+                candidate.plan_id,
+                started_ms,
+                start.elapsed(),
+                matches!(replay_result, Ok(true)),
+            );
+            if !matches!(replay_result, Ok(true)) {
+                evidence.failure = Some("replay_failed");
+            }
+            match replay_result {
                 Ok(true) => {
                     if ech && let Ok(fetch) = &mut result {
                         fetch.r2o_volume_observation.replay_proof = true;
@@ -12915,6 +13115,7 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
     packet_budget: Option<u32>,
     request_encoding: r2o_controller::fetch::R2oFetchEncoding,
     budget: R2oFamilyTrialBudget,
+    evidence: &mut TrialEvidence,
 ) -> (
     Result<r2o_controller::fetch::FetchResult, String>,
     bool,
@@ -12994,6 +13195,8 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
             .map_err(|error| format!("не удалось открыть сокет семейной пробы: {error}"))?;
         let local_port = bound.local_port;
         let trial_id = random_id().map_err(|error| error.to_string())?;
+        evidence.local_port = local_port;
+        evidence.trial_id = Some(trial_id);
         let command = encode_set_name_probe(
             &probe_key,
             wire_shape,
@@ -13020,6 +13223,9 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
         )?;
         let install_us = phase_elapsed_us();
         if let Some(ack) = ack.filter(|ack| ack.trial_id != Some(trial_id) || !ack.ok) {
+            if ack.trial_id == Some(trial_id) {
+                evidence.failure = Some("executor_rejected");
+            }
             ask_http_controller(commands, |deadline, reply| HttpSearchCommand::DeleteProbe {
                 host: probe_key.clone(),
                 shape: wire_shape,
@@ -13045,6 +13251,9 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
         let connect_timeout = connected
             .as_ref()
             .is_err_and(|error| error.kind() == std::io::ErrorKind::TimedOut);
+        if let Err(error) = &connected {
+            evidence.connect_failed(error.kind());
+        }
         let connect_us = phase_elapsed_us();
         let mut transport_established = false;
         let mut socket_hold = None;
@@ -13152,6 +13361,11 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
             Ok((_stream, _, _, _)) => Err("TCP-зонд получил неожиданный локальный порт".into()),
             Err(error) => Err(format!("не удалось подключить семейную пробу: {error}")),
         };
+        if let Ok(fetch) = &fetch_result {
+            evidence.observe_response(fetch);
+        } else if transport_established {
+            evidence.failure = Some("procedure_error");
+        }
         let exchange_us = phase_elapsed_us();
         let applied_grace = remaining(if transfer {
             r2o_family_transfer_applied_grace(&fetch_result, rtc_transport)
@@ -13210,6 +13424,10 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
             );
         }
         let refusal = refusal.or_else(take_refusal);
+        if refusal.is_some() {
+            evidence.refusal = refusal;
+            evidence.failure = Some("executor_refused");
+        }
         drop(socket_hold);
         let mut events = events?;
         events.extend(delete_result?);
@@ -13254,6 +13472,12 @@ fn r2o_family_recovery_sibling_trial_with_ech_state(
             }
             matched
         });
+        if transport_established {
+            evidence.execution = Some(applied);
+        }
+        if !transfer_finished_in_time {
+            evidence.failure = Some("deadline");
+        }
         if !transfer_finished_in_time
             && r2o_family_recovery_decision(&fetch_result, applied)
                 == R2oFamilyRecoveryDecision::Verified
@@ -14108,6 +14332,7 @@ fn r2o_run_discovery_candidate_trial_with_progress(
                                     packet_budget,
                                     encoding,
                                     R2oFamilyTrialBudget::Discovery(policy.deadline),
+                                    &mut Default::default(),
                                 )
                             }
                             Err(error) => (Err(error), false, false, false),
@@ -14216,6 +14441,7 @@ fn r2o_run_discovery_candidate_trial_with_progress(
             confirm_mark,
             commands,
             Some(policy.deadline),
+            &mut Default::default(),
         )
         .unwrap_or(false);
         attempts.set(attempts.get() + 1);
@@ -14737,6 +14963,7 @@ fn r2o_run_tcp_order_experiment(
             None,
             encoding,
             R2oFamilyTrialBudget::Transfer(deadline),
+            &mut Default::default(),
         );
         let dropped_after = dropped_events.load(Ordering::Relaxed) as u32;
         let recipe = experiment.recipe(order);
@@ -14931,6 +15158,7 @@ fn r2o_discovery_client_shape_trial(
     confirm_mark: Option<u32>,
     commands: &dyn HttpSearchCommandSink,
     probe_deadline: Option<std::time::Instant>,
+    evidence: &mut TrialEvidence,
 ) -> Result<bool, String> {
     let remaining = |limit| r2o_probe_time_left(probe_deadline, limit);
     if target.address_key().is_some() {
@@ -14945,6 +15173,8 @@ fn r2o_discovery_client_shape_trial(
         .map_err(|error| format!("не удалось открыть сокет снимка ClientHello: {error}"))?;
     let local_port = bound.local_port;
     let trial_id = random_id().map_err(|error| error.to_string())?;
+    evidence.trial_id = Some(trial_id);
+    evidence.local_port = local_port;
     let command = encode_set_name_probe(
         &probe_key,
         wire_shape,
@@ -14986,6 +15216,7 @@ fn r2o_discovery_client_shape_trial(
         return Err("подтверждение пробы снимка содержит чужой trial ID".into());
     }
     if ack.as_ref().is_some_and(|ack| !ack.ok) {
+        evidence.failure = Some("executor_rejected");
         ask_http_controller(commands, |deadline, reply| HttpSearchCommand::DeleteProbe {
             host: probe_key.clone(),
             shape: wire_shape,
@@ -15019,7 +15250,10 @@ fn r2o_discovery_client_shape_trial(
             }
         }
         Ok((_stream, _, _, _)) => Err("сокет снимка получил неожиданный локальный порт".into()),
-        Err(error) => Err(format!("не удалось подключить снимок ClientHello: {error}")),
+        Err(error) => {
+            evidence.connect_failed(error.kind());
+            Err(format!("не удалось подключить снимок ClientHello: {error}"))
+        }
     };
     let events = r2o_collect_controller_applied_events_until(
         commands,
@@ -15047,14 +15281,21 @@ fn r2o_discovery_client_shape_trial(
             reply,
         });
     drop(socket_hold);
+    evidence.protocol = send_result.as_ref().ok().copied();
+    if send_result.is_err() && evidence.failure.is_none() {
+        evidence.failure = Some("procedure_error");
+    }
     let server_hello = send_result?;
     delete_result?;
     let events = events?;
-    Ok(replay_finished_in_time
-        && server_hello
-        && events.iter().any(|event| {
-            r2o_family_applied_flow_matches(event, target, local_port, candidate.plan_id, trial_id)
-        }))
+    let applied = events.iter().any(|event| {
+        r2o_family_applied_flow_matches(event, target, local_port, candidate.plan_id, trial_id)
+    });
+    evidence.execution = Some(applied);
+    if !replay_finished_in_time {
+        evidence.failure = Some("deadline");
+    }
+    Ok(replay_finished_in_time && server_hello && applied)
 }
 
 #[cfg(unix)]
@@ -15073,6 +15314,18 @@ fn r2o_family_applied_flow_matches(
         || event.trial_id != trial_id
         || !r2o_plan_id_is_ours(plan_id, event.plan_id)
     {
+        return false;
+    }
+    applied_tcp_endpoint_matches(event, endpoint, local_port)
+}
+
+#[cfg(unix)]
+fn applied_tcp_endpoint_matches(
+    event: &control::AppliedEvent,
+    endpoint: std::net::SocketAddr,
+    local_port: u16,
+) -> bool {
+    if event.key[0] != if endpoint.is_ipv4() { 4 } else { 6 } {
         return false;
     }
     let low_port = u16::from_be_bytes([event.key[33], event.key[34]]);
@@ -21184,7 +21437,37 @@ fn r2o_take_client_tcp_profile(
 }
 
 #[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdmissionBlock {
+    NoSlot,
+    QueueFull,
+    Other(&'static str),
+}
+
+#[cfg(unix)]
+impl AdmissionBlock {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::NoSlot => "no_slot: нет свободного слота Discovery",
+            Self::QueueFull => "queue_full: очередь Discovery заполнена",
+            Self::Other(reason) => reason,
+        }
+    }
+}
+
+#[cfg(unix)]
+struct DeferredSuspect {
+    target: r2o_controller::discovery::DiscoveryTarget,
+    signal: Option<R2oDiscoverySuspectSignal>,
+    planned: bool,
+    created: std::time::Instant,
+}
+
+#[cfg(unix)]
 struct DiscoveryWorker {
+    // Только поток планировщика, считывается сразу после отказа в допуске.
+    admission_block: AdmissionBlock,
+    deferred_suspects: VecDeque<DeferredSuspect>,
     jobs: Arc<(std::sync::Mutex<R2oDiscoveryQueue>, std::sync::Condvar)>,
     measurement_gate: r2o_controller::r2o_resource_limit::R2oMeasurementGate,
     client_hellos: Arc<std::sync::Mutex<HashMap<R2oDiscoveryTaskKey, Vec<u8>>>>,
@@ -24983,6 +25266,7 @@ group_block_proven: false,
                                     None,
                                     r2o_controller::fetch::r2o_verification_encoding(&probe_path),
                                     R2oFamilyTrialBudget::Transfer(deadline),
+                                    &mut Default::default(),
                                 );
                             let after = dropped_events.load(Ordering::Relaxed) as u32;
                             let evidence = R2oCandidateTrialEvidence {
@@ -26543,6 +26827,8 @@ group_block_proven: false,
             late_rst_only_bypass_pending: HashSet::new(),
             client_snapshot_targets,
             client_snapshot_reasks,
+            admission_block: crate::AdmissionBlock::Other("нет попытки допуска"),
+            deferred_suspects: Default::default(),
             pending_rechecks: HashMap::new(),
             spawn_worker,
             worker_target,
@@ -27729,6 +28015,7 @@ group_block_proven: false,
         trigger_code: Option<u8>,
     ) -> bool {
         if excluded_endpoint(&target.endpoint) {
+            self.admission_block = AdmissionBlock::Other("адрес исключён");
             return false;
         }
         let now = std::time::Instant::now();
@@ -27744,12 +28031,15 @@ group_block_proven: false,
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_blocked(target, now)
         {
+            self.admission_block = AdmissionBlock::Other("адрес временно недоступен");
             return false;
         }
         if self.r2o_discovery_challenge_active(target, now) {
+            self.admission_block = AdmissionBlock::Other("пауза после проверки доступа");
             return false;
         }
         if r2o_discovery_late_trigger(trigger_code) && self.r2o_late_trigger_blocked(target, now) {
+            self.admission_block = AdmissionBlock::Other("пауза для позднего сигнала");
             return false;
         }
         let task_key = r2o_discovery_task_key(target);
@@ -27762,9 +28052,13 @@ group_block_proven: false,
             if promoted {
                 wake.notify_one();
             }
+            if !promoted {
+                self.admission_block = AdmissionBlock::Other("задача уже выполняется");
+            }
             return promoted;
         }
         if self.completed.contains(&task_key) {
+            self.admission_block = AdmissionBlock::Other("уже подтверждено, идёт наблюдение");
             return false;
         }
         let failure_key = r2o_discovery_failure_key(target);
@@ -27789,6 +28083,8 @@ group_block_proven: false,
                             self.clear_signal_codes.get(&failure_key) != Some(&signal_code)
                         });
                     if !bypass_direct_clear {
+                        self.admission_block =
+                            AdmissionBlock::Other("cooldown: действует задержка повтора");
                         return false;
                     }
                 }
@@ -27808,9 +28104,11 @@ group_block_proven: false,
             }
         }
         if self.seen.contains(target) && !bypass_direct_clear && !bypass_late_rst_only {
+            self.admission_block = AdmissionBlock::Other("такой сигнал уже обработан");
             return false;
         }
         let Some(mut slot) = self.r2o_reusable_task_slot(&task_key) else {
+            self.admission_block = AdmissionBlock::NoSlot;
             return false;
         };
         // Reconciliation at entry already used this timestamp. Only an
@@ -27818,6 +28116,7 @@ group_block_proven: false,
         if cleared_failure {
             self.r2o_reconcile_task_slots(now);
             let Some(reconciled) = self.r2o_reusable_task_slot(&task_key) else {
+                self.admission_block = AdmissionBlock::NoSlot;
                 return false;
             };
             slot = reconciled;
@@ -27831,6 +28130,8 @@ group_block_proven: false,
         let enqueued = queue.enqueue_with_planned(target.clone(), now, trigger_planned);
         let queue_full = !enqueued && queue.entries.len() >= R2O_DISCOVERY_TASK_CAPACITY;
         if enqueued {
+            self.deferred_suspects
+                .retain(|entry| !r2o_discovery_matches_task_key(&entry.target, &task_key));
             // До пробуждения worker, но только после допуска. Дубликат
             // или отказ не должен переписывать сигнал активной задачи.
             if let Some(code) = trigger_code {
@@ -27943,6 +28244,7 @@ group_block_proven: false,
                 self.failed_retry_after.remove(&failure_key);
                 self.ech_input_clearable_failures.remove(&failure_key);
             }
+            self.admission_block = AdmissionBlock::QueueFull;
             if queue_full {
                 let mut searches = self
                     .searches
@@ -28130,12 +28432,15 @@ group_block_proven: false,
         trigger_code: Option<u8>,
     ) -> bool {
         if excluded_endpoint(&target.endpoint) {
+            self.admission_block = AdmissionBlock::Other("адрес исключён");
             return false;
         }
         if self.r2o_discovery_challenge_active(&target, std::time::Instant::now()) {
+            self.admission_block = AdmissionBlock::Other("пауза после проверки доступа");
             return false;
         }
         if !self.remember_client_snapshot(&target, &client_hello, tcp_has_timestamp) {
+            self.admission_block = AdmissionBlock::Other("неподходящий снимок ClientHello");
             return false;
         }
         if r2o_is_ech_shape(target.shape) && self.r2o_record_ech_input(&target) {
@@ -28149,6 +28454,8 @@ group_block_proven: false,
                     || r2o_is_ech_shape(active_target.shape))
                     && !group_shape_fits(active_target.shape, target.shape))
         }) {
+            self.admission_block =
+                AdmissionBlock::Other("занято другой целью или формой ClientHello");
             return false;
         }
         if self.active.contains_key(&task_key)
@@ -28158,6 +28465,8 @@ group_block_proven: false,
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains_key(&task_key)
         {
+            self.admission_block =
+                AdmissionBlock::Other("задача уже выполняется со снимком ClientHello");
             return false;
         }
         {
@@ -28775,8 +29084,113 @@ group_block_proven: false,
         }
     }
 
+    // pending_rechecks снимает cooldown и сбрасывает прогресс. Для ещё
+    // не принятого сигнала нужен один обычный допуск, без сброса состояния.
+    fn defer_if_busy(
+        &mut self,
+        target: &r2o_controller::discovery::DiscoveryTarget,
+        signal: Option<R2oDiscoverySuspectSignal>,
+        planned: bool,
+    ) {
+        const LIMIT: usize = 8;
+        let reason = match self.admission_block {
+            AdmissionBlock::NoSlot => "no_slot: повтор отложен",
+            AdmissionBlock::QueueFull => "queue_full: повтор отложен",
+            _ => return,
+        };
+        let key = r2o_discovery_task_key(target);
+        if let Some(entry) = self
+            .deferred_suspects
+            .iter_mut()
+            .find(|entry| r2o_discovery_matches_task_key(&entry.target, &key))
+        {
+            if entry.target == *target {
+                entry.planned |= planned;
+                if signal.is_some() {
+                    entry.signal = signal;
+                }
+            } else {
+                self.admission_block =
+                    AdmissionBlock::Other("уже отложена другая цель той же задачи");
+                return;
+            }
+        } else if self.deferred_suspects.len() < LIMIT {
+            self.deferred_suspects.push_back(DeferredSuspect {
+                target: target.clone(),
+                signal,
+                planned,
+                created: std::time::Instant::now(),
+            });
+        } else {
+            return;
+        }
+        self.admission_block = AdmissionBlock::Other(reason);
+    }
+
+    fn retry_deferred_suspect(&mut self, now: std::time::Instant) {
+        let Some(entry) = self.deferred_suspects.front() else {
+            return;
+        };
+        let age = now.saturating_duration_since(entry.created);
+        const TTL: std::time::Duration = std::time::Duration::from_secs(5);
+        // try_outcome забирает готовый результат после нас. Не тратим
+        // единственный повтор до освобождения занятой таблицы задач.
+        if age < std::time::Duration::from_millis(500)
+            || (age <= TTL && self.active.len() >= R2O_DISCOVERY_TASK_CAPACITY)
+        {
+            return;
+        }
+        let Some(DeferredSuspect {
+            target,
+            signal,
+            planned,
+            ..
+        }) = self.deferred_suspects.pop_front()
+        else {
+            return;
+        };
+        let key = r2o_discovery_task_key(&target);
+        let reason = if age > TTL {
+            "истёк срок повтора"
+        } else if self.active.contains_key(&key)
+            || self.pending_rechecks.contains_key(&key)
+            || self.shape_waits.contains_key(&key)
+            || self.completed.contains(&key)
+        {
+            "задача уже обслуживается"
+        } else if let Some(block) =
+            self.r2o_suspect_admission_block(&target, signal.as_ref().map(|s| s.trigger_code))
+        {
+            match block {
+                R2oSuspectAdmissionBlock::DeadAddress => "адрес временно недоступен",
+                R2oSuspectAdmissionBlock::Cooldown => "cooldown: действует задержка повтора",
+            }
+        } else {
+            // try_admit использует уже сохранённую форму клиента и проверяет исключения.
+            let queued = if let Some(signal) = signal {
+                self.queue_with_suspect_signal(target.clone(), signal, |worker, target, code| {
+                    worker.queue_with_planned_and_trigger(target, planned, Some(code))
+                })
+            } else {
+                self.queue_with_planned_and_trigger(target.clone(), planned, None)
+            };
+            if queued {
+                "поставлена в очередь"
+            } else {
+                self.admission_block.reason()
+            }
+        };
+        println!(
+            "отложенная классификация {} {}: {reason}",
+            target.host, target.endpoint
+        );
+    }
+
     fn try_outcome(&mut self) -> Option<DiscoveryOutcome> {
         self.r2o_schedule_pending_rechecks();
+        if !self.deferred_suspects.is_empty() {
+            self.retry_deferred_suspect(std::time::Instant::now());
+        }
         let work = self.outcomes.try_recv()?;
         let outcome = &work.outcome;
         let task_key = r2o_discovery_task_key(&outcome.target);
@@ -31638,7 +32052,7 @@ struct ControlClient {
     send_maxlen: u32,
     send_cap: Arc<AtomicUsize>,
     pending_events: VecDeque<Frame>,
-    pending_applied_events: VecDeque<r2o_core::control::AppliedEvent>,
+    pending_applied_events: VecDeque<ReceivedApplied>,
     dropped_events: Arc<AtomicUsize>,
     http_search_started: HashMap<(String, u8), HttpSearchWindow>,
     http_acknowledged_bindings: HashMap<(String, u8), HttpAcknowledgedBinding>,
@@ -34276,7 +34690,7 @@ impl ControlClient {
                                 if queued {
                                     "Discovery запущен после проверки"
                                 } else {
-                                    "Discovery уже выполняется или очередь занята"
+                                    worker.admission_block.reason()
                                 }
                             );
                         }
@@ -34617,13 +35031,19 @@ impl ControlClient {
                                 continue;
                             }
                             let bootstrap = outcome.bootstrap;
-                            let queued = catalog_confirmation_pending
-                                || discovery.as_mut().is_some_and(|(worker, _, _, _)| {
-                                    self.r2o_queue_after_family_failure(
-                                        worker,
-                                        outcome.target.clone(),
-                                    )
-                                });
+                            let admission = if catalog_confirmation_pending {
+                                "ожидается подтверждение каталога"
+                            } else if let Some((worker, _, _, _)) = discovery.as_mut() {
+                                if self
+                                    .r2o_queue_after_family_failure(worker, outcome.target.clone())
+                                {
+                                    "полная классификация поставлена в очередь"
+                                } else {
+                                    worker.admission_block.reason()
+                                }
+                            } else {
+                                "Discovery не подключён"
+                            };
                             println!(
                                 "сохранённые планы {} не подтвердились для {}: {}; {}",
                                 if bootstrap {
@@ -34632,17 +35052,14 @@ impl ControlClient {
                                     "семейного восстановления"
                                 },
                                 outcome.target.host,
-                                outcome
-                                    .result
-                                    .as_ref()
-                                    .err()
-                                    .map(String::as_str)
-                                    .unwrap_or("HTTPS/APPLIED не прошли проверку"),
-                                if queued {
-                                    "запускаю полный classifier"
-                                } else {
-                                    "полный classifier уже выполняется или очередь занята"
-                                }
+                                outcome.result.as_ref().err().map(String::as_str).unwrap_or(
+                                    if outcome.applied {
+                                        "протокольная проверка не пройдена"
+                                    } else {
+                                        "нет подтверждения семейной пробы"
+                                    }
+                                ),
+                                admission
                             );
                             std::io::stdout().flush()?;
                             continue;
@@ -36043,7 +36460,7 @@ impl ControlClient {
                         && trial.expires > std::time::Instant::now()
                         && trial.matches(&proof)
                         && (trial.applied.as_ref() == Some(&proof)
-                            || self.pending_applied_events.contains(&proof))
+                            || self.pending_applied_events.iter().any(|e| e.event == proof))
                     {
                         let trial = stun_trials
                             .remove(&proof.trial_id)
@@ -36527,7 +36944,7 @@ impl ControlClient {
                                     if queued {
                                         "сохранённый план недоступен или очередь проверки занята; запущена полная классификация"
                                     } else {
-                                        "полная классификация уже выполняется или очередь занята"
+                                        worker.admission_block.reason()
                                     }
                                 );
                             } else {
@@ -36624,8 +37041,10 @@ impl ControlClient {
                                         );
                                     } else {
                                         println!(
-                                            "классификация {} после молчания пропущена: задача уже выполняется, повтор запрещён или очередь занята",
-                                            target.host
+                                            "классификация {} {} после молчания: {}",
+                                            target.host,
+                                            target.endpoint,
+                                            worker.admission_block.reason()
                                         );
                                     }
                                 }
@@ -36665,12 +37084,12 @@ impl ControlClient {
                                 &mut https_probe,
                             );
                             println!(
-                                "снятый защитой RST поставил {} в очередь классификации: {}",
+                                "классификация {} после снятого защитой RST: {}",
                                 target.host,
                                 if queued {
                                     "задача поставлена"
                                 } else {
-                                    "задача уже выполняется, повтор ожидает cooldown или очередь занята"
+                                    worker.admission_block.reason()
                                 }
                             );
                         } else {
@@ -36739,12 +37158,12 @@ impl ControlClient {
                                     &mut https_probe,
                                 );
                                 println!(
-                                    "ранний TCP RST поставил {} на повторную проверку плана: {}",
+                                    "повторная проверка {} после раннего TCP RST: {}",
                                     target.host,
                                     if queued {
                                         "задача поставлена"
                                     } else {
-                                        "задача уже выполняется или очередь занята"
+                                        worker.admission_block.reason()
                                     }
                                 );
                             } else if has_solution {
@@ -36772,8 +37191,10 @@ impl ControlClient {
                                 );
                             } else {
                                 println!(
-                                    "классификация {} после раннего RST пропущена: задача уже выполняется или очередь занята",
-                                    target.host
+                                    "классификация {} {} после раннего RST: {}",
+                                    target.host,
+                                    target.endpoint,
+                                    worker.admission_block.reason()
                                 );
                             }
                         }
@@ -36836,7 +37257,7 @@ impl ControlClient {
                                     if queued {
                                         "задача поставлена"
                                     } else {
-                                        "задача уже выполняется или очередь занята"
+                                        worker.admission_block.reason()
                                     }
                                 );
                             } else if has_solution {
@@ -36863,8 +37284,10 @@ impl ControlClient {
                                 );
                             } else {
                                 println!(
-                                    "классификация {} после повтора ClientHello пропущена: задача уже выполняется или очередь занята",
-                                    target.host
+                                    "классификация {} {} после повтора ClientHello: {}",
+                                    target.host,
+                                    target.endpoint,
+                                    worker.admission_block.reason()
                                 );
                             }
                         }
@@ -37542,7 +37965,7 @@ impl ControlClient {
                                                 if queued {
                                                     "поставлена"
                                                 } else {
-                                                    "не поставлена (задача, отдых или очередь)"
+                                                    worker.admission_block.reason()
                                                 }
                                             );
                                         }
@@ -38772,6 +39195,7 @@ impl ControlClient {
         // APPLIED мог прийти при ожидании другой управляющей команды.
         self.pending_applied_events
             .iter()
+            .map(|entry| &entry.event)
             .rev()
             .any(|applied| {
                 applied.execution_id != 0
@@ -39438,6 +39862,7 @@ impl ControlClient {
                 let _ = reply.send(result);
             }
             HttpSearchCommand::CollectApplied {
+                group,
                 trial_id,
                 timeout,
                 deadline,
@@ -39446,6 +39871,18 @@ impl ControlClient {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 if remaining.is_zero() {
                     let _ = reply.send(Ok(Vec::new()));
+                    return Ok(());
+                }
+                // Не изымать из очереди события клиентов, чужих проб и DNS.
+                if let Some(window) = group {
+                    let events = self
+                        .pending_applied_events
+                        .iter()
+                        .find(|entry| window.accepts(entry))
+                        .into_iter()
+                        .map(|entry| entry.event.clone())
+                        .collect();
+                    let _ = reply.send(Ok(events));
                     return Ok(());
                 }
                 let result = self
@@ -39629,8 +40066,8 @@ impl ControlClient {
             let Some(event) = self.pending_applied_events.pop_front() else {
                 break;
             };
-            if matches(&event) {
-                events.push(event);
+            if matches(&event.event) {
+                events.push(event.event);
             } else {
                 self.pending_applied_events.push_back(event);
             }
@@ -40010,7 +40447,7 @@ impl ControlClient {
                 if queued {
                     "поставлено в очередь Discovery"
                 } else {
-                    "задача уже выполняется или очередь занята"
+                    worker.admission_block.reason()
                 }
             ),
         );
@@ -40078,12 +40515,10 @@ impl ControlClient {
                         snapshot.tcp_has_timestamp,
                     )
                 });
-        if !captured {
-            return worker.queue_after_confirmed_failure(target);
-        }
-
         let queued = worker.queue_after_confirmed_failure(target.clone());
-        if queued {
+        if !queued {
+            worker.defer_if_busy(&target, None, false);
+        } else if captured {
             worker
                 .client_snapshot_targets
                 .lock()
@@ -40108,6 +40543,7 @@ impl ControlClient {
                 "v22 SUSPECT {}: замер не запускаю: домен обслуживается Telegram VPS-туннелем",
                 target.host
             );
+            worker.admission_block = AdmissionBlock::Other("домен туннеля Telegram");
             return false;
         }
         if r2o_controller::domain::is_sched_decoy(&target.host) {
@@ -40115,6 +40551,7 @@ impl ControlClient {
                 "v22 SUSPECT {}: замер не запускаю: это имя-приманка D2K, а не цель",
                 target.host
             );
+            worker.admission_block = AdmissionBlock::Other("служебное имя");
             return false;
         }
         // Сначала прямой HTTPS, и только при его отказе — замер.
@@ -40191,6 +40628,7 @@ impl ControlClient {
                         "v22 SUSPECT {}: прямой HTTPS подтверждён — Discovery не запускаю",
                         target.host
                     );
+                    worker.admission_block = AdmissionBlock::Other("подтверждён прямой HTTPS");
                     return false;
                 }
                 Gate::Pending => {
@@ -40198,6 +40636,8 @@ impl ControlClient {
                         "v22 SUSPECT {}: жду проверку прямого HTTPS перед Discovery",
                         target.host
                     );
+                    worker.admission_block =
+                        AdmissionBlock::Other("ожидается проверка прямого HTTPS");
                     return false;
                 }
                 Gate::Open => {}
@@ -40213,7 +40653,7 @@ impl ControlClient {
         };
         let queued = worker.queue_with_suspect_signal(
             target.clone(),
-            signal,
+            signal.clone(),
             |worker, target, trigger_code| {
                 if let Some(snapshot) = snapshot {
                     let client_hello = snapshot.client_hello;
@@ -40258,6 +40698,9 @@ impl ControlClient {
                 }
             },
         );
+        if !queued {
+            worker.defer_if_busy(&target, Some(signal), trigger_planned);
+        }
         if let Some(error) = capture_error {
             println!(
                 "ClientHello для {} не захвачен ({error}); Discovery продолжает на профиле",
@@ -40300,11 +40743,12 @@ impl ControlClient {
         let mut proof = R2oAskProof::default();
 
         let pending_applied = std::mem::take(&mut self.pending_applied_events);
-        for event in pending_applied {
-            if event.trial_id == trial_id {
-                proof.applied |= r2o_ask_applied_matches(&event, &expected_key, plan_id, trial_id);
+        for entry in pending_applied {
+            if entry.event.trial_id == trial_id {
+                proof.applied |=
+                    r2o_ask_applied_matches(&entry.event, &expected_key, plan_id, trial_id);
             } else {
-                self.remember_applied_event(event);
+                self.pending_applied_events.push_back(entry);
             }
         }
 
@@ -40393,7 +40837,10 @@ impl ControlClient {
         if self.pending_applied_events.len() == APPLIED_EVENT_LIMIT {
             self.pending_applied_events.pop_front();
         }
-        self.pending_applied_events.push_back(event);
+        self.pending_applied_events.push_back(ReceivedApplied {
+            event,
+            at: std::time::Instant::now(),
+        });
     }
 
     fn run_quic_discovery_candidate(
@@ -44969,6 +45416,17 @@ fn r2o_collect_controller_applied_events_until_satisfied(
     timeout: std::time::Duration,
     requirement_met: impl Fn(&[r2o_core::control::AppliedEvent]) -> bool,
 ) -> Result<Vec<r2o_core::control::AppliedEvent>, String> {
+    collect_applied_in_window(commands, trial_id, timeout, None, requirement_met)
+}
+
+#[cfg(unix)]
+fn collect_applied_in_window(
+    commands: &dyn HttpSearchCommandSink,
+    trial_id: [u8; 16],
+    timeout: std::time::Duration,
+    group: Option<GroupProofWindow>,
+    requirement_met: impl Fn(&[r2o_core::control::AppliedEvent]) -> bool,
+) -> Result<Vec<r2o_core::control::AppliedEvent>, String> {
     let deadline = std::time::Instant::now() + timeout;
     let mut events = Vec::new();
     loop {
@@ -44977,6 +45435,7 @@ fn r2o_collect_controller_applied_events_until_satisfied(
         }
         let (reply, response) = mpsc::sync_channel(1);
         match commands.try_send(HttpSearchCommand::CollectApplied {
+            group,
             trial_id,
             timeout: std::time::Duration::ZERO,
             deadline,
@@ -58445,6 +58904,8 @@ mod tests {
             client_snapshot_reasks: Arc::new(std::sync::Mutex::new(
                 std::collections::HashSet::new(),
             )),
+            admission_block: crate::AdmissionBlock::Other("нет попытки допуска"),
+            deferred_suspects: Default::default(),
             pending_rechecks: std::collections::HashMap::new(),
             spawn_worker: Arc::new(|| unreachable!("тестовый worker без потоков")),
             worker_target: 0,
@@ -62660,6 +63121,37 @@ mod tests {
                 epoch: [1; 16],
             },
         };
+        let now = std::time::Instant::now();
+        let window = super::GroupProofWindow {
+            endpoint: target.endpoint.parse().unwrap(),
+            since: now,
+            local_port: 41000,
+            plan_id,
+            shape: SHAPE_MODERN,
+        };
+        let mut received = super::ReceivedApplied {
+            event: event.clone(),
+            at: now,
+        };
+        assert!(window.accepts(&received));
+        assert!(
+            !super::GroupProofWindow {
+                endpoint: "198.51.100.21:443".parse().unwrap(),
+                ..window
+            }
+            .accepts(&received)
+        );
+        received.at = now - std::time::Duration::from_secs(1);
+        assert!(!window.accepts(&received));
+        received.at = now;
+        received.event.trial_id = [1; 16];
+        assert!(!window.accepts(&received));
+        received.event.trial_id = [0; 16];
+        received.event.binding.temporary = true;
+        assert!(!window.accepts(&received));
+        received.event.binding.temporary = false;
+        received.event.binding.shape = SHAPE_LEGACY;
+        assert!(!window.accepts(&received));
         assert!(r2o_family_applied_flow_matches(
             &event, &target, 41_000, plan_id, [0; 16]
         ));
@@ -65187,6 +65679,7 @@ mod tests {
             plan_text: "r2o-plan 1 1\nid 42424242424242424242424242424242\nproto tcp tls\nsplit sni_middle +0\n".into(),
             group_plan: false, probe_path: "/".into(),
         };
+        let mut evidence = super::TrialEvidence::default();
         let (result, applied) = super::r2o_family_recovery_sibling_trial(
             &target,
             target.endpoint.parse().unwrap(),
@@ -65196,8 +65689,11 @@ mod tests {
             None,
             None,
             super::R2oRtcProbe::Disabled,
+            &mut evidence,
         );
         assert!(!applied);
+        assert_eq!(evidence.reason(), "procedure_error");
+        assert!(evidence.trial_id.is_some());
         assert!(result.unwrap_err().contains("чужой trial ID"));
         controller.join().unwrap();
     }
@@ -65709,7 +66205,12 @@ mod tests {
                 .unwrap();
             assert_eq!(read_frame(&mut peer).unwrap().kind, COMMAND_DEL_NAME_PROBE);
             assert_eq!(
-                client.pending_applied_events.front().unwrap().trial_id,
+                client
+                    .pending_applied_events
+                    .front()
+                    .unwrap()
+                    .event
+                    .trial_id,
                 other_trial
             );
         });
@@ -65730,6 +66231,7 @@ mod tests {
                 None,
                 r2o_controller::fetch::r2o_verification_encoding("/"),
                 super::R2oFamilyTrialBudget::Standalone,
+                &mut Default::default(),
             );
         assert!(fetch.is_err());
         assert!(transport_established, "{fetch:?}");
@@ -67759,6 +68261,56 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn family_trial_reports_execution_and_protocol_independently() {
+        let mut evidence = super::TrialEvidence::default();
+        assert_eq!(evidence.reason(), "procedure_error");
+        evidence.connect_failed(std::io::ErrorKind::TimedOut);
+        assert_eq!(evidence.reason(), "connect_timeout");
+        evidence.connect_failed(std::io::ErrorKind::ConnectionRefused);
+        assert_eq!(evidence.reason(), "connect_error");
+        evidence.failure = None;
+        evidence.protocol = Some(true);
+        evidence.execution = Some(false);
+        assert_eq!(evidence.reason(), "missing_applied");
+        evidence.execution = Some(true);
+        evidence.protocol = Some(false);
+        assert_eq!(evidence.reason(), "protocol_rejected");
+        evidence.protocol = Some(true);
+        assert_eq!(evidence.reason(), "verified");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deferred_suspect_is_bounded_rechecks_cooldown_and_never_reschedules_itself() {
+        let mut worker = r2o_test_discovery_worker_without_threads();
+        let mut target = DiscoveryTarget {
+            tcp_profile: 0,
+            host: "wait.example".into(),
+            endpoint: "192.0.2.39:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        for index in 0..10 {
+            target.host = format!("wait-{index}.example");
+            worker.admission_block = super::AdmissionBlock::NoSlot;
+            worker.defer_if_busy(&target, None, false);
+        }
+        assert_eq!(worker.deferred_suspects.len(), 8);
+        let first = worker.deferred_suspects.front().unwrap().target.clone();
+        let now = std::time::Instant::now();
+        worker
+            .failed_at
+            .insert(super::r2o_discovery_failure_key(&first), now);
+        worker.retry_deferred_suspect(now + std::time::Duration::from_secs(1));
+        assert!(worker.active.is_empty());
+        assert_eq!(worker.deferred_suspects.len(), 7);
+        worker.retry_deferred_suspect(now + std::time::Duration::from_secs(6));
+        assert!(worker.active.is_empty());
+        assert_eq!(worker.deferred_suspects.len(), 6);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn discovery_queue_full_consumes_report_id() {
         let mut worker = r2o_test_discovery_worker_without_threads();
         let now = std::time::Instant::now();
@@ -67817,6 +68369,20 @@ mod tests {
         assert_eq!(report["protocol"], "tcp");
         assert_eq!(report["reason"], "");
         assert_eq!(report["reason_source"], "last-classifier-context");
+        assert_eq!(worker.admission_block, super::AdmissionBlock::QueueFull);
+        assert!(worker.pending_rechecks.is_empty());
+        worker.defer_if_busy(
+            &target,
+            Some(super::r2o_discovery_suspect_signal(3, 0, 0, 0, 0)),
+            false,
+        );
+        worker.jobs.0.lock().unwrap().entries.pop();
+        worker
+            .retry_deferred_suspect(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        assert!(worker.is_active(&target));
+        assert_eq!(super::r2o_discovery_trigger_code(&target), Some(3));
+        assert!(worker.deferred_suspects.is_empty());
+        super::r2o_discovery_trigger_remove(&target);
         if let Ok(path) = std::env::var("R2O_SCHED_QUEUE_FULL_DIFF_OUTPUT") {
             std::fs::write(
                 path,
@@ -72492,11 +73058,21 @@ group_block_proven: false,
 
         assert_eq!(client.pending_applied_events.len(), 256);
         assert_eq!(
-            client.pending_applied_events.front().unwrap().execution_id,
+            client
+                .pending_applied_events
+                .front()
+                .unwrap()
+                .event
+                .execution_id,
             2
         );
         assert_eq!(
-            client.pending_applied_events.back().unwrap().execution_id,
+            client
+                .pending_applied_events
+                .back()
+                .unwrap()
+                .event
+                .execution_id,
             257
         );
     }
@@ -72540,7 +73116,7 @@ group_block_proven: false,
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].trial_id, [2; 16]);
         assert_eq!(client.pending_applied_events.len(), 1);
-        assert_eq!(client.pending_applied_events[0].trial_id, [1; 16]);
+        assert_eq!(client.pending_applied_events[0].event.trial_id, [1; 16]);
     }
 
     #[cfg(unix)]
@@ -72753,6 +73329,7 @@ group_block_proven: false,
             group_plan: false,
             probe_path: "/".into(),
         };
+        let mut evidence = super::TrialEvidence::default();
         let (result, applied) = super::r2o_family_recovery_sibling_trial(
             &target,
             destination,
@@ -72762,9 +73339,12 @@ group_block_proven: false,
             None,
             Some(Instant::now() + Duration::from_secs(4)),
             super::R2oRtcProbe::Disabled,
+            &mut evidence,
         );
         let elapsed = controller.join().unwrap();
         server.join().unwrap();
+        assert_eq!(evidence.reason(), "executor_refused");
+        assert!(evidence.refusal.is_some());
         println!("FAMILY_REFUSAL_REMOVAL_MS={}", elapsed.as_millis());
         assert!(!applied);
         assert!(result.unwrap_err().contains("план отвергнут исполнителем"));
@@ -74239,7 +74819,27 @@ group_block_proven: false,
             60
         );
 
-        assert!(!worker.queue(target("overflow.example".into())));
+        let overflow = target("overflow.example".into());
+        for _ in 0..2 {
+            assert!(!worker.queue(overflow.clone()));
+            assert_eq!(worker.admission_block, super::AdmissionBlock::NoSlot);
+            assert!(worker.pending_rechecks.is_empty());
+            worker.defer_if_busy(&overflow, None, false);
+        }
+        assert_eq!(worker.deferred_suspects.len(), 1);
+        assert_eq!(worker.active.len(), 64);
+        worker.retry_deferred_suspect(std::time::Instant::now());
+        assert!(!worker.is_active(&overflow));
+        worker
+            .retry_deferred_suspect(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        assert_eq!(worker.deferred_suspects.len(), 1);
+        worker.active.remove(&super::r2o_discovery_task_key(&target(
+            "running-0.example".into(),
+        )));
+        worker
+            .retry_deferred_suspect(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        assert!(worker.is_active(&overflow));
+        assert!(worker.deferred_suspects.is_empty());
         assert_eq!(worker.active.len(), 64);
     }
 
@@ -76011,6 +76611,7 @@ group_block_proven: false,
                     client
                         .service_http_search_command(
                             super::HttpSearchCommand::CollectApplied {
+                                group: None,
                                 trial_id,
                                 timeout: std::time::Duration::from_millis(50),
                                 deadline: std::time::Instant::now()
@@ -82640,6 +83241,8 @@ group_block_proven: false,
             client_snapshot_reasks: Arc::new(std::sync::Mutex::new(
                 std::collections::HashSet::new(),
             )),
+            admission_block: crate::AdmissionBlock::Other("нет попытки допуска"),
+            deferred_suspects: Default::default(),
             pending_rechecks: std::collections::HashMap::new(),
             spawn_worker: Arc::new(|| unreachable!("тестовый worker без потоков")),
             worker_target: 0,
