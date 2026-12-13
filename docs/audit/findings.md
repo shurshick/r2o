@@ -7,7 +7,7 @@
 - [Метод сверки](#method)
 - [Актуально](#status-open) — [TLS](#tls-ack), [классификация](#class-audit), [Discovery](#disc-generic), [Telegram](#tg-wss-fingerprint)
 - [Частично реализовано](#status-partial) — [браузерный TLS](#tls-client-proof), [IPv6](#disc-ipv6), [Discord](#disc-discord-role), [платформы](#plat-doh3)
-- [Реализовано](#status-done) — [веб-панель](#panel-ui), [TCP/TLS](#tls-multicut), [ранний выбор](#disc-group), [firewall](#plat-firewall), [NFQUEUE](#nfq-measure)
+- [Реализовано](#status-done) — [удержание памяти](#mem-lifetime), [веб-панель](#panel-ui), [TCP/TLS](#tls-multicut), [ранний выбор](#disc-group), [firewall](#plat-firewall), [NFQUEUE](#nfq-measure)
 - [Требует проверки](#status-verify) — [полевая матрица](#verify-matrix), [видеосерверы и TCP](#verify-video-source), [PPE/FastNAT](#plat-ppe), [ресурсные замеры](#verify-nfq)
 - [Отклонено](#status-rejected) — [TCP-окно](#reject-wssize), [жёсткие бюджеты](#reject-budget), [широкое обобщение](#reject-unverified)
 
@@ -205,6 +205,12 @@ Backend проверяет применимость UID и отслеживае�
 <a id="status-done"></a>
 
 ## Реализовано
+
+<a id="mem-lifetime"></a>
+
+### MEM-LIFETIME · Время жизни поисков, снимков и фонового DNS
+
+Исправлено относительно `4e7d077` в `7ed7e13`, `e224fed` и `856e828`. При отказе и завершении поиска освобождаются временные данные. При повторном замере результат старой попытки удаляется отдельно от состояния продолжающейся задачи. Прямые проверки и подсказки для российских сайтов разделены. Кэши TCP и QUIC в datapath ограничены по времени и объёму. Системные запросы DNS Telegram удерживают слот до возврата из блокирующего вызова. В WARP параллельный запуск следующего DNS и зависание при закрытии H2 не воспроизвелись, добавлены проверки `4db8719`. [Результаты двух серий в QEMU](evidence.md#ev-runtime-lifetime)
 
 <a id="panel-ui"></a>
 
