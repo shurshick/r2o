@@ -538,7 +538,11 @@ pub fn r2o_request_page_budget_from_state(
     {
         return r2o_request_page_final(
             state,
-            R2oRequestPageLevel::Handshake,
+            if response.status >= 400 && response.complete {
+                R2oRequestPageLevel::ProtocolResponse
+            } else {
+                R2oRequestPageLevel::Handshake
+            },
             format!("HTTP {}: таблица стилей не получена", response.status),
         );
     }
@@ -6837,6 +6841,24 @@ mod tests {
             crate::r2o_volume::R2oVolumePacketBudget::NotMeasured
         );
         assert!(outcome.reason.contains("HTTP 403"), "{}", outcome.reason);
+        for status in [400, 404] {
+            let response = super::R2oRequestPageResponse {
+                status,
+                ..response.clone()
+            };
+            let css = super::R2oRequestPageBudgetState {
+                initial_path: Some("/style.css"),
+                response: &response,
+                ..state
+            };
+            let super::R2oRequestPageDecision::Final(result) =
+                super::r2o_request_page_budget_from_state(&css)
+            else {
+                panic!("HTTP {status}")
+            };
+            assert_eq!(result.level, super::R2oRequestPageLevel::ProtocolResponse);
+            assert!(result.reason.contains("таблица стилей не получена"));
+        }
     }
 
     #[test]

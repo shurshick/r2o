@@ -6066,37 +6066,80 @@ fn r2o_discovery_settle_direct_http(
     outcome: &mut DiscoveryOutcome,
     rx: Option<&r2o_controller::fetch::R2oFetchVolumeRxResult>,
 ) {
+    use r2o_controller::fetch::R2oFetchHttpOutcome;
+    outcome.direct_http = None;
     if rx.is_some_and(|rx| rx.direct_complete) {
         r2o_discovery_meta_set(&outcome.target, true, outcome.target.shape);
         outcome.detail.push_str("; получен полный HTTP-ответ");
         return;
     }
-    if let Some(status) = rx
-        .and_then(|rx| rx.first.as_ref())
-        .filter(|first| first.complete && !first.cloudflare_challenge)
-        .map(|first| first.status)
-        .filter(|status| matches!(*status, 401 | 403 | 407 | 429 | 500..=599))
-    {
-        // Полный 4xx/5xx — это ответ приложения/доступа, а не обрыв TLS.
-        // Повторять его каждые 15 секунд бессмысленно; даём длинный отдых
-        // и сохраняем статус в причине.
-        outcome.direct_clear = false;
-        outcome.retry_after = Some(R2O_DISCOVERY_PARTIAL_FINISH_RETRY);
-        outcome.detail.push_str(&format!(
-            "; HTTP {status}: приложение или доступ отказали, повтор отложен"
-        ));
-        return;
+    outcome.direct_clear = false;
+    if let Some(first) = rx.and_then(|rx| rx.first.as_ref()).filter(|f| f.status > 0) {
+        let status = first.status;
+        let (kind, reason, retry) = if first.cloudflare_challenge {
+            (
+                HttpDisposition::Challenge,
+                "сервер запросил проверку доступа",
+                R2O_DISCOVERY_CHALLENGE_RETRY,
+            )
+        } else if matches!(
+            first.http_outcome,
+            R2oFetchHttpOutcome::Blocked | R2oFetchHttpOutcome::LegalDenial
+        ) {
+            (
+                HttpDisposition::FilterEvidence,
+                "обнаружены признаки блокировки ответа",
+                R2O_DISCOVERY_PARTIAL_FINISH_RETRY,
+            )
+        } else if !first.complete {
+            (
+                HttpDisposition::Incomplete,
+                "ответ получен не полностью",
+                R2O_DISCOVERY_INCOMPLETE_RETRY,
+            )
+        } else if (400..600).contains(&status) {
+            (
+                HttpDisposition::ApplicationRefused,
+                "полный ответ, сервер отклонил запрос",
+                R2O_DISCOVERY_PARTIAL_FINISH_RETRY,
+            )
+        } else {
+            (
+                HttpDisposition::ProtocolOnly,
+                "полный ответ, прикладная проверка не пройдена",
+                R2O_DISCOVERY_PARTIAL_FINISH_RETRY,
+            )
+        };
+        outcome.direct_http = Some(DirectHttp {
+            status,
+            complete: first.complete,
+            kind,
+        });
+        if kind != HttpDisposition::Incomplete {
+            outcome.retry_after = Some(retry);
+            outcome.detail = format!(
+                "HTTP {status} — {reason}. Повтор через {} с или позже",
+                retry.as_secs()
+            );
+            if let Some(rx) = rx.filter(|rx| !rx.reason.is_empty()) {
+                outcome.detail.push_str("; ");
+                outcome.detail.push_str(&rx.reason);
+            }
+            return;
+        }
+        outcome.detail = format!("HTTP {status} — {reason}");
     }
     if let Some(first) = rx.and_then(|rx| rx.first.as_ref())
         && r2o_discovery_mark_partial_rx_inconclusive(outcome, &first.r2o_volume_observation, false)
     {
         return;
     }
-    outcome.direct_clear = false;
     outcome.retry_after = Some(R2O_DISCOVERY_INCOMPLETE_RETRY);
-    outcome
-        .detail
-        .push_str("; TLS прошёл, полный HTTP-ответ не подтверждён");
+    if outcome.direct_http.is_none() {
+        outcome
+            .detail
+            .push_str("; TLS прошёл, полный HTTP-ответ не подтверждён");
+    }
     if let Some(rx) = rx.filter(|rx| !rx.reason.is_empty()) {
         outcome.detail.push_str(": ");
         outcome.detail.push_str(&rx.reason);
@@ -14646,6 +14689,7 @@ fn r2o_own_first_exhausted_outcome(
         address_recheck_acknowledged: false,
         address_recheck_probes: 0,
         direct_clear: false,
+        direct_http: None,
         volume_recovery: false,
         budget_mark: 0,
         group_block_proven: false,
@@ -16302,6 +16346,41 @@ fn r2o_sibling_syn_candidate(
         .find_map(|candidate| candidate.prepared)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HttpDisposition {
+    ApplicationRefused,
+    ProtocolOnly,
+    Incomplete,
+    FilterEvidence,
+    Challenge,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DirectHttp {
+    status: u16,
+    complete: bool,
+    kind: HttpDisposition,
+}
+
+impl DirectHttp {
+    fn label(self) -> &'static str {
+        match self.kind {
+            HttpDisposition::ApplicationRefused => "application-refused",
+            HttpDisposition::ProtocolOnly => "protocol-response",
+            HttpDisposition::Incomplete => "http-incomplete",
+            HttpDisposition::FilterEvidence => "filter-evidence",
+            HttpDisposition::Challenge => "http-challenge",
+        }
+    }
+
+    fn annotate(self, event: &mut serde_json::Value) {
+        event["direct_http"] = serde_json::json!({
+            "status": self.status, "complete": self.complete, "result": self.label(),
+            "application_verified": false
+        });
+    }
+}
+
 struct DiscoveryOutcome {
     target: r2o_controller::discovery::DiscoveryTarget,
     plan_text: Option<String>,
@@ -16311,6 +16390,7 @@ struct DiscoveryOutcome {
     address_recheck_acknowledged: bool,
     address_recheck_probes: usize,
     direct_clear: bool,
+    direct_http: Option<DirectHttp>,
     volume_recovery: bool,
     /// C `t->ver.budget` после подтверждения: 1 PASSED, 2 UNCHECKED, 3 CUT,
     /// 0 — не проверялся. Пишется в `Binding.budget` в том же проходе.
@@ -18406,6 +18486,47 @@ impl R2oDiscoverySearches {
         event["reason"] = serde_json::json!(reason.unwrap_or(&verify_reason));
         event["reason_source"] = serde_json::json!("last-classifier-context");
         self.pending_reports.push_back(event);
+        true
+    }
+
+    // Completion queues the terminal report before the polling loop sees
+    // the measurement. Merge only the same search and the same evidence.
+    fn merge_pending_measurement(&mut self, measurement: &serde_json::Value) -> bool {
+        if !measurement["id"].is_u64() || measurement["terminal_already_reported"] != true {
+            return false;
+        }
+        let Some(event) = self.pending_reports.iter_mut().rev().find(|event| {
+            event["terminal"] == true
+                && [
+                    "id",
+                    "target",
+                    "ip",
+                    "port",
+                    "family",
+                    "protocol",
+                    "shape",
+                    "path",
+                    "plan_id",
+                    "plan_source",
+                    "reason",
+                    "reason_source",
+                    "verification",
+                    "client_application_result",
+                    "trigger",
+                    "probe_units",
+                    "candidate_probes",
+                    "measurement_probes",
+                    "attempts",
+                    "phase",
+                    "recipe_reuse",
+                    "direct_http",
+                ]
+                .iter()
+                .all(|key| event[*key] == measurement[*key])
+        }) else {
+            return false;
+        };
+        event["measurement_result"] = measurement["measurement_result"].clone();
         true
     }
 
@@ -22680,6 +22801,7 @@ impl DiscoveryWorker {
                         address_recheck_acknowledged: false,
                         address_recheck_probes: 0,
                         direct_clear: false,
+                        direct_http: None,
                         volume_recovery: false,
                         budget_mark: 0,
                         group_block_proven: false,
@@ -23508,6 +23630,7 @@ impl DiscoveryWorker {
                                     address_recheck_acknowledged: false,
                                     address_recheck_probes: 0,
                                     direct_clear: false,
+                                    direct_http: None,
                                     volume_recovery: false,
                                     budget_mark: 0,
                                     group_block_proven: true,
@@ -23534,6 +23657,7 @@ impl DiscoveryWorker {
                                     address_recheck_acknowledged: false,
                                     address_recheck_probes: 0,
                                     direct_clear: false,
+                                    direct_http: None,
                                     volume_recovery: true,
 budget_mark: 0,
 group_block_proven: false,
@@ -24082,6 +24206,7 @@ group_block_proven: false,
                             address_recheck_acknowledged: false,
                             address_recheck_probes: 0,
                             direct_clear: false,
+                            direct_http: None,
                             volume_recovery: false,
                             budget_mark: 0,
                             group_block_proven: false,
@@ -25843,6 +25968,7 @@ group_block_proven: false,
                     address_recheck_acknowledged: false,
                     address_recheck_probes: address_recheck.1,
                     direct_clear: false,
+                    direct_http: None,
                     volume_recovery: false,
 budget_mark: 0,
 group_block_proven: false,
@@ -26069,6 +26195,7 @@ group_block_proven: false,
                                         address_recheck_acknowledged: false,
                                         address_recheck_probes: 0,
                                         direct_clear: false,
+                                        direct_http: None,
                                         volume_recovery: false,
                                         budget_mark: 0,
                                         group_block_proven: false,
@@ -26122,6 +26249,7 @@ group_block_proven: false,
                                         address_recheck_acknowledged: false,
                                         address_recheck_probes: 0,
                                         direct_clear: false,
+                                        direct_http: None,
                                         volume_recovery: false,
                                         budget_mark: 0,
                                         group_block_proven: false,
@@ -26157,6 +26285,7 @@ group_block_proven: false,
                                             address_recheck_acknowledged: false,
                                             address_recheck_probes: 0,
                                             direct_clear: false,
+                                            direct_http: None,
                                             volume_recovery: false,
 budget_mark: 0,
 group_block_proven: false,
@@ -26376,6 +26505,7 @@ group_block_proven: false,
         saved_plan: Option<(&str, bool)>,
         reason: &str,
         awaiting_install: bool,
+        http: Option<DirectHttp>,
     ) {
         let now = std::time::Instant::now();
         let wall = r2o_wall_now_unix();
@@ -26396,7 +26526,10 @@ group_block_proven: false,
             Some(_) if awaiting_install => ("ожидаем установку в датапате", "installing"),
             Some((_, true)) => ("сохранён частичный обход", "partial"),
             Some((_, false)) => ("подбор завершён", "saved"),
-            None => ("подбор завершился без сохранения плана", "closed"),
+            None => http.map_or(
+                ("подбор завершился без сохранения плана", "closed"),
+                |result| ("результат HTTP-проверки", result.label()),
+            ),
         };
         let mut row = serde_json::json!({
             "target": target.host, "family": target.family, "ip": ip, "port": port,
@@ -26409,6 +26542,9 @@ group_block_proven: false,
             "outcome": outcome,
         });
         r2o_panel_search_details(&mut row, entry, now, wall);
+        if let Some(http) = http {
+            http.annotate(&mut row);
+        }
         if !reason.is_empty() {
             row["last_result"] = serde_json::json!(reason);
         }
@@ -28490,6 +28626,7 @@ group_block_proven: false,
             return None;
         }
         if catalog_recheck
+            && !outcome.direct_http.is_some_and(|http| http.complete)
             && !outcome.direct_clear
             && !r2o_discovery_volume_challenge_outcome(&outcome)
         {
@@ -29027,21 +29164,30 @@ group_block_proven: false,
             && self.seen.contains(&outcome.target)
             && (!tcp_address_failure || post_ack_address_failure)
         {
-            // C `task_fail`: поиск закрывается `failed` с текущим res.reason.
-            self.searches
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .report_terminal(
+            {
+                let mut searches = self
+                    .searches
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let label = if outcome.direct_clear {
+                    "direct-clear"
+                } else {
+                    outcome.direct_http.map_or("failed", DirectHttp::label)
+                };
+                if searches.report_terminal(
                     &outcome.target,
-                    if outcome.direct_clear {
-                        "direct-clear"
-                    } else {
-                        "failed"
-                    },
+                    label,
                     None,
-                    Some(outcome.detail.as_str()),
+                    Some(&outcome.detail),
                     std::time::Instant::now(),
-                );
+                ) && searches.diagnostic_capture != Some(false)
+                    && let Some(http) = outcome.direct_http
+                    && let Some(event) = searches.pending_reports.back_mut()
+                {
+                    http.annotate(event);
+                    event["reason_source"] = serde_json::json!("direct-http");
+                }
+            }
             self.completed.remove(&task_key);
             if ech_witness_exhausted {
                 self.r2o_record_late_rst_only_cooldown(&outcome.target);
@@ -30595,6 +30741,7 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
                 address_recheck_acknowledged: false,
                 address_recheck_probes: 0,
                 direct_clear: false,
+                direct_http: None,
                 volume_recovery: false,
                 budget_mark: 0,
                 group_block_proven: false,
@@ -30631,6 +30778,7 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
                     address_recheck_acknowledged: false,
                     address_recheck_probes: 0,
                     direct_clear: false,
+                    direct_http: None,
                     volume_recovery: false,
                     budget_mark: 0,
                     group_block_proven: false,
@@ -30704,6 +30852,7 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
                 address_recheck_acknowledged: false,
                 address_recheck_probes: 0,
                 direct_clear: false,
+                direct_http: None,
                 volume_recovery: false,
                 budget_mark: 0,
                 group_block_proven: false,
@@ -30832,6 +30981,7 @@ fn r2o_classify_discovery_target_with_client_hello_and_ech_progress(
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: !timed_out && result.verdict == Verdict::Clear,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: !timed_out
@@ -33869,6 +34019,7 @@ impl ControlClient {
                         outcome.group_block_proven = false;
                     }
                     let outcome_reason = outcome.detail.clone();
+                    let direct_http = outcome.direct_http;
                     if let Some(diagnostics) =
                         diagnostics.as_mut().filter(|recorder| recorder.enabled())
                     {
@@ -33880,7 +34031,7 @@ impl ControlClient {
                         } else if outcome.queue_expired {
                             "queue-expired"
                         } else {
-                            "inconclusive"
+                            direct_http.map_or("inconclusive", DirectHttp::label)
                         };
                         let terminal =
                             diagnostic["terminal_already_reported"].as_bool() != Some(true);
@@ -33898,7 +34049,19 @@ impl ControlClient {
                             diagnostic["plan_id"] = serde_json::json!(id);
                         }
                         diagnostic["reason"] = serde_json::Value::String(outcome.detail.clone());
-                        diagnostics.record(diagnostic);
+                        if let Some(http) = direct_http {
+                            http.annotate(&mut diagnostic);
+                            diagnostic["reason_source"] = serde_json::json!("direct-http");
+                        }
+                        if terminal
+                            || !worker
+                                .searches
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .merge_pending_measurement(&diagnostic)
+                        {
+                            diagnostics.record(diagnostic);
+                        }
                     }
                     let has_candidate = outcome.plan_text.is_some();
                     let client_input = worker.take_client_snapshot_provenance(&outcome.target)
@@ -33946,7 +34109,13 @@ impl ControlClient {
                         (measured_probe_path != "/").then_some(measured_probe_path);
                     let mut confirmed = false;
                     if outcome.queue_expired {
-                        worker.record_panel_search_result(&target, None, &outcome_reason, false);
+                        worker.record_panel_search_result(
+                            &target,
+                            None,
+                            &outcome_reason,
+                            false,
+                            None,
+                        );
                         println!(
                             "подозрение {} устарело в очереди Discovery; сетевой замер не запускался",
                             outcome.target.host
@@ -33999,6 +34168,7 @@ impl ControlClient {
                                 .map(|pending| (pending.plan_id.as_str(), pending.partial)),
                             &reason,
                             queued_catalog_confirmation.is_some(),
+                            direct_http,
                         );
                         if catalog_changed {
                             pending_catalog_sync =
@@ -42071,6 +42241,7 @@ impl ControlClient {
                 address_recheck_acknowledged: false,
                 address_recheck_probes: 0,
                 direct_clear: false,
+                direct_http: None,
                 volume_recovery: false,
                 budget_mark,
                 group_block_proven: false,
@@ -47087,6 +47258,7 @@ mod tests {
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: super::R2O_CAT_BUDGET_CUT,
             group_block_proven: false,
@@ -47137,6 +47309,7 @@ mod tests {
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: super::R2O_CAT_BUDGET_PASSED,
             group_block_proven: false,
@@ -48444,6 +48617,7 @@ mod tests {
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -48828,6 +49002,7 @@ mod tests {
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -50191,6 +50366,7 @@ mod tests {
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: super::R2O_CAT_BUDGET_PASSED,
             group_block_proven: true,
@@ -50278,6 +50454,7 @@ mod tests {
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -50356,6 +50533,7 @@ mod tests {
                 address_recheck_acknowledged: false,
                 address_recheck_probes: 0,
                 direct_clear: true,
+                direct_http: None,
                 volume_recovery: false,
                 budget_mark: 0,
                 group_block_proven: false,
@@ -50955,6 +51133,7 @@ mod tests {
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: true,
             budget_mark: 0,
             group_block_proven: false,
@@ -51145,6 +51324,7 @@ mod tests {
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -51263,6 +51443,7 @@ mod tests {
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -51297,6 +51478,7 @@ mod tests {
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -54472,7 +54654,13 @@ mod tests {
         assert_eq!(live[0]["question"], "whole");
         worker.active.remove(&task_key);
         assert!(worker.r2o_live_searches(now).is_empty());
-        worker.record_panel_search_result(&target, Some(("saved-test-plan", false)), "", false);
+        worker.record_panel_search_result(
+            &target,
+            Some(("saved-test-plan", false)),
+            "",
+            false,
+            None,
+        );
         let now = std::time::Instant::now();
         let finished = worker.r2o_live_searches(now);
         assert_eq!(finished[0]["outcome"], "saved");
@@ -54517,6 +54705,7 @@ mod tests {
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -54895,6 +55084,7 @@ mod tests {
                 address_recheck_acknowledged: false,
                 address_recheck_probes: 0,
                 direct_clear: false,
+                direct_http: None,
                 volume_recovery: false,
                 budget_mark: 0,
                 group_block_proven: false,
@@ -57728,6 +57918,7 @@ mod tests {
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -57934,6 +58125,7 @@ mod tests {
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: true,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -58000,6 +58192,7 @@ mod tests {
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -58066,6 +58259,7 @@ mod tests {
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -58408,6 +58602,7 @@ mod tests {
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -59070,6 +59265,7 @@ mod tests {
                 address_recheck_acknowledged: false,
                 address_recheck_probes: 0,
                 direct_clear: false,
+                direct_http: None,
                 volume_recovery: false,
                 budget_mark: 0,
                 group_block_proven: false,
@@ -59206,6 +59402,7 @@ mod tests {
             address_recheck_acknowledged: true,
             address_recheck_probes: accepted_probes,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -62630,6 +62827,7 @@ mod tests {
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -62743,6 +62941,7 @@ mod tests {
                 address_recheck_acknowledged: false,
                 address_recheck_probes: 0,
                 direct_clear: false,
+                direct_http: None,
                 volume_recovery: false,
                 budget_mark: 0,
                 group_block_proven: false,
@@ -65961,6 +66160,7 @@ mod tests {
                 address_recheck_acknowledged: false,
                 address_recheck_probes: 0,
                 direct_clear: true,
+                direct_http: None,
                 volume_recovery: false,
                 budget_mark: 0,
                 group_block_proven: false,
@@ -66570,6 +66770,59 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn complete_404_has_one_terminal_and_preserves_probe_evidence() {
+        let target = DiscoveryTarget {
+            tcp_profile: 0,
+            host: "http-result.example".into(),
+            endpoint: "192.0.2.31:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        let mut worker = r2o_test_discovery_worker_without_threads();
+        assert!(worker.queue_with_planned_and_trigger(target.clone(), false, Some(3)));
+        let mut first = r2o_test_fetch_result();
+        first.status = 404;
+        first.application_verified = false;
+        first.http_outcome = r2o_controller::fetch::R2oFetchHttpOutcome::Neutral;
+        let mut outcome = super::r2o_own_first_exhausted_outcome(target.clone());
+        outcome.direct_clear = true;
+        super::r2o_discovery_settle_direct_http(
+            &mut outcome,
+            Some(&r2o_controller::fetch::R2oFetchVolumeRxResult {
+                first: Some(first),
+                ..Default::default()
+            }),
+        );
+        let outcome = worker.r2o_complete_outcome(outcome);
+        let key = super::r2o_discovery_failure_key(&target);
+        assert!(worker.failed_retry_after[&key] >= super::R2O_DISCOVERY_PARTIAL_FINISH_RETRY);
+        let mut m = worker.r2o_diagnostic_event(&target);
+        m["reason"] = serde_json::json!(outcome.detail);
+        m["measurement_result"] = serde_json::json!("application-refused");
+        m["reason_source"] = serde_json::json!("direct-http");
+        outcome.direct_http.unwrap().annotate(&mut m);
+        {
+            let mut searches = worker.searches.lock().unwrap();
+            let mut other = m.clone();
+            other["port"] = serde_json::json!(8443);
+            assert!(!searches.merge_pending_measurement(&other));
+            let mut other = m.clone();
+            other["client_application_result"] = serde_json::json!("verified");
+            assert!(!searches.merge_pending_measurement(&other));
+            assert!(searches.merge_pending_measurement(&m));
+        }
+        let event = worker.try_diagnostic_report().unwrap();
+        assert_eq!(event["outcome"], "application-refused");
+        assert_eq!(event["measurement_result"], event["outcome"]);
+        assert_eq!(event["direct_http"]["status"], 404);
+        assert_eq!(event["direct_http"]["complete"], true);
+        assert_eq!(event["direct_http"]["application_verified"], false);
+        assert!(event["client_application_result"].is_null());
+        assert!(worker.try_diagnostic_report().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn discovery_diagnostic_report_id_and_trigger_match_d2o() {
         let target = DiscoveryTarget {
             tcp_profile: 0,
@@ -67056,6 +67309,7 @@ mod tests {
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
 budget_mark: 0,
 group_block_proven: false,
@@ -67107,6 +67361,7 @@ group_block_proven: false,
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -67132,6 +67387,57 @@ group_block_proven: false,
             ..clear
         };
         assert!(!super::r2o_discovery_volume_recovery_eligible(&expired));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_http_classification_distinguishes_complete_errors_and_partial_rx() {
+        use super::HttpDisposition::*;
+        use r2o_controller::fetch::{R2oFetchHttpOutcome as Http, R2oFetchVolumeRxResult};
+        for (status, complete, kind, challenge, expected) in [
+            (400, true, Http::Neutral, false, ApplicationRefused),
+            (404, true, Http::Neutral, false, ApplicationRefused),
+            (403, true, Http::Neutral, false, ApplicationRefused),
+            (404, false, Http::Neutral, false, Incomplete),
+            (200, true, Http::Blocked, false, FilterEvidence),
+            (451, true, Http::LegalDenial, false, FilterEvidence),
+            (403, true, Http::Neutral, true, Challenge),
+            (302, true, Http::Neutral, false, ProtocolOnly),
+        ] {
+            let mut first = r2o_test_fetch_result();
+            first.status = status;
+            first.complete = complete;
+            first.http_outcome = kind;
+            first.cloudflare_challenge = challenge;
+            first.application_verified = false;
+            let mut outcome = super::r2o_own_first_exhausted_outcome(DiscoveryTarget {
+                tcp_profile: 0,
+                host: "http-result.example".into(),
+                endpoint: "192.0.2.12:443".into(),
+                family: 4,
+                shape: SHAPE_MODERN,
+            });
+            outcome.direct_clear = true;
+            super::r2o_discovery_settle_direct_http(
+                &mut outcome,
+                Some(&R2oFetchVolumeRxResult {
+                    first: Some(first),
+                    ..Default::default()
+                }),
+            );
+            assert!(!outcome.direct_clear && outcome.plan_text.is_none());
+            assert_eq!(outcome.direct_http.unwrap().kind, expected);
+            assert!(!outcome.detail.contains("полный HTTP-ответ не подтверждён"));
+            assert!(outcome.detail.contains(&status.to_string()));
+            assert_eq!(
+                outcome.retry_after,
+                Some(match expected {
+                    Incomplete => super::R2O_DISCOVERY_INCOMPLETE_RETRY,
+                    Challenge => super::R2O_DISCOVERY_CHALLENGE_RETRY,
+                    _ => super::R2O_DISCOVERY_PARTIAL_FINISH_RETRY,
+                })
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -67269,6 +67575,7 @@ group_block_proven: false,
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: true,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -67619,6 +67926,7 @@ group_block_proven: false,
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: true,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -73079,6 +73387,7 @@ group_block_proven: false,
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -73157,6 +73466,7 @@ group_block_proven: false,
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -73199,6 +73509,7 @@ group_block_proven: false,
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -73264,6 +73575,7 @@ group_block_proven: false,
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -73686,6 +73998,7 @@ group_block_proven: false,
                         address_recheck_acknowledged: false,
                         address_recheck_probes: 0,
                         direct_clear: false,
+                        direct_http: None,
                         volume_recovery: false,
                         budget_mark: 0,
                         group_block_proven: false,
@@ -73806,6 +74119,7 @@ group_block_proven: false,
                     address_recheck_acknowledged: false,
                     address_recheck_probes: 0,
                     direct_clear: false,
+                    direct_http: None,
                     volume_recovery: true,
                     budget_mark: 0,
                     group_block_proven: false,
@@ -74031,6 +74345,7 @@ group_block_proven: false,
                 address_recheck_acknowledged: false,
                 address_recheck_probes: 0,
                 direct_clear: false,
+                direct_http: None,
                 volume_recovery: false,
                 budget_mark: 0,
                 group_block_proven: false,
@@ -74085,6 +74400,7 @@ group_block_proven: false,
                 address_recheck_acknowledged: false,
                 address_recheck_probes: 0,
                 direct_clear: false,
+                direct_http: None,
                 volume_recovery: false,
                 budget_mark: 0,
                 group_block_proven: false,
@@ -74828,6 +75144,7 @@ group_block_proven: false,
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -75147,6 +75464,7 @@ group_block_proven: false,
                             address_recheck_acknowledged: false,
                             address_recheck_probes: 0,
                             direct_clear: false,
+                            direct_http: None,
                             volume_recovery: false,
                             budget_mark: 0,
                             group_block_proven: false,
@@ -75654,6 +75972,7 @@ group_block_proven: false,
                     address_recheck_acknowledged: false,
                     address_recheck_probes: 0,
                     direct_clear: false,
+                    direct_http: None,
                     volume_recovery: false,
                     budget_mark: 0,
                     group_block_proven: false,
@@ -75723,6 +76042,7 @@ group_block_proven: false,
                     address_recheck_acknowledged: false,
                     address_recheck_probes: 0,
                     direct_clear: false,
+                    direct_http: None,
                     volume_recovery: false,
                     budget_mark: 0,
                     group_block_proven: false,
@@ -75791,6 +76111,7 @@ group_block_proven: false,
                     address_recheck_acknowledged: false,
                     address_recheck_probes: 0,
                     direct_clear: false,
+                    direct_http: None,
                     volume_recovery: false,
                     budget_mark: 0,
                     group_block_proven: false,
@@ -75853,6 +76174,7 @@ group_block_proven: false,
                     address_recheck_acknowledged: false,
                     address_recheck_probes: 0,
                     direct_clear: false,
+                    direct_http: None,
                     volume_recovery: false,
                     budget_mark: 0,
                     group_block_proven: false,
@@ -75912,6 +76234,7 @@ group_block_proven: false,
                     address_recheck_acknowledged: false,
                     address_recheck_probes: 0,
                     direct_clear: false,
+                    direct_http: None,
                     volume_recovery: false,
                     budget_mark: 0,
                     group_block_proven: false,
@@ -76096,6 +76419,7 @@ group_block_proven: false,
                     address_recheck_acknowledged: false,
                     address_recheck_probes: 0,
                     direct_clear: false,
+                    direct_http: None,
                     volume_recovery: false,
                     budget_mark: 0,
                     group_block_proven: false,
@@ -76221,6 +76545,7 @@ group_block_proven: false,
                     address_recheck_acknowledged: false,
                     address_recheck_probes: 0,
                     direct_clear: false,
+                    direct_http: None,
                     volume_recovery: false,
                     budget_mark: 0,
                     group_block_proven: false,
@@ -76302,6 +76627,7 @@ group_block_proven: false,
                     address_recheck_acknowledged: false,
                     address_recheck_probes: 0,
                     direct_clear: false,
+                    direct_http: None,
                     volume_recovery: false,
                     budget_mark: 0,
                     group_block_proven: false,
@@ -76359,6 +76685,7 @@ group_block_proven: false,
                     address_recheck_acknowledged: false,
                     address_recheck_probes: 0,
                     direct_clear: false,
+                    direct_http: None,
                     volume_recovery: false,
                     budget_mark: 0,
                     group_block_proven: false,
@@ -76422,6 +76749,7 @@ group_block_proven: false,
                     address_recheck_acknowledged: false,
                     address_recheck_probes: 0,
                     direct_clear: false,
+                    direct_http: None,
                     volume_recovery: false,
                     budget_mark: 0,
                     group_block_proven: false,
@@ -76491,6 +76819,7 @@ group_block_proven: false,
                     address_recheck_acknowledged: false,
                     address_recheck_probes: 0,
                     direct_clear: false,
+                    direct_http: None,
                     volume_recovery: false,
                     budget_mark: 0,
                     group_block_proven: false,
@@ -76622,6 +76951,7 @@ group_block_proven: false,
                     address_recheck_acknowledged: false,
                     address_recheck_probes: 0,
                     direct_clear: false,
+                    direct_http: None,
                     volume_recovery: false,
                     budget_mark: 0,
                     group_block_proven: false,
@@ -76741,6 +77071,7 @@ group_block_proven: false,
                     address_recheck_acknowledged: false,
                     address_recheck_probes: 0,
                     direct_clear: false,
+                    direct_http: None,
                     volume_recovery: false,
                     budget_mark: 0,
                     group_block_proven: false,
@@ -76832,6 +77163,7 @@ group_block_proven: false,
                     address_recheck_acknowledged: false,
                     address_recheck_probes: 0,
                     direct_clear: false,
+                    direct_http: None,
                     volume_recovery: false,
                     budget_mark: 0,
                     group_block_proven: false,
@@ -76994,6 +77326,7 @@ group_block_proven: false,
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -77047,6 +77380,7 @@ group_block_proven: false,
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -77261,6 +77595,7 @@ group_block_proven: false,
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -77319,6 +77654,7 @@ group_block_proven: false,
                 address_recheck_acknowledged: false,
                 address_recheck_probes: 0,
                 direct_clear: true,
+                direct_http: None,
                 volume_recovery: false,
                 budget_mark: 0,
                 group_block_proven: false,
@@ -77377,6 +77713,7 @@ group_block_proven: false,
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: false,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -77567,6 +77904,7 @@ group_block_proven: false,
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: true,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -77665,6 +78003,7 @@ group_block_proven: false,
             address_recheck_acknowledged: false,
             address_recheck_probes: 0,
             direct_clear: true,
+            direct_http: None,
             volume_recovery: false,
             budget_mark: 0,
             group_block_proven: false,
@@ -78323,6 +78662,7 @@ group_block_proven: false,
                 address_recheck_acknowledged: false,
                 address_recheck_probes: 0,
                 direct_clear: false,
+                direct_http: None,
                 volume_recovery: false,
                 budget_mark: 0,
                 group_block_proven: false,
@@ -78387,10 +78727,10 @@ group_block_proven: false,
                 "",
             );
             let saved = Some((confirmation.plan_id.as_str(), confirmation.partial));
-            worker.record_panel_search_result(&target, saved, "", false);
+            worker.record_panel_search_result(&target, saved, "", false, None);
             let old_ready = Instant::now();
             assert_eq!(worker.r2o_live_searches(old_ready)[0]["outcome"], "saved");
-            worker.record_panel_search_result(&target, saved, "", true);
+            worker.record_panel_search_result(&target, saved, "", true, None);
 
             let mut sequence = 0;
             let mut areas = Vec::new();

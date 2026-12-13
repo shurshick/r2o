@@ -410,6 +410,7 @@ fn tcp_order_nfq_lifecycle() {
         address_recheck_acknowledged: false,
         address_recheck_probes: 0,
         direct_clear: false,
+        direct_http: None,
         volume_recovery: false,
         budget_mark: 0,
         group_block_proven: false,

@@ -1366,6 +1366,8 @@ esac
     ],
     memory_details: [{ name: "r2o-controller", latest: { pid: 7, smaps_rollup_status: "unsupported" } }],
     events: [
+      { id: 3, at: now, target: "declined.example", outcome: "application-refused",
+        direct_http: { status: 404, complete: true, application_verified: false, result: "application-refused" } },
       { id: 2, at: now, target: "v.example", outcome: "inconclusive", reason: "истёк срок пробы", elapsed_ms: 2200 },
       { id: 1, at: now - 1, target: "ok.example", outcome: "plan-found" }
     ]
@@ -1373,6 +1375,7 @@ esac
   fs.writeFileSync(path.join(diagDir, "report.json"), JSON.stringify(diag), {mode: 0o600});
   await waitFor(() => evaluate("document.querySelector('#diagnostic-state').dataset.phase === 'ready'"), "первый отчёт появляется после короткого опроса");
   assert.equal(await evaluate("document.querySelector('#diagnostic-data').hidden"), false, "появились данные");
+  assert.match(await evaluate("document.querySelector('#diagnostic-event-list').textContent"), /HTTP 404 · Сервер отклонил запрос/);
   assert.doesNotMatch(await evaluate("document.querySelector('#diagnostic-workers-trend').textContent"), /undefined/);
   assert.equal(await evaluate("document.querySelector('.diag-process-panel .table-scroll').tabIndex"), 0);
   assert.equal(await evaluate("document.querySelector('#diagnostic-memory-chart').getBoundingClientRect().height > 0"), true, "график виден после первого отчёта");

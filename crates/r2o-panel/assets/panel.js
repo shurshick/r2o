@@ -3472,7 +3472,17 @@
     return parseTime(search.completed_at);
   }
 
+  function httpResult(search) {
+    var http = search.direct_http;
+    if (!http || !http.status) return "";
+    var label = { "application-refused": "Запрос отклонён", "protocol-response": "Ответ протокола",
+      "http-incomplete": "Неполный ответ", "filter-evidence": "Признаки фильтрации",
+      "http-challenge": "Проверка доступа" }[http.result];
+    return label ? "HTTP " + http.status + " · " + label : "";
+  }
+
   function searchNoBypass(search) {
+    if (search.direct_http) return false;
     var text = [search.application, search.last_result, search.phase,
       search.question, search.reason, search.details, search.detail, search.note]
       .map(str).join(" ");
@@ -3591,7 +3601,7 @@
       var opened = state.open === key;
       var track = trackFor(s.phase);
       var statusText = group === "queue" ? "Ждёт слота" : group === "done" ?
-        (searchNoBypass(s) ? "Напрямую" : s.outcome === "closed" ? "Не подтверждено" : s.outcome === "partial" ? "Частично" :
+        (httpResult(s) ? "HTTP " + s.direct_http.status : searchNoBypass(s) ? "Напрямую" : s.outcome === "closed" ? "Не подтверждено" : s.outcome === "partial" ? "Частично" :
           s.outcome === "saved" ? "Сохранено" : "Завершено") :
         (track ? track.steps[track.at].label : searchText(s.phase) || "В работе");
       if (opened && state.archived) statusText = "Из прошлого снимка";
@@ -3605,7 +3615,7 @@
       row.__resultAt = group === "done" && !opened ? searchResultTime(s) : null;
       row.__shortResult = searchNoBypass(s);
       liveClock(row, now);
-      row.dataset.state = group === "done" && ["closed","partial"].includes(s.outcome) ? "warn" : group;
+      row.dataset.state = group === "done" && (s.direct_http || ["closed","partial"].includes(s.outcome)) ? "warn" : group;
       row.firstChild.title = host + " · " + address + " · " + searchText(s.phase);
       row.firstChild.setAttribute("aria-expanded", String(opened));
       row.__track.style.setProperty("--step", String(group === "done" ? 1 : group === "queue" || !track ? 0 : (track.at + 1) / track.steps.length));
@@ -4444,10 +4454,10 @@
        план не мог проявиться, если соединение вообще не установилось. */
     var unreachable = failedResult && /i\/o timeout|timed out|истёк срок соединения|не удалось подключить|не установили TCP/i.test(
       str(s.last_result) + " " + str(s.application));
-    var phaseText = noBypass ? "Обход не требуется" : savedResult ? (verifiedLevel === 3 ? "Соединение подтверждено" : "План сохранён") :
+    var phaseText = httpResult(s) || (noBypass ? "Обход не требуется" : savedResult ? (verifiedLevel === 3 ? "Соединение подтверждено" : "План сохранён") :
       partialResult ? "Проверено частично" : failedResult ? (unreachable ? "Узел не отвечает" : "Обход не подтверждён") :
       phase === "проверяем рецепт синтеза" ? "Проверяем план по сохранённым параметрам" :
-      phase === "проверяем выведенный план" ? "Проверяем план" : phase.charAt(0).toUpperCase() + phase.slice(1);
+      phase === "проверяем выведенный план" ? "Проверяем план" : phase.charAt(0).toUpperCase() + phase.slice(1));
     if (p.phase.textContent !== phaseText) {
       if (p.phase.textContent && Motion.on()) {
         if (p.phaseMotion) p.phaseMotion.kill();
@@ -4472,7 +4482,7 @@
       ["Применение", exactApplied ? "Применён для проверки" :
         s.probe_applied === false && (s.completed_at || candidate || application) ? "Не подтверждено" : ""],
       ["Прямое подключение", unreachable ? "не установилось" : ""],
-      ["Результат проверки", reportedResult || checked[verifiedLevel]],
+      ["Результат проверки", httpResult(s) || reportedResult || checked[verifiedLevel]],
       ["Состояние пробы", application === reportedResult ? "" : application],
       ["Подробности зонда", reportedResult || lastResult === application ? "" : lastResult]
     ].filter(function (fact) { return !!fact[1]; });
@@ -4537,7 +4547,7 @@
     li.setAttribute("data-stage", stageKey);
     li.setAttribute("data-voice", String(!!tr && tr.voice));
     var done = savedResult || (!s.outcome && phase === TRACK[TRACK.length - 1].phases[0]);
-    var state = noBypass ? "clear" : done ? "saved" : partialResult ? "partial" : failedResult ? "failed" : stageKey === "0" ? "queued" : "running";
+    var state = httpResult(s) ? "partial" : noBypass ? "clear" : done ? "saved" : partialResult ? "partial" : failedResult ? "failed" : stageKey === "0" ? "queued" : "running";
     updateSearchMark(doc, li, p, tr, state);
     li.setAttribute("data-done", String(done));
     if (p.trackNote) {
@@ -5327,7 +5337,7 @@
           li.appendChild(tag(doc, shapeLabel(s.shape, s.transport)));
           var result = searchText(s.last_result) || searchText(s.application) || str(s.phase) || "результат не записан";
           var outcome = str(s.outcome);
-          var label = outcome === "saved" ? "план сохранён" : outcome === "partial" ? "частичный обход" : outcome === "closed" ? "без сохранения" : result;
+          var label = httpResult(s) || (outcome === "saved" ? "план сохранён" : outcome === "partial" ? "частичный обход" : outcome === "closed" ? "без сохранения" : result);
           li.appendChild(el(doc, "span", "", label));
           var at = parseTime(s.completed_at);
           var time = el(doc, "span", "r-time", at ? ago(self.serverNow() - at) : "");

@@ -616,13 +616,16 @@
   var outcomeLabels = {
     "plan-found": "Найден план", "direct-clear": "Прямая проба прошла",
     "measurement-completed": "Замер завершён",
+    "application-refused": "Сервер отклонил запрос", "http-incomplete": "Неполный HTTP-ответ",
+    "protocol-response": "Ответ протокола", "filter-evidence": "Признаки фильтрации",
+    "http-challenge": "Проверка доступа",
     "stun-confirmed": "Получен STUN-ответ", "discovery-confirmed": "Получен ответ голосовой пробы",
     "failed": "Поиск завершился ошибкой", "inconclusive": "Исход не подтверждён",
     "unknown": "Исход неизвестен", "local-abort": "Поиск прерван",
     "queue-full": "Очередь заполнена", "queue-expired": "Истекло ожидание в очереди"
   };
   function unconfirmedEvent(event) {
-    return event.terminal !== false && ["failed", "inconclusive", "unknown", "local-abort", "queue-full", "queue-expired"].includes(event.outcome);
+    return event.terminal !== false && ["failed", "inconclusive", "http-incomplete", "filter-evidence", "unknown", "local-abort", "queue-full", "queue-expired"].includes(event.outcome);
   }
   function renderEvents(doc, events) {
     var target = doc.getElementById("diagnostic-event-list"), empty = doc.getElementById("diagnostic-event-empty");
@@ -657,7 +660,9 @@
       li.dataset.unconfirmed = String(unconfirmedEvent(event));
       outcome.className = "diag-outcome";
       label.textContent = event.target || "Цель не указана";
-      outcome.textContent = outcomeLabels[event.outcome] || event.outcome || "Без исхода";
+      var http = event.direct_http;
+      outcome.textContent = (http && http.status ? "HTTP " + http.status + " · " : "") +
+        (outcomeLabels[event.outcome] || event.outcome || "Без исхода");
       time.textContent = timeLabel(event.at);
       if (number(event.at) !== null) time.dateTime = new Date(event.at * 1000).toISOString();
       var meta = doc.createElement("small");

@@ -724,6 +724,24 @@ struct VoiceAdmissionSample {
     reason: VoiceAdmissionRejection,
 }
 
+const EVENT_BYTES: usize = 80 * 1024;
+const EVENT_LIMIT: usize = 16 * 1024;
+
+#[derive(serde::Serialize)]
+#[serde(transparent)]
+struct StoredEvent {
+    raw: Box<RawValue>,
+    #[serde(skip)]
+    terminal: bool,
+}
+
+impl std::ops::Deref for StoredEvent {
+    type Target = RawValue;
+    fn deref(&self) -> &RawValue {
+        &self.raw
+    }
+}
+
 pub struct Recorder {
     dir: PathBuf,
     run_dir: PathBuf,
@@ -743,7 +761,7 @@ pub struct Recorder {
     sampled: Option<Instant>,
     event_total: u64,
     sample_total: u64,
-    events: VecDeque<Box<RawValue>>,
+    events: VecDeque<StoredEvent>,
     event_bytes: usize,
     oversized_events: u64,
     voice_rejection_total: u64,
@@ -944,8 +962,7 @@ impl Recorder {
                 .unwrap_or_default();
             object.insert(key.into(), json!(bounded_event_text(value, limit)));
         }
-        const EVENT_LIMIT: usize = 16 * 1024;
-        const EVENT_BYTES: usize = 80 * 1024;
+        let terminal = object.get("terminal").and_then(Value::as_bool) != Some(false);
         let Ok(event) = serde_json::value::to_raw_value(&event) else {
             self.oversized_events = self.oversized_events.saturating_add(1);
             return;
@@ -955,13 +972,40 @@ impl Recorder {
             self.oversized_events = self.oversized_events.saturating_add(1);
             return;
         }
-        while self.events.len() >= EVENT_CAPACITY || self.event_bytes + length > EVENT_BYTES {
-            let Some(old) = self.events.pop_front() else {
-                break;
-            };
-            self.event_bytes = self.event_bytes.saturating_sub(old.get().len());
+        // Preserve terminal evidence on both limits. A large intermediate
+        // measurement must never evict a terminal or flush the whole queue.
+        if !terminal
+            && (self.events.len() >= EVENT_CAPACITY || self.event_bytes + length > EVENT_BYTES)
+        {
+            let mut freed = 0;
+            let mut found = false;
+            for old in self.events.iter().filter(|old| !old.terminal) {
+                freed += old.get().len();
+                if self.event_bytes - freed + length <= EVENT_BYTES {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return;
+            }
         }
-        self.events.push_back(event);
+        while self.events.len() >= EVENT_CAPACITY || self.event_bytes + length > EVENT_BYTES {
+            let idx = self
+                .events
+                .iter()
+                .position(|old| !old.terminal)
+                .unwrap_or(0);
+            let old = self
+                .events
+                .remove(idx)
+                .expect("non-empty bounded event ring");
+            self.event_bytes -= old.get().len();
+        }
+        self.events.push_back(StoredEvent {
+            raw: event,
+            terminal,
+        });
         self.event_bytes += length;
     }
 
@@ -1637,6 +1681,7 @@ impl Recorder {
         json!({
             "started_at":self.collection_started_at,"active_ms":self.collection_active_ms,
             "recorder_elapsed_ms":recorder_elapsed_ms,"events_seen":self.event_total,
+            "event_bytes": self.event_bytes, "event_byte_capacity": EVENT_BYTES,
             "oversized_events_dropped":self.oversized_events,"event_clock":"recorder_elapsed_ms",
         })
     }
@@ -2440,6 +2485,35 @@ mod tests {
         assert_eq!(recorder.anomaly_total, 11);
         assert_eq!(recorder.anomalies.len(), 8);
         assert_eq!(recorder.anomalies.back().unwrap()["error_code"], json!(10));
+    }
+
+    #[test]
+    fn terminal_events_survive_count_and_byte_pressure() {
+        for size in [4, 2800] {
+            let mut r = Recorder::new(std::env::temp_dir(), std::env::temp_dir());
+            r.enabled = true;
+            r.record(json!({"terminal":true,"outcome":"application-refused","id":9}));
+            for id in 10..120 {
+                r.record(json!({"terminal":false,"id":id,"data":"a".repeat(size)}));
+                assert!(r.event_bytes <= super::EVENT_BYTES && r.events.len() <= EVENT_CAPACITY);
+            }
+            let rows = serde_json::to_value(&r.events).unwrap();
+            assert_eq!(rows[0]["id"], 9);
+            assert_eq!(rows[r.events.len() - 1]["id"], 119);
+            assert_eq!(r.events.len() == EVENT_CAPACITY, size == 4);
+            for _ in 0..EVENT_CAPACITY {
+                r.record(json!({"terminal":true,"outcome":"plan-found"}));
+            }
+            let before = r.event_bytes;
+            r.record(json!({"terminal":false,"data":"x".repeat(9000)}));
+            assert_eq!(r.event_bytes, before);
+            assert_eq!(r.events.len(), EVENT_CAPACITY);
+            assert!(r.events.iter().all(|v| v.terminal));
+            assert_eq!(
+                r.event_bytes,
+                r.events.iter().map(|v| v.get().len()).sum::<usize>()
+            );
+        }
     }
 
     #[test]

@@ -83,7 +83,7 @@ struct ReportView<'a> {
     #[serde(flatten)]
     current: &'a Value,
     anomalies: &'a std::collections::VecDeque<Value>,
-    events: &'a std::collections::VecDeque<Box<serde_json::value::RawValue>>,
+    events: &'a std::collections::VecDeque<super::StoredEvent>,
     limit_transitions: &'a std::collections::VecDeque<Value>,
     samples: &'a std::collections::VecDeque<Box<serde_json::value::RawValue>>,
     memory_history: History<'a>,
