@@ -170,6 +170,7 @@ mod tests {
     fn serve(
         cert: rcgen::Certificate,
         require_alternate_name: bool,
+        stalled: Option<std::sync::mpsc::Sender<()>>,
     ) -> (SocketAddr, std::thread::JoinHandle<io::Result<()>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -210,8 +211,14 @@ mod tests {
                             Some(ServerName::Cloudflare.as_str())
                         );
                     }
-                    let mut connection =
-                        h2::server::handshake(tls).await.map_err(io::Error::other)?;
+                    let mut builder = h2::server::Builder::new();
+                    if stalled.is_some() {
+                        builder.initial_window_size(1);
+                    }
+                    let mut connection = builder
+                        .handshake::<_, Bytes>(tls)
+                        .await
+                        .map_err(io::Error::other)?;
                     let (request, mut respond) = connection
                         .accept()
                         .await
@@ -232,6 +239,14 @@ mod tests {
                         let _ = connection.accept().await;
                     });
                     let bytes = receive.data().await.unwrap().unwrap();
+                    if let Some(started) = stalled {
+                        assert_eq!(bytes.len(), 1);
+                        started.send(()).unwrap();
+                        // Не возвращаем окно. Закрыть соединение должен клиент.
+                        let _ = receive.data().await;
+                        driver.abort();
+                        return Ok(());
+                    }
                     let mut capsule = bytes.clone();
                     let mut packet = [0; MAX_H2_PACKET];
                     let mut decoder = capsule::Decoder::<MAX_H2_PACKET>::new();
@@ -253,11 +268,36 @@ mod tests {
         (target, thread)
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_is_bounded_with_exhausted_h2_window() {
+        let cert = rcgen::generate_simple_self_signed(vec!["fixture.local".into()]).unwrap();
+        let account = Account::fixture(cert.get_key_pair().public_key_der());
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (target, server) = serve(cert, false, Some(started));
+        let mut tunnel = Tunnel::open(&account, target, Protocol::H2, None).unwrap();
+        tunnel
+            .handshake(Instant::now() + Duration::from_secs(3))
+            .unwrap();
+        tunnel.enable_readiness().unwrap();
+        let mut packet = [0u8; MAX_H2_PACKET];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&(MAX_H2_PACKET as u16).to_be_bytes());
+        tunnel.write(&packet).unwrap();
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        let since = Instant::now();
+        drop(tunnel);
+        let elapsed = since.elapsed();
+        eprintln!("MASQUE H2 stop {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(1), "stop took {elapsed:?}");
+        server.join().unwrap().unwrap();
+    }
+
     #[test]
     fn native_h2_connect_ip_roundtrip_and_pinning() {
         let cert = rcgen::generate_simple_self_signed(vec!["fixture.local".into()]).unwrap();
         let account = Account::fixture(cert.get_key_pair().public_key_der());
-        let (target, server) = serve(cert, true);
+        let (target, server) = serve(cert, true, None);
         let mut tunnel = Tunnel::open(&account, target, Protocol::H2, None).unwrap();
         tunnel
             .handshake(Instant::now() + Duration::from_secs(3))
@@ -291,7 +331,7 @@ mod tests {
         server.join().unwrap().unwrap();
 
         let wrong_cert = rcgen::generate_simple_self_signed(vec!["fixture.local".into()]).unwrap();
-        let (target, server) = serve(wrong_cert, false);
+        let (target, server) = serve(wrong_cert, false, None);
         let result = Tunnel::open(&account, target, Protocol::H2, None)
             .unwrap()
             .handshake(Instant::now() + Duration::from_secs(3));

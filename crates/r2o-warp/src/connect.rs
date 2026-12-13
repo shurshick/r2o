@@ -752,6 +752,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_dns_survives_repeated_refresh_deadlines() {
+        let path = std::env::temp_dir().join(format!("r2o-selection-empty-{}", std::process::id()));
+        let mut selection = Selection::new(
+            Routing {
+                domains: vec!["192.0.2.1".into()],
+                ..Default::default()
+            },
+            LiveGames::new(&path).unwrap(),
+        );
+        let (sender, receiver) = mpsc::sync_channel(1);
+        selection.pending = Some(receiver);
+        for _ in 0..32 {
+            selection.next_lookup = Instant::now();
+            assert!(!selection.poll().unwrap());
+        }
+        let answer = vec![IpAddr::from([192, 0, 2, 2])];
+        sender.send(answer.clone()).unwrap();
+        assert!(selection.poll().unwrap());
+        assert_eq!(selection.addresses, answer);
+        assert!(selection.pending.is_none());
+    }
+
+    #[test]
     fn automatic_direct_sweep_reaches_later_endpoints_before_repeating() {
         let ranked = (1..=5)
             .map(|host| Candidate {

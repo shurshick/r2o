@@ -228,6 +228,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_dns_survives_repeated_refresh_deadlines() {
+        let path = std::env::temp_dir().join(format!("r2o-games-empty-{}", std::process::id()));
+        let mut games = LiveGames::new(&path).unwrap();
+        games.plan.targets.push(crate::games::Targets {
+            domains: vec!["192.0.2.1".into()],
+            ..Default::default()
+        });
+        games.observed.push(Default::default());
+        let (sender, receiver) = mpsc::sync_channel(1);
+        games.lookup = Some((games.generation, receiver));
+        for _ in 0..32 {
+            games.next_lookup = Instant::now();
+            games.poll(&path).unwrap();
+        }
+        let answer = vec![BTreeSet::from([IpAddr::from([192, 0, 2, 2])])];
+        sender.send(answer.clone()).unwrap();
+        games.next_lookup = Instant::now() + DNS_INTERVAL;
+        games.poll(&path).unwrap();
+        assert_eq!(games.resolved, answer);
+        assert!(games.lookup.is_none());
+    }
+
+    #[test]
     fn wildcard_matches_only_subdomains_with_label_boundary() {
         assert!(matches_domain("*.example.com", "eu.match.example.com"));
         assert!(!matches_domain("*.example.com", "badexample.com"));
