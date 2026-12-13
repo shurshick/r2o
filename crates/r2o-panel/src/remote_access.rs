@@ -265,8 +265,8 @@ fn restrict(
         }
     }
 
-    // Decide whether management is local before granting any authenticated
-    // request permission to use a different Host (NAT or a TLS terminator).
+    // Decide whether management is local before accepting a different Host
+    // (NAT or a TLS terminator), regardless of the login setting.
     if setup
         && (proxied
             || !config.control_enabled
@@ -286,27 +286,27 @@ fn restrict(
             if setup || !warp::panel_host(config, request, Some(stream)) || !private_ip(local) {
                 return Some(denied());
             }
-            let Some(password) = remote_key(access.as_ref(), ip) else {
+            let Some(value) = vpn_access(access.as_ref(), ip) else {
                 return Some(denied());
             };
             request.remote = true;
-            return require_login(config, request, &password, peer);
+            return check_access(config, request, value, peer);
         }
     }
-    // A proxy can be a LAN peer, even with no forwarding headers. Require
-    // the key on every connection in this mode, including local management.
+    // A proxy can be a LAN peer even with no forwarding headers. Apply
+    // the selected login policy to every connection, including LAN.
     if any {
         if !host.is_some_and(valid_authority)
             || (proxy_header && request.unique_header("X-Forwarded-Proto") != Some("https"))
         {
             return Some(denied());
         }
-        let Some(password) = access.as_ref().and_then(key_from_record) else {
+        let Some(value) = access.as_ref() else {
             return Some(denied());
         };
         request.https_proxy = proxied;
         request.remote = true;
-        let reply = require_login(config, request, &password, peer);
+        let reply = check_access(config, request, value, peer);
         if reply.is_some() || !setup {
             return reply;
         }
@@ -327,6 +327,30 @@ fn denied() -> Response {
     error(403, "Доступ к панели из этой сети закрыт")
 }
 
+fn check_access(
+    config: &Config,
+    request: &Request<'_>,
+    value: &Value,
+    peer: Option<IpAddr>,
+) -> Option<Response> {
+    // Missing or damaged key material must never enable anonymous access.
+    match value.get("without_key") {
+        Some(Value::Bool(true)) if value.as_object().is_some_and(|v| v.len() == 2) => {
+            check_origin(request)
+        }
+        None => match key_from_record(value) {
+            Some(password) => require_login(config, request, &password, peer),
+            None => Some(denied()),
+        },
+        _ => Some(denied()),
+    }
+}
+
+fn check_origin(request: &Request<'_>) -> Option<Response> {
+    (request.method != "GET" && !same_origin(request))
+        .then(|| error(403, "Управление разрешено только с этой панели"))
+}
+
 fn require_login(
     config: &Config,
     request: &Request<'_>,
@@ -339,10 +363,7 @@ fn require_login(
         return Some(login(config, request, password, peer));
     }
     if authenticated(config, request, password, peer) {
-        if request.method != "GET" && !same_origin(request) {
-            return Some(error(403, "Управление разрешено только с этой панели"));
-        }
-        return None;
+        return check_origin(request);
     }
     Some(match (request.method, request.path) {
         ("GET", "/") => private(static_asset(
@@ -449,9 +470,9 @@ fn same_lan(config: &Config, ip: IpAddr, local: IpAddr, access: Option<&Value>) 
     {
         return true;
     }
-    // A configured client always needs its key, even within the LAN prefix.
+    // A VPN client never gains local management rights, even without a key.
     if lan_mask(local, ip).is_some_and(|mask| (bits(local) ^ bits(ip)) & mask == 0)
-        && remote_key(access, ip).is_none()
+        && vpn_access(access, ip).is_none()
     {
         sessions.lan = Some((local, ip, now + Duration::from_secs(5)));
         return true;
@@ -492,12 +513,11 @@ fn access_path(config: &Config) -> PathBuf {
     config.manager_root.join("state/panel-access.json")
 }
 
-fn remote_key(access: Option<&Value>, ip: IpAddr) -> Option<Password> {
+fn vpn_access(access: Option<&Value>, ip: IpAddr) -> Option<&Value> {
     let value = access?;
-    if !allowed(value["networks"].as_str()?)?.contains(ip) {
-        return None;
-    }
-    key_from_record(value)
+    allowed(value["networks"].as_str()?)?
+        .contains(ip)
+        .then_some(value)
 }
 
 fn key_from_record(value: &Value) -> Option<Password> {
@@ -597,7 +617,13 @@ fn settings(config: &Config, request: &Request<'_>, admin: Option<IpAddr>) -> Re
         return match record(&access_path(config)) {
             Ok(data) => private(json_response(
                 200,
-                &json!({"enabled":data.is_some(),"any_network":data.as_ref().is_some_and(|v|v["any_network"] == true),"networks":data.as_ref().and_then(|v|v["networks"].as_str()),"keenetic":config.keenetic}),
+                &json!({
+                    "enabled": data.is_some(),
+                    "any_network": data.as_ref().is_some_and(|v|v["any_network"] == true),
+                    "without_key": data.as_ref().is_some_and(|v|v["without_key"] == true),
+                    "networks": data.as_ref().and_then(|v|v["networks"].as_str()),
+                    "keenetic": config.keenetic,
+                }),
             )),
             Err(_) => error(500, "Не удалось прочитать параметры доступа"),
         };
@@ -605,7 +631,7 @@ fn settings(config: &Config, request: &Request<'_>, admin: Option<IpAddr>) -> Re
     if request.method != "POST" || !same_origin(request) {
         return denied();
     }
-    let Some(input) = json_input(request) else {
+    let Some(mut input) = json_input(request) else {
         return error(400, "Некорректные настройки доступа");
     };
     let mut sessions = config.remote_sessions.lock().expect("сеансы панели");
@@ -634,6 +660,11 @@ fn settings(config: &Config, request: &Request<'_>, admin: Option<IpAddr>) -> Re
     if legacy || input.get("accept_risk") != Some(&Value::Bool(true)) {
         return denied();
     }
+    let without_key = match input.remove("without_key") {
+        None => false,
+        Some(Value::Bool(flag)) => flag,
+        _ => return denied(),
+    };
     let any = match input.get("any_network") {
         Some(Value::Bool(true))
             if input.len() == 3
@@ -665,12 +696,20 @@ fn settings(config: &Config, request: &Request<'_>, admin: Option<IpAddr>) -> Re
         }
         json!({"networks":networks})
     };
-    let Ok(bytes) = random::<24>() else {
-        return error(500, "Не удалось создать ключ");
-    };
-    let key = hex::encode(bytes);
-    let digest = hex::encode(Sha256::digest(key.as_bytes()));
-    stored["digest"] = Value::String(digest);
+    let mut reply = json!({
+        "enabled": true, "any_network": any, "networks": stored["networks"],
+        "without_key": without_key,
+    });
+    if without_key {
+        stored["without_key"] = Value::Bool(true);
+    } else {
+        let Ok(bytes) = random::<24>() else {
+            return error(500, "Не удалось создать ключ");
+        };
+        let key = hex::encode(bytes);
+        stored["digest"] = Value::String(hex::encode(Sha256::digest(key.as_bytes())));
+        reply["key"] = Value::String(key);
+    }
     if r2o_write_config_atomically(
         &access_path(config),
         stored.to_string().as_bytes(),
@@ -682,10 +721,7 @@ fn settings(config: &Config, request: &Request<'_>, admin: Option<IpAddr>) -> Re
         return error(500, "Не удалось сохранить доступ");
     }
     *sessions = Sessions::default();
-    private(json_response(
-        200,
-        &json!({"enabled":true,"key":key,"any_network":any,"networks":stored["networks"]}),
-    ))
+    private(json_response(200, &reply))
 }
 
 pub(super) fn json_input(request: &Request<'_>) -> Option<Map<String, Value>> {
@@ -866,13 +902,15 @@ fn vpn_key_and_cookie_are_scoped_to_the_allowed_peer() {
     let peer = "10.2.0.1".parse().unwrap();
     let other = "10.2.0.2".parse().unwrap();
     let saved = || record(&access_path(&config)).unwrap();
-    assert!(remote_key(saved().as_ref(), peer).is_none());
+    assert!(vpn_access(saved().as_ref(), peer).is_none());
     let set=Request::parse(b"POST /api/panel/access HTTP/1.1\r\nHost: router\r\nOrigin: http://router\r\nContent-Type: application/json\r\n\r\n{\"networks\":\"10.2.0.0/24\\nfd42::1\",\"accept_risk\":true}").unwrap();
     assert_eq!(settings(&config, &set, Some(peer)).status, 400);
     let data: Value = serde_json::from_slice(&settings(&config, &set, None).body).unwrap();
-    let key = remote_key(saved().as_ref(), peer).unwrap();
-    assert!(remote_key(saved().as_ref(), "fd42::1".parse().unwrap()).is_some());
-    assert!(remote_key(saved().as_ref(), "10.2.1.1".parse().unwrap()).is_none());
+    let key = vpn_access(saved().as_ref(), peer)
+        .and_then(key_from_record)
+        .unwrap();
+    assert!(vpn_access(saved().as_ref(), "fd42::1".parse().unwrap()).is_some());
+    assert!(vpn_access(saved().as_ref(), "10.2.1.1".parse().unwrap()).is_none());
     let get = Request::parse(b"GET /api/status HTTP/1.1\r\nHost: router\r\n\r\n").unwrap();
     assert_eq!(
         require_login(&config, &get, &key, Some(peer))
@@ -905,4 +943,29 @@ fn vpn_key_and_cookie_are_scoped_to_the_allowed_peer() {
     assert_eq!(settings(&config, &disable, None).status, 200);
     assert!(!authenticated(&config, &req, &key, Some(peer)));
     std::fs::remove_dir_all(&config.manager_root).unwrap();
+}
+
+#[test]
+fn vpn_without_key_still_requires_an_allowed_client_and_same_origin() {
+    let config = Config::default();
+    let value = json!({"networks":"10.8.0.2\nfd42::/64","without_key":true});
+    for addr in ["10.8.0.3", "fd43::1"] {
+        assert!(vpn_access(Some(&value), addr.parse().unwrap()).is_none());
+    }
+    for addr in ["10.8.0.2", "fd42::4"] {
+        let peer = addr.parse().unwrap();
+        let scoped = vpn_access(Some(&value), peer).unwrap();
+        let get = Request::parse(b"GET /api/status HTTP/1.1\r\nHost: router\r\n\r\n").unwrap();
+        assert!(check_access(&config, &get, scoped, Some(peer)).is_none());
+        let post = Request::parse(
+            b"POST /api/control/start HTTP/1.1\r\nHost: router\r\nOrigin: http://other\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            check_access(&config, &post, scoped, Some(peer))
+                .unwrap()
+                .status,
+            403
+        );
+    }
 }

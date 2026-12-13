@@ -806,7 +806,7 @@
             <div>
               <h3 id="access-title">Удалённый доступ</h3>
               <label for="access-switch">Только разрешённые IP и подсети</label>
-              <p class="diag-history-note">Вход по ключу из доверенных сетей через SSTP, WireGuard, OpenVPN или другой защищённый канал.</p>
+              <p class="diag-history-note">Для доверенных сетей через SSTP, WireGuard, OpenVPN или другой защищённый канал.</p>
             </div>
             <input id="access-switch" class="tg-mode-switch" type="checkbox" role="switch" aria-haspopup="dialog" disabled>
             <p class="diag-history-note" id="access-state" role="status"></p>
@@ -816,7 +816,7 @@
             <div>
               <h3 id="external-title">Критически опасные настройки</h3>
               <label for="external-switch">Разрешить подключения из любых сетей</label>
-              <p class="diag-history-note">Для Cloudflare Tunnel, других обратных прокси и прямых подключений. Ключ R2O потребуется даже в локальной сети. Порты WAN останутся без изменений.</p>
+              <p class="diag-history-note">Для Cloudflare Tunnel, других обратных прокси и прямых подключений. Порты WAN останутся без изменений.</p>
             </div>
             <input id="external-switch" class="tg-mode-switch" type="checkbox" role="switch" aria-haspopup="dialog" aria-describedby="external-state" disabled>
             <p class="diag-history-note" id="external-state" role="status"></p>
@@ -879,8 +879,11 @@
 <dialog class="tg-worker-dialog sys-danger sys-critical" id="external-dialog" aria-labelledby="external-heading" aria-describedby="external-warning">
   <h2 id="external-heading">Разрешить вход из любых сетей?</h2>
   <form id="external-form" autocomplete="off">
-    <p id="external-warning" class="tg-worker-intro"><strong>ВНИМАНИЕ!</strong> Панель управления может стать доступной из интернета. Несанкционированный доступ может привести к изменению настроек и нарушению работы оборудования.</p>
-    <p class="tg-worker-intro">Сохраните новый ключ R2O. Он потребуется и дома. Используйте HTTPS или защищённый туннель. HTTP передаёт ключ открытым текстом.</p>
+    <p id="external-warning" class="tg-worker-intro"><strong>ВНИМАНИЕ!</strong> Панель может стать доступной из интернета. Изменение настроек может нарушить работу роутера. Используйте HTTPS или VPN.</p>
+    <label class="risk-check key-choice" for="external-without-key">
+      <input type="checkbox" id="external-without-key" autocomplete="off" aria-describedby="external-key-note">Разрешить вход без ключа R2O
+    </label>
+    <p class="tg-worker-intro key-note" id="external-key-note" role="status">Ключ потребуется и в локальной сети.</p>
     <label class="risk-check" for="external-risk"><input type="checkbox" id="external-risk" required>Я принимаю все риски и ответственность за безопасность подключения.</label>
     <label class="tg-worker-field" for="external-word">Введите слово ПОДТВЕРЖДАЮ
       <input id="external-word" type="text" required autocomplete="off" spellcheck="false" autocapitalize="characters" aria-describedby="external-error">
@@ -896,10 +899,14 @@
 <dialog class="tg-worker-dialog sys-danger" id="access-dialog" aria-labelledby="access-heading" aria-describedby="access-warning">
   <h2 id="access-heading">Разрешить удалённое управление?</h2>
   <form id="access-form">
-    <p id="access-warning" class="tg-worker-intro">Владелец ключа из разрешённой сети сможет менять настройки и запускать обновления. HTTP не шифрует ключ. Подключайтесь через защищённый туннель. Не публикуйте порт в интернете.</p>
+    <p id="access-warning" class="tg-worker-intro">Клиенты из списка смогут менять настройки и запускать обновления. HTTP не шифрует данные. Используйте защищённый туннель.</p>
     <label class="tg-worker-field" for="access-networks">IP или подсети клиентов VPN, по одному на строку
       <textarea id="access-networks" aria-describedby="access-error" rows="3" placeholder="10.8.0.2&#10;fd42:abcd::/64" spellcheck="false" maxlength="2048" required></textarea>
     </label>
+    <label class="risk-check key-choice" for="access-without-key">
+      <input type="checkbox" id="access-without-key" autocomplete="off" aria-describedby="access-key-note">Разрешить вход без ключа R2O
+    </label>
+    <p class="tg-worker-intro key-note" id="access-key-note" role="status">Для входа из указанных сетей потребуется ключ.</p>
     <label class="risk-check" for="access-risk"><input type="checkbox" id="access-risk" required>Я понимаю риски и принимаю ответственность за удалённый доступ к роутеру.</label>
     <p id="access-error" role="alert"></p>
     <div class="tg-worker-footer">

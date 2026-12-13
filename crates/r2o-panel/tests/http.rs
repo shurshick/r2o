@@ -2262,3 +2262,103 @@ fn remote_any_network_requires_explicit_consent_key_and_matching_origin() {
         assert_eq!(get(&config, "router.local", "/api/status", "").status, 403);
     }
 }
+
+#[test]
+fn remote_without_key_is_explicit_persistent_and_still_checks_origin() {
+    let temp = TempDir::new();
+    fs::create_dir(temp.file("state")).unwrap();
+    let panel = || {
+        let mut config = Config::default();
+        config.manager_root = temp.0.clone();
+        config.state_dir = temp.file("state");
+        config.panel_listen = "router.local".into();
+        config.control_enabled = true;
+        config
+    };
+    let config = panel();
+    let path = "/api/panel/access";
+    let file = temp.file("state/panel-access.json");
+    for invalid in [
+        json!({"any_network":true,"without_key":true,"accept_risk":true}),
+        json!({"any_network":true,"without_key":true,"confirm":"ПОДТВЕРЖДАЮ"}),
+        json!({"any_network":true,"without_key":"true","confirm":"ПОДТВЕРЖДАЮ","accept_risk":true}),
+        json!({"networks":"10.8.0.2","without_key":null,"accept_risk":true}),
+    ] {
+        assert_eq!(proxy_post(&config, path, &invalid.to_string()).status, 403);
+    }
+    assert!(!file.exists());
+    let enable =
+        json!({"any_network":true,"without_key":true,"accept_risk":true,"confirm":"ПОДТВЕРЖДАЮ"});
+    let response = proxy_post(&config, path, &enable.to_string());
+    assert_eq!(response.status, 200);
+    let status: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(status["without_key"], true);
+    assert!(status.get("key").is_none() && status.get("digest").is_none());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap(),
+        json!({"any_network":true,"without_key":true})
+    );
+
+    let config = panel();
+    let request = |target: &str, headers: &str| {
+        let raw = format!(
+            "{target} HTTP/1.1\r\nHost: panel.example.org\r\nX-Forwarded-Proto: https\r\n{headers}\r\n"
+        );
+        handle_request(&config, raw.as_bytes())
+    };
+    let home = request("GET /", "");
+    assert_eq!(home.status, 200);
+    assert!(!String::from_utf8_lossy(&home.body).contains("keendns-login-form"));
+    let status = request("GET /api/status", "CF-Connecting-IP: 192.0.2.1\r\n");
+    assert_eq!(status.status, 200);
+    assert!(!status.headers.iter().any(|(name, _)| name == "Set-Cookie"));
+    assert!(
+        status
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Cache-Control" && v == "no-store")
+    );
+    for host in ["192.0.2.1:8090", "[2001:db8::1]:8090", "router.local"] {
+        let raw = format!("GET /api/status HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        assert_eq!(handle_request(&config, raw.as_bytes()).status, 200);
+    }
+    let change = "POST /api/diagnostics?enable";
+    for bad in [
+        "",
+        "Origin: https://other.example.org\r\n",
+        "Origin: http://panel.example.org\r\n",
+    ] {
+        assert_eq!(request(change, bad).status, 403);
+    }
+    let origin = "Origin: https://panel.example.org\r\n";
+    assert_eq!(request(change, origin).status, 200);
+    for route in [path, "/api/panel/keendns", "/api/panel/rci-token"] {
+        assert_eq!(request(&format!("GET {route}"), "").status, 403);
+        assert_eq!(request(&format!("POST {route}"), origin).status, 403);
+    }
+    let local = handle_request(
+        &config,
+        b"GET /api/panel/access HTTP/1.1\r\nHost: router.local\r\n\r\n",
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&local.body).unwrap()["without_key"],
+        true
+    );
+    assert_eq!(proxy_post(&config, path, r#"{"disable":true}"#).status, 200);
+    assert_eq!(request("GET /api/status", "").status, 403);
+    let protected =
+        json!({"any_network":true,"without_key":false,"accept_risk":true,"confirm":"ПОДТВЕРЖДАЮ"});
+    assert_eq!(
+        proxy_post(&config, path, &protected.to_string()).status,
+        200
+    );
+    assert_eq!(request("GET /api/status?without_key=true", "").status, 401);
+    for invalid in [
+        json!({"any_network":true,"without_key":1}),
+        json!({"any_network":true,"without_key":false}),
+        json!({"any_network":true,"without_key":true,"digest":""}),
+    ] {
+        fs::write(&file, invalid.to_string()).unwrap();
+        assert_eq!(request("GET /api/status", "").status, 403);
+    }
+}

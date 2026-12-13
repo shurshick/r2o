@@ -2365,10 +2365,13 @@ esac
     field.dispatchEvent(new Event('input'));
     return document.querySelector('#external-confirm').disabled;
   })()`);
+  assert.equal(await evaluate("document.querySelector('#external-without-key').checked"), false);
+  await evaluate("document.querySelector('#external-without-key').click()");
   assert.equal(await typeWord("ПОДТВЕРЖДАЮ"), true, "нужна отметка о рисках");
   await press("Escape", 27);
   await waitFor(() => evaluate(`!${critical}.open && !${anySwitch}.checked`), "отмена критического режима");
   await evaluate(`${anySwitch}.click(); document.querySelector('#external-risk').click()`);
+  assert.equal(await evaluate("document.querySelector('#external-without-key').checked"), false, "выбор без ключа сброшен после отмены");
   assert.equal(await typeWord("подтверждаю"), true);
   assert.equal(await typeWord("ПОДТВЕРЖДАЮ"), false);
   await evaluate("document.querySelector('#external-confirm').click()");
@@ -2384,6 +2387,26 @@ esac
   await evaluate(`${anySwitch}.click()`);
   await waitFor(() => evaluate(`!${anySwitch}.checked && !${anySwitch}.disabled`), "отключение внешнего доступа");
   assert.equal(fs.readFileSync(path.join(managerRoot, "state/panel-access.json"), "utf8"), "null");
+  // Keyless access is deliberate. Neither an extra dialog nor a reload is needed.
+  for (const prefix of ["external", "access"]) {
+    const id = suffix => `document.querySelector('#${prefix}-${suffix}')`;
+    await evaluate(`${id("switch")}.click()`);
+    assert.equal(await evaluate(`${id("without-key")}.checked`), false);
+    await evaluate(`${id("without-key")}.click(); ${id("risk")}.click()`);
+    if (prefix === "external") {
+      assert.equal(await typeWord("ПОДТВЕРЖДАЮ"), false);
+    } else {
+      await evaluate(`${id("networks")}.value = "10.8.0.2"; ${id("networks")}.dispatchEvent(new Event("input"))`);
+    }
+    assert.equal(await evaluate(`${id("dialog")}.scrollWidth <= ${id("dialog")}.clientWidth && ${id("confirm")}.textContent.includes("без ключа")`), true);
+    await evaluate(`${id("confirm")}.click()`);
+    await waitFor(() => evaluate(`${id("switch")}.checked && ${id("state")}.hasAttribute("data-keyless") && !document.querySelector("dialog[open]")`), "включение без выдачи ключа");
+    assert.equal(await evaluate("document.querySelector('#access-key').value"), "");
+    const saved = JSON.parse(fs.readFileSync(path.join(managerRoot, "state/panel-access.json"), "utf8"));
+    assert.deepEqual(saved, prefix === "external" ? { any_network: true, without_key: true } : { networks: "10.8.0.2", without_key: true });
+    await evaluate(`${id("switch")}.click()`);
+    await waitFor(() => evaluate(`!${id("switch")}.checked && !${id("switch")}.disabled`), "отключение режима без ключа");
+  }
   assert.deepEqual(runtimeErrors, [], `ошибки JavaScript в браузере: ${runtimeErrors.join("; ")}`);
   console.log("Проверка Chrome-панели R2O: ПРОЙДЕНА");
 }

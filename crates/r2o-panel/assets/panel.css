@@ -4142,6 +4142,11 @@ button.metric-card:hover::after { border-color: var(--acc); }
 #policy-list input, .risk-check input { flex: none; width: 18px; height: 18px; accent-color: var(--acc); }
 .risk-check { align-items: flex-start; margin-block: 14px; gap: 10px; line-height: 1.5; }
 .risk-check input { accent-color: var(--bad); margin-top: 2px; }
+.risk-check.key-choice { margin-bottom: 0; align-items: center; }
+.key-note { margin-top: 0; line-height: 1.4; }
+.key-choice:has(:checked) + .key-note, #system-access .diag-history-note[data-keyless] {
+  color: var(--bad); font-weight: 650;
+}
 #access-networks { resize: vertical; font: .85rem/1.6 var(--mono); border: 1px solid var(--line-strong); border-radius: 7px; padding: 8px; background: var(--bg); color: var(--ink); }
 
 @media (max-width: 980px) {

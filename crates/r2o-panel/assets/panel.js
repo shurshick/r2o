@@ -6862,15 +6862,28 @@
       access.hidden = false;
       toggle.checked = external.disabled = !!data.enabled && !data.any_network;
       external.checked = toggle.disabled = !!data.any_network;
-      note.textContent = toggle.checked ? "Разрешены сети · " + data.networks.split("\n").join(", ") :
+      note.toggleAttribute("data-keyless", toggle.checked && data.without_key === true);
+      externalNote.toggleAttribute("data-keyless", external.checked && data.without_key === true);
+      note.textContent = toggle.checked ?
+        (data.without_key ? "Вход без ключа · " : "Вход по ключу · ") + data.networks.split("\n").join(", ") :
         external.checked ? "Сначала выключите доступ из любых сетей." : "Доступ по списку выключен";
-      externalNote.textContent = external.checked ? "Включено · вход по ключу без ограничений по IP" :
+      externalNote.textContent = external.checked ?
+        (data.without_key ? "Вход без ключа из любых сетей" : "Вход по ключу без ограничений по IP") :
         toggle.checked ? "Сначала выключите доступ по списку." : "Выключено";
     }
     function bindAccess(prefix, button, popup, field, message) {
       var any = button === external;
       var entry = get(prefix + "-form"), checkbox = get(prefix + "-risk");
       var submit = get(prefix + "-confirm"), error = get(prefix + "-error");
+      var withoutKey = get(prefix + "-without-key"), keyNote = get(prefix + "-key-note");
+      var regularNote = keyNote.textContent, regularAction = submit.textContent;
+      function updateKeyChoice() {
+        keyNote.textContent = !withoutKey.checked ? regularNote : any ?
+          "Каждый, кто откроет панель, сможет управлять роутером без авторизации R2O." :
+          "Любое устройство из списка сможет управлять роутером без авторизации R2O.";
+        submit.textContent = withoutKey.checked ? "Включить без ключа" : regularAction;
+      }
+      withoutKey.onchange = updateKeyChoice;
       function validate() {
         submit.disabled = busy || !checkbox.checked || (any ? field.value !== "ПОДТВЕРЖДАЮ" : !field.value.trim());
       }
@@ -6887,6 +6900,7 @@
           return;
         }
         entry.reset();
+        updateKeyChoice();
         entry.hidden = false;
         result.hidden = true;
         error.textContent = "";
@@ -6913,14 +6927,19 @@
         event.preventDefault();
         validate();
         if (submit.disabled) return;
-        busy = field.readOnly = checkbox.disabled = true;
+        busy = field.readOnly = checkbox.disabled = withoutKey.disabled = true;
         error.textContent = "";
         validate();
         try {
-          var data = await api("access", any ?
-            { any_network: true, accept_risk: true, confirm: field.value } :
-            { networks: field.value.trim(), accept_risk: true });
+          var params = any ? { any_network: true, accept_risk: true, confirm: field.value } :
+            { networks: field.value.trim(), accept_risk: true };
+          if (withoutKey.checked) params.without_key = true;
+          var data = await api("access", params);
           render(data);
+          if (data.without_key === true) {
+            popup.close();
+            return;
+          }
           if (any) popup.close();
           form.hidden = true;
           dialog.setAttribute("aria-describedby", "access-instructions");
@@ -6935,7 +6954,7 @@
           error.textContent = err.message;
           field.focus();
         } finally {
-          busy = field.readOnly = checkbox.disabled = false;
+          busy = field.readOnly = checkbox.disabled = withoutKey.disabled = false;
           validate();
         }
       };
