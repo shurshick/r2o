@@ -8,6 +8,16 @@ shift 2
 
 if [ "$TARGET" = mipsel-unknown-linux-musl ]; then
     export CARGO_PROFILE_PANEL_COMPACT_OPT_LEVEL="${CARGO_PROFILE_PANEL_COMPACT_OPT_LEVEL:-z}"
+    # В путях panic оставляем модуль, файл и строку без повторяющихся
+    # абсолютных каталогов rustup и Cargo на машине сборки.
+    rust_src=$(rustc +"$NIGHTLY" --print sysroot)/lib/rustlib/src/rust/library
+    flags=${CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS:-}
+    flags="$flags --remap-path-prefix=$rust_src=rust"
+    for registry in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/index.crates.io-*; do
+        [ -d "$registry" ] || continue
+        flags="$flags --remap-path-prefix=$registry=deps"
+    done
+    export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS="$flags"
 fi
 
 # В аварийном отчёте остаются адреса кадров. Панель не возит с собой
