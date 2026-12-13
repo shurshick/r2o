@@ -9935,6 +9935,19 @@ struct R2oQuicNamedCache {
 
 #[cfg(unix)]
 impl R2oQuicNamedCache {
+    fn prune(&mut self, now: std::time::Instant) {
+        self.named.retain(|(_, _, _, _, seen)| {
+            now.saturating_duration_since(*seen) <= R2O_QUIC_NAMED_TTL
+        });
+        for slot in &mut self.shape {
+            if slot.as_ref().is_some_and(|(_, _, seen)| {
+                now.saturating_duration_since(*seen) > R2O_QUIC_NAMED_TTL
+            }) {
+                *slot = None;
+            }
+        }
+    }
+
     fn note(
         &mut self,
         name: &str,
@@ -9943,9 +9956,7 @@ impl R2oQuicNamedCache {
         snapshot: &[u8],
         now: std::time::Instant,
     ) {
-        self.named.retain(|(_, _, _, _, seen)| {
-            now.saturating_duration_since(*seen) <= R2O_QUIC_NAMED_TTL
-        });
+        self.prune(now);
         if let Some((_, _, _, bytes, seen)) = self
             .named
             .iter_mut()
@@ -9996,6 +10007,7 @@ impl R2oQuicNamedCache {
     fn last_shape(&self, family: u8) -> Option<(String, Vec<u8>)> {
         self.shape[usize::from(family == 6)]
             .as_ref()
+            .filter(|(_, _, seen)| seen.elapsed() <= R2O_QUIC_NAMED_TTL)
             .map(|(name, snapshot, _)| (name.clone(), snapshot.clone()))
     }
 
@@ -11486,7 +11498,7 @@ struct R2oFamilyRecoveryWorker {
     wake: Option<Arc<std::os::unix::net::UnixDatagram>>,
     confirm_mark: Option<u32>,
     cancel: Arc<AtomicBool>,
-    active: HashSet<r2o_controller::discovery::DiscoveryTarget>,
+    active: HashMap<r2o_controller::discovery::DiscoveryTarget, VecDeque<[u8; 16]>>,
     fast_attempted: HashSet<r2o_controller::discovery::DiscoveryTarget>,
     worker_live: Arc<AtomicUsize>,
     threads: Vec<JoinHandle<()>>,
@@ -11512,7 +11524,7 @@ impl R2oFamilyRecoveryWorker {
             wake,
             confirm_mark,
             cancel: Arc::new(AtomicBool::new(false)),
-            active: HashSet::new(),
+            active: HashMap::new(),
             fast_attempted: HashSet::new(),
             worker_live: Arc::new(AtomicUsize::new(0)),
             threads: Vec::new(),
@@ -11657,7 +11669,7 @@ impl R2oFamilyRecoveryWorker {
         if candidates.is_empty()
             || self.cancel.load(Ordering::Relaxed)
             || self.active.len() >= R2O_FAMILY_RECOVERY_QUEUE + R2O_FAMILY_RECOVERY_WORKERS
-            || self.active.contains(&target)
+            || self.active.contains_key(&target)
         {
             return false;
         }
@@ -11670,7 +11682,7 @@ impl R2oFamilyRecoveryWorker {
             return false;
         }
         let queued_at = std::time::Instant::now();
-        self.active.insert(target.clone());
+        self.active.insert(target.clone(), VecDeque::new());
         pending.push_back(R2oFamilyRecoveryTask {
             target,
             candidates,
@@ -16809,6 +16821,16 @@ fn r2o_budget_partial_finish(
     (state.volume_cut && state.partial.valid).then_some(state.partial.text)
 }
 
+// Результат попытки не будет применён. Доказательства и бюджет относятся
+// только к ней, а триггер и список неподходящих планов принадлежат задаче.
+#[cfg(unix)]
+fn discard_discovery_attempt(target: &r2o_controller::discovery::DiscoveryTarget) {
+    r2o_confirmed_proof_forget(target);
+    let _ = r2o_discovery_verified_flow_take(target);
+    let _ = r2o_discovery_meta_take(target);
+    let _ = r2o_budget_cut_pending_take(target);
+}
+
 #[cfg(unix)]
 struct R2oDiscoveryWorkOutcome {
     requested_target: r2o_controller::discovery::DiscoveryTarget,
@@ -18794,7 +18816,11 @@ impl R2oDiscoverySearches {
         }
         let key = r2o_discovery_task_key(target);
         let plans = self.unfit_plans.entry(key).or_default();
-        if plans.contains(&plan_id) {
+        Self::remember_unfit(plans, plan_id);
+    }
+
+    fn remember_unfit(plans: &mut VecDeque<[u8; 16]>, plan_id: [u8; 16]) {
+        if plan_id == [0; 16] || plans.contains(&plan_id) {
             return;
         }
         if plans.len() == 8 {
@@ -20260,7 +20286,9 @@ impl R2oRecentClientShapeCache {
 
     fn get(&self, target: &r2o_controller::discovery::DiscoveryTarget) -> Option<&[u8]> {
         let index = r2o_client_shape_family_slot(target.family)?;
-        let entry = self.entries[index].back()?;
+        let entry = self.entries[index]
+            .back()
+            .filter(|entry| entry.seen.elapsed() <= R2O_CLEAN_HANDSHAKE_TTL)?;
         (entry.host == target.host
             && entry.shape == target.shape
             && (target.address_key().is_none() || entry.endpoint == target.endpoint))
@@ -20272,7 +20300,9 @@ impl R2oRecentClientShapeCache {
         target: &r2o_controller::discovery::DiscoveryTarget,
     ) -> Option<(u8, &[u8], Option<bool>)> {
         let index = r2o_client_shape_family_slot(target.family)?;
-        let entry = self.entries[index].back()?;
+        let entry = self.entries[index]
+            .back()
+            .filter(|entry| entry.seen.elapsed() <= R2O_CLEAN_HANDSHAKE_TTL)?;
         (entry.host == target.host
             && (target.address_key().is_none() || entry.endpoint == target.endpoint))
             .then_some((
@@ -26305,6 +26335,7 @@ group_block_proven: false,
                                 if refreshes.remove(&task_key)
                                     && !worker_cancel.load(Ordering::Relaxed)
                                 {
+                                    discard_discovery_attempt(&outcome.target);
                                     task_cancel.store(false, Ordering::Relaxed);
                                     continue;
                                 }
@@ -27275,6 +27306,7 @@ group_block_proven: false,
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .report_cancelled(&target, now, Some("watcher-evicted"));
+        self.release_if_idle(&target);
         self.r2o_forget_completed_task(task_key, true);
         self.r2o_reconcile_task_slots(now);
         true
@@ -27401,6 +27433,7 @@ group_block_proven: false,
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .report_cancelled(&target, now, Some("client-shape-deadline"));
+            self.release_if_idle(&target);
             self.seen.remove(&target);
             self.seen_order.retain(|seen| seen != &target);
             self.suspect_fingerprints
@@ -27528,34 +27561,63 @@ group_block_proven: false,
         trigger_planned: bool,
         trigger_code: Option<u8>,
     ) -> bool {
+        let admitted = self.try_admit(&target, trigger_planned, trigger_code);
+        if !admitted {
+            self.release_if_idle(&target);
+        }
+        admitted
+    }
+
+    // Диагностический отчёт можно закрыть при перезапуске или вообще
+    // отключить. Время жизни рабочих данных определяет владелец задачи.
+    fn release_if_idle(&self, target: &r2o_controller::discovery::DiscoveryTarget) {
+        let key = r2o_discovery_task_key(target);
+        if self.active.contains_key(&key)
+            || self.pending_rechecks.contains_key(&key)
+            || self.shape_waits.contains_key(&key)
+        {
+            return;
+        }
+        r2o_discovery_trigger_remove(target);
+        let _ = r2o_budget_partial_take(target);
+        self.searches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unfit_plans
+            .remove(&key);
+    }
+
+    fn try_admit(
+        &mut self,
+        target: &r2o_controller::discovery::DiscoveryTarget,
+        trigger_planned: bool,
+        trigger_code: Option<u8>,
+    ) -> bool {
         if excluded_endpoint(&target.endpoint) {
             return false;
         }
         let now = std::time::Instant::now();
-        if let Some(trigger_code) = trigger_code {
-            r2o_discovery_trigger_set(&target, trigger_code);
-        }
         self.r2o_reconcile_task_slots(now);
         self.searches
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .last_suspect = Some(target.clone());
-        if r2o_discovery_transport(&target) == 6
+        if r2o_discovery_transport(target) == 6
             && self
                 .dead_addresses
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_blocked(&target, now)
+                .is_blocked(target, now)
         {
             return false;
         }
-        if self.r2o_discovery_challenge_active(&target, now) {
+        if self.r2o_discovery_challenge_active(target, now) {
             return false;
         }
-        if r2o_discovery_late_trigger(trigger_code) && self.r2o_late_trigger_blocked(&target, now) {
+        if r2o_discovery_late_trigger(trigger_code) && self.r2o_late_trigger_blocked(target, now) {
             return false;
         }
-        let task_key = r2o_discovery_task_key(&target);
+        let task_key = r2o_discovery_task_key(target);
         if self.active.contains_key(&task_key) {
             let (queue, wake) = &*self.jobs;
             let promoted = queue
@@ -27570,7 +27632,7 @@ group_block_proven: false,
         if self.completed.contains(&task_key) {
             return false;
         }
-        let failure_key = r2o_discovery_failure_key(&target);
+        let failure_key = r2o_discovery_failure_key(target);
         let mut bypass_direct_clear = false;
         let mut cleared_failure = false;
         let mut previous_retry = None;
@@ -27610,7 +27672,7 @@ group_block_proven: false,
                 cleared_failure = true;
             }
         }
-        if self.seen.contains(&target) && !bypass_direct_clear && !bypass_late_rst_only {
+        if self.seen.contains(target) && !bypass_direct_clear && !bypass_late_rst_only {
             return false;
         }
         let Some(mut slot) = self.r2o_reusable_task_slot(&task_key) else {
@@ -27634,10 +27696,15 @@ group_block_proven: false,
         let enqueued = queue.enqueue_with_planned(target.clone(), now, trigger_planned);
         let queue_full = !enqueued && queue.entries.len() >= R2O_DISCOVERY_TASK_CAPACITY;
         if enqueued {
+            // До пробуждения worker, но только после допуска. Дубликат
+            // или отказ не должен переписывать сигнал активной задачи.
+            if let Some(code) = trigger_code {
+                r2o_discovery_trigger_set(target, code);
+            }
             if let Some(delay) = previous_retry {
                 self.failed_retry_after.insert(failure_key.clone(), delay);
             }
-            if r2o_discovery_transport(&target) == 6
+            if r2o_discovery_transport(target) == 6
                 && !self
                     .client_hellos
                     .lock()
@@ -27651,7 +27718,7 @@ group_block_proven: false,
                         self.recent_client_shapes
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .get_for_host(&target)
+                            .get_for_host(target)
                             .filter(|(shape, _, _)| r2o_cached_shape_fits(6, *shape, target.shape))
                             .map(|(_, snapshot, timestamp)| (snapshot.to_vec(), timestamp))
                     });
@@ -27716,14 +27783,14 @@ group_block_proven: false,
                 .searches
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            searches.update(&target, "ожидает безопасного слота замера", 0, 0, "", "");
-            searches.record_admission(&target, trigger_code);
+            searches.update(target, "ожидает безопасного слота замера", 0, 0, "", "");
+            searches.record_admission(target, trigger_code);
             drop(searches);
             self.active_cancels
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(task_key.clone(), Arc::new(AtomicBool::new(false)));
-            self.active.insert(task_key.clone(), target);
+            self.active.insert(task_key.clone(), target.clone());
             if let Some(evicted_watcher) = evicted_watcher {
                 self.r2o_forget_watching_task(&evicted_watcher);
             }
@@ -27735,8 +27802,8 @@ group_block_proven: false,
         } else {
             drop(queue);
             if !bypass_direct_clear {
-                self.seen.remove(&target);
-                self.seen_order.retain(|seen| seen != &target);
+                self.seen.remove(target);
+                self.seen_order.retain(|seen| seen != target);
                 self.failed_at.remove(&failure_key);
                 self.failed_retry_after.remove(&failure_key);
                 self.ech_input_clearable_failures.remove(&failure_key);
@@ -27746,8 +27813,8 @@ group_block_proven: false,
                     .searches
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                searches.update(&target, "ожидает безопасного слота замера", 0, 0, "", "");
-                searches.record_admission(&target, trigger_code);
+                searches.update(target, "ожидает безопасного слота замера", 0, 0, "", "");
+                searches.record_admission(target, trigger_code);
                 if let Some(search) = searches.entries.get_mut(&task_key) {
                     search.phase = "очередь заполнена";
                     // C `search_report("queue-full")` закрывает report.
@@ -27759,7 +27826,7 @@ group_block_proven: false,
                 if !capture {
                     return false;
                 }
-                let mut report = self.r2o_diagnostic_event(&target);
+                let mut report = self.r2o_diagnostic_event(target);
                 report["outcome"] = serde_json::json!("queue-full");
                 report["event_kind"] = serde_json::json!("terminal");
                 report["terminal"] = serde_json::json!(true);
@@ -28353,6 +28420,7 @@ group_block_proven: false,
             if self.active.get(&task_key) == Some(target) {
                 self.active.remove(&task_key);
             }
+            self.release_if_idle(target);
             self.seen.remove(target);
             self.seen_order.retain(|seen| seen != target);
             let failure_key = r2o_discovery_failure_key(target);
@@ -28526,6 +28594,7 @@ group_block_proven: false,
             if self.active.get(&task_key) == Some(&target) {
                 self.active.remove(&task_key);
             }
+            self.release_if_idle(&target);
             self.seen.remove(&target);
             self.seen_order.retain(|seen| seen != &target);
             self.suspect_fingerprints
@@ -28594,6 +28663,8 @@ group_block_proven: false,
         if work.requested_target != outcome.target
             && self.active.get(&task_key) == Some(&work.requested_target)
         {
+            // PARTIAL индексирован полным endpoint, в отличие от триггера.
+            let _ = r2o_budget_partial_take(&work.requested_target);
             self.active.insert(task_key.clone(), outcome.target.clone());
             if self.seen.remove(&work.requested_target) {
                 self.seen.insert(outcome.target.clone());
@@ -28609,7 +28680,7 @@ group_block_proven: false,
         }
         if let Some((_, _, trigger_planned)) = self.pending_rechecks.get_mut(&task_key) {
             *trigger_planned |= work.trigger_planned;
-            let _ = r2o_discovery_meta_take(&outcome.target);
+            discard_discovery_attempt(&outcome.target);
             if r2o_discovery_volume_challenge_outcome(&outcome) {
                 self.r2o_record_discovery_challenge(&outcome.target, std::time::Instant::now());
             }
@@ -28630,6 +28701,7 @@ group_block_proven: false,
             && !outcome.direct_clear
             && !r2o_discovery_volume_challenge_outcome(&outcome)
         {
+            discard_discovery_attempt(&outcome.target);
             if self.active.get(&task_key) == Some(&outcome.target) {
                 self.active.remove(&task_key);
             }
@@ -28654,7 +28726,7 @@ group_block_proven: false,
         }
         if self.r2o_recheck_changed_client_shape(&work) {
             self.r2o_carry_proven_rx_for_snapshot(&outcome.target, &task_key);
-            let _ = r2o_discovery_meta_take(&outcome.target);
+            discard_discovery_attempt(&outcome.target);
             if self.active.get(&task_key) == Some(&outcome.target) {
                 self.active.remove(&task_key);
             }
@@ -28932,6 +29004,7 @@ group_block_proven: false,
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&target);
+                self.release_if_idle(&target);
                 continue;
             }
             // T_ASKING snapshot reask сохраняет доказанный RX-курсор (C
@@ -28966,7 +29039,8 @@ group_block_proven: false,
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&target);
             }
-            if self.queue_with_planned(target.clone(), trigger_planned) {
+            // При временном отказе цель вернётся в pending_rechecks.
+            if self.try_admit(&target, trigger_planned, None) {
                 if client_hello.is_some() {
                     self.client_snapshot_targets
                         .lock()
@@ -28987,7 +29061,6 @@ group_block_proven: false,
     }
 
     fn r2o_complete_outcome(&mut self, mut outcome: DiscoveryOutcome) -> DiscoveryOutcome {
-        r2o_discovery_trigger_remove(&outcome.target);
         // Ключ зонда берём один раз: подтверждение сохраняет его как
         // `t->ver_flow`, любой другой исход запись снимает — карта не должна
         // копить цели на 128 МиБ роутере.
@@ -29113,11 +29186,6 @@ group_block_proven: false,
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&task_key);
         if !self.pending_rechecks.contains_key(&task_key) {
-            self.searches
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .unfit_plans
-                .remove(&task_key);
             let timestamp = self
                 .client_tcp_timestamps
                 .lock()
@@ -29137,6 +29205,7 @@ group_block_proven: false,
         if self.active.get(&task_key) == Some(&outcome.target) {
             self.active.remove(&task_key);
         }
+        self.release_if_idle(&outcome.target);
         if outcome.direct_clear {
             let streak = self.clear_streaks.entry(failure_key.clone()).or_default();
             *streak = streak.saturating_add(1);
@@ -29307,12 +29376,33 @@ impl Drop for DiscoveryWorker {
         self.jobs.1.notify_all();
         for thread in self.threads.drain(..) {
             while !thread.is_finished() {
-                while self.outcomes.try_recv().is_some() {}
+                while let Some(work) = self.outcomes.try_recv() {
+                    discard_discovery_attempt(&work.target);
+                }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            while self.outcomes.try_recv().is_some() {}
+            while let Some(work) = self.outcomes.try_recv() {
+                discard_discovery_attempt(&work.target);
+            }
             let _ = thread.join();
         }
+        // После join ни у одного поиска нет исполнителя. Не очищаем
+        // глобальные карты целиком — возможны другие экземпляры worker.
+        for target in self
+            .active
+            .values()
+            .chain(self.pending_rechecks.values().map(|(target, _, _)| target))
+            .chain(self.shape_waits.values().map(|wait| &wait.target))
+        {
+            r2o_discovery_trigger_remove(target);
+            let _ = r2o_budget_partial_take(target);
+            discard_discovery_attempt(target);
+        }
+        self.searches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unfit_plans
+            .clear();
         // Каждому незакрытому поиску — один `shutdown` (активные, ждущие
         // очередь и ещё не закрытые watcher-записи), в порядке слотов задач.
         self.measurement_gate.r2o_set_pending_tcp_discovery(0);
@@ -31264,6 +31354,56 @@ struct R2oHeldRuSuspect {
     trigger_planned: bool,
 }
 
+#[cfg(unix)]
+const RU_CACHE_LIMIT: usize = 512;
+
+/// FIFO только для завершённых проверок и подсказок. Данные выполняемых
+/// запросов (probe_pending, probe_targets, held) хранятся отдельно.
+#[cfg(unix)]
+struct RuCache<T> {
+    entries: HashSet<T>,
+    order: VecDeque<T>,
+}
+
+#[cfg(unix)]
+impl<T> Default for RuCache<T> {
+    fn default() -> Self {
+        Self {
+            entries: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl<T: Eq + std::hash::Hash + Clone> RuCache<T> {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+    fn contains(&self, item: &T) -> bool {
+        self.entries.contains(item)
+    }
+
+    fn insert(&mut self, item: T) {
+        if self.contains(&item) {
+            return;
+        }
+        if self.len() == RU_CACHE_LIMIT
+            && let Some(old) = self.order.pop_front()
+        {
+            self.entries.remove(&old);
+        }
+        self.order.push_back(item.clone());
+        self.entries.insert(item);
+    }
+
+    fn remove(&mut self, item: &T) {
+        if self.entries.remove(item) {
+            self.order.retain(|entry| entry != item);
+        }
+    }
+}
+
 /// Состояние правила «рабочий прямой HTTPS в .ru/.рф не трогаем».
 ///
 /// `direct_ok` — имена с подтверждённым прямым HTTPS; для них Discovery не
@@ -31273,17 +31413,17 @@ struct R2oHeldRuSuspect {
 #[cfg(unix)]
 #[derive(Default)]
 struct R2oRuDirectGate {
-    direct_ok: std::collections::HashSet<String>,
+    direct_ok: RuCache<String>,
     probe_pending: std::collections::HashSet<String>,
     held: HashMap<String, Vec<R2oHeldRuSuspect>>,
     /// Цель, по которой идёт проверка прямого HTTPS: нужна для записи
     /// direct-clear и адресного bypass после успешного ответа.
     probe_targets: HashMap<String, r2o_controller::discovery::DiscoveryTarget>,
     /// IP подтверждённых РФ-хостов: SYN-проба до раскрытия SNI не ставится.
-    direct_ok_ips: std::collections::HashSet<std::net::IpAddr>,
+    direct_ok_ips: RuCache<std::net::IpAddr>,
     /// IP РФ-хостов, для которых ранний preflight уже видел имя: SYN-проба
     /// не нужна, но прямой HTTPS ещё проверяется обычным RU-гейтом.
-    ru_skip_ips: std::collections::HashSet<std::net::IpAddr>,
+    ru_skip_ips: RuCache<std::net::IpAddr>,
 }
 
 #[cfg(unix)]
@@ -31296,15 +31436,19 @@ fn r2o_ru_direct_gate() -> &'static std::sync::Mutex<R2oRuDirectGate> {
 /// Запомнить все адреса РФ-хоста, чтобы не ставить SYN-пробу до SNI.
 #[cfg(unix)]
 fn r2o_ru_direct_note_ips(host: &str) {
-    let mut gate = r2o_ru_direct_gate()
+    let gate = r2o_ru_direct_gate()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if gate.direct_ok_ips.len() >= 512 {
+    if gate.direct_ok_ips.len() >= RU_CACHE_LIMIT {
         return;
     }
+    drop(gate);
     let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host, 443_u16)) else {
         return;
     };
+    let mut gate = r2o_ru_direct_gate()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     for addr in addrs.take(8) {
         gate.direct_ok_ips.insert(addr.ip());
     }
@@ -31337,12 +31481,16 @@ fn r2o_ru_skip_note_server(host: &str, ip: std::net::IpAddr) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     gate.ru_skip_ips.insert(ip);
-    if gate.ru_skip_ips.len() >= 512 {
+    if gate.ru_skip_ips.len() >= RU_CACHE_LIMIT {
         return;
     }
+    drop(gate);
     let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host, 443_u16)) else {
         return;
     };
+    let mut gate = r2o_ru_direct_gate()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     for addr in addrs.take(8) {
         gate.ru_skip_ips.insert(addr.ip());
     }
@@ -32869,6 +33017,7 @@ impl ControlClient {
             HashMap::<[u8; r2o_core::control::KEY_LEN], (Option<String>, std::time::Instant)>::new(
             );
         let mut tcp_hello_names = R2oTcpHelloCache::default();
+        let mut next_shape_prune = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut clean_handshakes = R2oCleanHandshakeCache::default();
         let raw_setting = r2o_core::raw_flow::Setting::from_env();
         let raw_reason = raw_setting.reason().or_else(|| {
@@ -33636,6 +33785,40 @@ impl ControlClient {
                     }
                 }
                 let r2o_now = std::time::Instant::now();
+                // Истечение по монотонным часам даже при отсутствии новых HELLO.
+                if r2o_now >= next_shape_prune {
+                    next_shape_prune = r2o_now + std::time::Duration::from_secs(5);
+                    r2o_quic_named_cache()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .prune(r2o_now);
+                    r2o_ech_input_cache()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .entries
+                        .retain(|(_, _, _, _, seen)| {
+                            r2o_now.saturating_duration_since(*seen) <= R2O_ECH_INPUT_TTL
+                        });
+                    tcp_hello_names.entries.retain(|_, (_, seen)| {
+                        r2o_now.saturating_duration_since(*seen) <= R2O_CLEAN_HANDSHAKE_TTL
+                    });
+                    tcp_hello_names.by_endpoint.retain(|_, (_, seen)| {
+                        r2o_now.saturating_duration_since(*seen) <= R2O_ENDPOINT_TARGET_TTL
+                    });
+                    if let Some((worker, _, _, _)) = &discovery {
+                        for entries in &mut worker
+                            .recent_client_shapes
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .entries
+                        {
+                            entries.retain(|entry| {
+                                r2o_now.saturating_duration_since(entry.seen)
+                                    <= R2O_CLEAN_HANDSHAKE_TTL
+                            });
+                        }
+                    }
+                }
                 if let Some((worker, catalog, path, _)) = discovery.as_mut() {
                     while let Some(update) = worker.try_network_whitelist_update() {
                         let wall_now = std::time::SystemTime::now()
@@ -34214,11 +34397,15 @@ impl ControlClient {
                     {
                         let queued = if let Some((worker, catalog, path, _)) = &mut discovery {
                             let unfit = r2o_plan_wire_id(&candidate.plan_text).is_some_and(|id| {
-                                worker
-                                    .searches
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .plan_unfit(&outcome.target, &id)
+                                family_recovery
+                                    .as_ref()
+                                    .and_then(|family| family.active.get(&outcome.target))
+                                    .is_some_and(|plans| plans.contains(&id))
+                                    || worker
+                                        .searches
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .plan_unfit(&outcome.target, &id)
                             });
                             let publication = if unfit {
                                 Err("этот семейный план уже не подошёл потоку клиента".into())
@@ -35045,7 +35232,7 @@ impl ControlClient {
                             && let Some(target) = discovery_target
                             && let Some((discovery, catalog, _, mark)) = discovery.as_mut()
                             && let Some(worker) = family_recovery.as_mut()
-                            && !worker.active.contains(target)
+                            && !worker.active.contains_key(target)
                         {
                             let candidates =
                                 matching_saved_bootstrap_candidates(catalog, target, false);
@@ -36148,7 +36335,7 @@ impl ControlClient {
                             let family_queued = has_family_candidates
                                 && family_recovery
                                     .as_ref()
-                                    .is_some_and(|worker| !worker.active.contains(&target))
+                                    .is_some_and(|worker| !worker.active.contains_key(&target))
                                 && {
                                     let snapshot = family_candidates
                                         .iter()
@@ -36184,7 +36371,7 @@ impl ControlClient {
                             } else if has_family_candidates
                                 && family_recovery
                                     .as_ref()
-                                    .is_some_and(|worker| worker.active.contains(&target))
+                                    .is_some_and(|worker| worker.active.contains_key(&target))
                             {
                                 println!(
                                     "проверка семейного плана для {} уже выполняется",
@@ -36254,7 +36441,7 @@ impl ControlClient {
                                     );
                                 } else if family_recovery
                                     .as_ref()
-                                    .is_some_and(|family| family.active.contains(&target))
+                                    .is_some_and(|family| family.active.contains_key(&target))
                                 {
                                     println!(
                                         "семейная проверка для {} уже выполняется",
@@ -36524,7 +36711,7 @@ impl ControlClient {
                                 );
                             } else if family_recovery
                                 .as_ref()
-                                .is_some_and(|family| family.active.contains(&target))
+                                .is_some_and(|family| family.active.contains_key(&target))
                             {
                                 println!("семейная проверка для {} уже выполняется", target.host);
                             } else if self.r2o_queue_tcp_suspect(
@@ -36578,7 +36765,7 @@ impl ControlClient {
                             && let Some((worker, catalog, _, mark)) = discovery.as_mut()
                             && let Some(family) = family_recovery.as_mut()
                             && !worker.is_active(&target)
-                            && !family.active.contains(&target)
+                            && !family.active.contains_key(&target)
                             && !r2o_controller::discovery::has_usable_binding(catalog, &target)
                         {
                             let candidates =
@@ -37139,6 +37326,17 @@ impl ControlClient {
                         if let Some(target) = tcp_hello_names.target_for_tcp_flow(&refused.key, now)
                         {
                             if let Some((worker, catalog, catalog_path, _)) = &mut discovery {
+                                if let Some(family) = family_recovery.as_mut() {
+                                    let key = r2o_discovery_task_key(&target);
+                                    for (candidate, plans) in &mut family.active {
+                                        if r2o_discovery_matches_task_key(candidate, &key) {
+                                            R2oDiscoverySearches::remember_unfit(
+                                                plans,
+                                                refused.plan_id,
+                                            );
+                                        }
+                                    }
+                                }
                                 // C `on_refused_foreign`: план, не подошедший
                                 // клиенту, запоминается до подтверждения.
                                 worker
@@ -37215,6 +37413,9 @@ impl ControlClient {
                                         }
                                     }
                                 }
+                                // Отказ мог оказаться повторным, уже покрытым каталогом
+                                // или не дойти до очереди Discovery.
+                                worker.release_if_idle(&target);
                             } else {
                                 println!(
                                     "FLOW_UNFIT для {}: Discovery не подключён, повторный замер невозможен",
@@ -42342,6 +42543,10 @@ impl ControlClient {
                         .detail
                         .push_str("; проходящего бюджета нет — беру лучший частичный обход");
                 }
+            } else {
+                // apply выполняется уже после снятия задачи из active.
+                // Освободить до записи каталога, включая путь ошибки I/O.
+                let _ = r2o_budget_partial_take(&outcome.target);
             }
             if marked > 0 {
                 persist_catalog_update(&updated, catalog_path, now, persistence.as_deref_mut())?;
@@ -51124,7 +51329,7 @@ mod tests {
                 ver_budget: R2O_CAT_BUDGET_CUT,
             },
         );
-        let outcome = super::DiscoveryOutcome {
+        let outcome = |volume_recovery| super::DiscoveryOutcome {
             target: target.clone(),
             plan_text: None,
             detail: String::new(),
@@ -51134,7 +51339,7 @@ mod tests {
             address_recheck_probes: 0,
             direct_clear: false,
             direct_http: None,
-            volume_recovery: true,
+            volume_recovery,
             budget_mark: 0,
             group_block_proven: false,
             transferred_own_plan: false,
@@ -51160,7 +51365,7 @@ mod tests {
         let mut confirmed = false;
         client
             .apply_discovery_outcome_with_input_and_persistence(
-                outcome,
+                outcome(true),
                 &mut catalog,
                 &catalog_path,
                 2,
@@ -51193,6 +51398,30 @@ mod tests {
                 .count(),
             1
         );
+        assert!(r2o_budget_partial_take(&target).is_none());
+        r2o_budget_cut_pending_set(
+            &target,
+            R2oBudgetCutPending {
+                plan_id: saved_plan.id.clone(),
+                plan_text: plan_text.into(),
+                budget_packets: 30,
+                volume_block: false,
+                ..Default::default()
+            },
+        );
+        client
+            .apply_discovery_outcome_with_input_and_persistence(
+                outcome(false),
+                &mut catalog,
+                &catalog_path,
+                2,
+                None,
+                None,
+                &mut confirmed,
+                None,
+            )
+            .unwrap();
+        assert!(r2o_budget_partial_take(&target).is_none());
         let _ = std::fs::remove_dir_all(&work);
     }
 
@@ -55550,7 +55779,12 @@ mod tests {
             (awaiting_capacity.clone(), false),
             (independent.clone(), false),
         ] {
-            assert!(worker.active.insert(target.clone()));
+            assert!(
+                worker
+                    .active
+                    .insert(target.clone(), Default::default())
+                    .is_none()
+            );
             worker
                 .outcome_sender
                 .send(R2oFamilyRecoveryOutcome {
@@ -55615,9 +55849,9 @@ mod tests {
         );
         assert_eq!(released, independent);
         assert!(early.is_some(), "независимый отказ ждёт ACK каталога");
-        assert!(worker.active.contains(&independent));
+        assert!(worker.active.contains_key(&independent));
         worker.complete(&independent);
-        assert!(!worker.active.contains(&independent));
+        assert!(!worker.active.contains_key(&independent));
         assert!(worker.try_ready_outcome(true, can_reclassify).is_none());
         assert_eq!(admission_attempts.get(), 1);
         let deferred: Vec<_> =
@@ -57813,6 +58047,152 @@ mod tests {
         if let Ok(path) = std::env::var("R2O_PROPS_QUESTION_DIFF_OUTPUT") {
             std::fs::write(path, output).unwrap();
         }
+    }
+
+    #[test]
+    fn memory_lifetime_admission_cancellation_and_completion() {
+        let target = |host: &str| DiscoveryTarget {
+            tcp_profile: 0,
+            host: format!("memory-{host}.example"),
+            endpoint: "198.51.100.33:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        let seed = |worker: &super::DiscoveryWorker, t: &DiscoveryTarget| {
+            worker.searches.lock().unwrap().note_unfit_plan(t, [9; 16]);
+            super::r2o_budget_partial_map()
+                .lock()
+                .unwrap()
+                .insert(t.clone(), Default::default());
+        };
+        let check = |worker: &super::DiscoveryWorker, t: &DiscoveryTarget, live: bool| {
+            assert_eq!(super::r2o_discovery_trigger_code(t), live.then_some(1));
+            assert_eq!(
+                worker.searches.lock().unwrap().plan_unfit(t, &[9; 16]),
+                live
+            );
+            assert_eq!(
+                super::r2o_budget_partial_map()
+                    .lock()
+                    .unwrap()
+                    .contains_key(t),
+                live
+            );
+        };
+        let mut worker = r2o_test_discovery_worker_without_threads();
+        worker.searches.lock().unwrap().diagnostic_capture = Some(false);
+        let active = target("active");
+        assert!(worker.queue_with_planned_and_trigger(active.clone(), false, Some(1)));
+        seed(&worker, &active);
+        // Повторное наблюдение другого адреса того же имени не меняет владельца.
+        let mut duplicate = active.clone();
+        duplicate.endpoint = "198.51.100.55:443".into();
+        let _ = worker.queue_with_planned_and_trigger(duplicate, false, Some(3));
+        check(&worker, &active, true);
+        let denied = target("denied");
+        seed(&worker, &denied);
+        worker.seen.insert(denied.clone());
+        assert!(!worker.queue_with_planned_and_trigger(denied.clone(), false, Some(1)));
+        check(&worker, &denied, false);
+        check(&worker, &active, true);
+        let late = std::time::Instant::now()
+            + super::R2O_DISCOVERY_TASK_LIFETIME
+            + std::time::Duration::from_secs(1);
+        assert_eq!(worker.r2o_expire_queued(late), vec![active.clone()]);
+        check(&worker, &active, false);
+        let completed = target("completed");
+        seed(&worker, &completed);
+        super::r2o_discovery_trigger_set(&completed, 1);
+        r2o_test_record_failed_discovery(
+            &mut worker,
+            completed.clone(),
+            std::time::Duration::from_secs(15),
+            false,
+        );
+        check(&worker, &completed, false);
+        let recheck = target("deferred");
+        seed(&worker, &recheck);
+        super::r2o_discovery_trigger_set(&recheck, 1);
+        worker.pending_rechecks.insert(
+            super::r2o_discovery_task_key(&recheck),
+            (recheck.clone(), None, false),
+        );
+        worker.seen.insert(recheck.clone());
+        assert!(!worker.queue_with_planned_and_trigger(recheck.clone(), false, Some(3)));
+        check(&worker, &recheck, true);
+        let searches = worker.searches.clone();
+        drop(worker);
+        assert_eq!(super::r2o_discovery_trigger_code(&recheck), None);
+        assert!(super::r2o_budget_partial_take(&recheck).is_none());
+        assert!(!searches.lock().unwrap().plan_unfit(&recheck, &[9; 16]));
+    }
+
+    #[test]
+    fn memory_lifetime_ru_hints_do_not_evict_pending_probes() {
+        let mut gate = super::R2oRuDirectGate::default();
+        let host = "pending.ru".to_owned();
+        gate.probe_pending.insert(host.clone());
+        gate.held.insert(host.clone(), Vec::new());
+        gate.probe_targets.insert(
+            host.clone(),
+            DiscoveryTarget {
+                host: host.clone(),
+                endpoint: "198.51.100.77:443".into(),
+                tcp_profile: 0,
+                family: 4,
+                shape: SHAPE_MODERN,
+            },
+        );
+        for i in 0..super::RU_CACHE_LIMIT * 3 {
+            let ip = std::net::IpAddr::from(std::net::Ipv4Addr::from(i as u32));
+            gate.ru_skip_ips.insert(ip);
+            gate.direct_ok_ips.insert(ip);
+            let name = format!("name-{i}.ru");
+            gate.direct_ok.insert(name.clone());
+            gate.direct_ok.insert(name.clone());
+            if i % 16 == 0 {
+                gate.direct_ok.remove(&name);
+            }
+        }
+        for len in [
+            gate.ru_skip_ips.len(),
+            gate.direct_ok_ips.len(),
+            gate.direct_ok.len(),
+            gate.direct_ok.order.len(),
+        ] {
+            assert_eq!(len, super::RU_CACHE_LIMIT);
+        }
+        assert!(gate.probe_pending.contains(&host));
+        assert!(gate.held.contains_key(&host));
+        assert!(gate.probe_targets.contains_key(&host));
+    }
+
+    #[test]
+    fn memory_lifetime_stale_shapes_are_not_replayed() {
+        let target = DiscoveryTarget {
+            host: "aged.example".into(),
+            endpoint: "198.51.100.50:443".into(),
+            tcp_profile: 0,
+            family: 4,
+            shape: SHAPE_MODERN,
+        };
+        let now = std::time::Instant::now();
+        let mut quic = super::R2oQuicNamedCache::default();
+        quic.note_shape(
+            &target.host,
+            4,
+            b"old",
+            now - super::R2O_QUIC_NAMED_TTL - std::time::Duration::from_secs(1),
+        );
+        assert!(quic.last_shape(4).is_none());
+        quic.prune(now);
+        assert!(quic.shape[0].is_none());
+        let mut tcp = super::R2oRecentClientShapeCache::default();
+        tcp.note(&target, b"old", None);
+        tcp.entries[0].back_mut().unwrap().seen =
+            now - super::R2O_CLEAN_HANDSHAKE_TTL - std::time::Duration::from_secs(1);
+        assert!(tcp.get(&target).is_none());
+        assert!(tcp.get_for_host(&target).is_none());
     }
 
     fn r2o_test_discovery_worker_without_threads() -> super::DiscoveryWorker {
@@ -67232,6 +67612,7 @@ mod tests {
                 .report_sequence,
             1
         );
+        assert!(super::r2o_discovery_trigger_code(&target).is_none());
         assert_eq!(worker.r2o_diagnostic_event(&target)["id"], 1);
         let report = worker
             .try_diagnostic_report()
@@ -74011,9 +74392,32 @@ group_block_proven: false,
                     },
                     trigger_planned: true,
                 }));
+                super::r2o_confirmed_proof_set(&target, 1);
+                super::r2o_discovery_verified_flow_set(&target, flow, None);
+                super::r2o_budget_cut_pending_set(&target, Default::default());
+                super::r2o_discovery_trigger_set(&target, 1);
+                worker
+                    .searches
+                    .lock()
+                    .unwrap()
+                    .note_unfit_plan(&target, [2; 16]);
                 assert_eq!(worker.outcomes.pending.load(Ordering::Relaxed), 1);
                 assert!(worker.try_outcome().is_none());
                 assert_eq!(worker.outcomes.pending.load(Ordering::Relaxed), 0);
+                let old_attempt = (
+                    super::r2o_confirmed_proof_take(&target).is_some(),
+                    super::r2o_discovery_verified_flow_take(&target).is_some(),
+                    super::r2o_budget_cut_pending_take(&target).is_some(),
+                );
+                assert_eq!(old_attempt, (false, false, false));
+                assert_eq!(super::r2o_discovery_trigger_code(&target), Some(1));
+                assert!(
+                    worker
+                        .searches
+                        .lock()
+                        .unwrap()
+                        .plan_unfit(&target, &[2; 16])
+                );
                 assert_eq!(
                     worker.client_hellos.lock().unwrap().get(&key),
                     Some(&event.client_hello)
