@@ -62,14 +62,12 @@ pub fn select_transparent_route(
 
 /// Проверить исходный порт по списку общей политики перехвата.
 pub fn supports_destination_port(port: u16, configured_ports: &[u16]) -> bool {
-    port != 0 && port != 80 && configured_ports.contains(&port)
+    port != 0 && configured_ports.contains(&port)
 }
 
-/// C `tg_listener_is_self_dial_addr`: порт 80/0 и непубличный адрес.
+/// Нулевой порт и непубличные адреса никогда не являются целями.
 pub fn is_self_dial_destination(destination: std::net::SocketAddr) -> bool {
-    destination.port() == 0
-        || destination.port() == 80
-        || !crate::dc_map::is_public_address(destination.ip())
+    destination.port() == 0 || !crate::dc_map::is_public_address(destination.ip())
 }
 
 /// C `destination_allowed`: лимиты политики, порт, CIDR и self-dial.

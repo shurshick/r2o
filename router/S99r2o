@@ -131,12 +131,9 @@ TG_MTPROTO_PORT=${TG_MTPROTO_PORT:-1444}
 TG_MTPROTO_IP=${TG_MTPROTO_IP:-}
 # Политика прозрачного перехвата. Без этих аргументов r2o-telegram отклоняет
 # все SO_ORIGINAL_DST как чужие: destination_allowed требует непустые списки.
-TG_TCP_PORTS=${TG_TCP_PORTS:-"443 5222"}
+# TG_TCP_PORTS нормализует адаптер до запуска и при каждой сверке.
 TG_CIDRS4=${TG_CIDRS4:-"149.154.160.0/20 91.108.4.0/22 91.108.8.0/22 91.108.12.0/22 91.108.16.0/22 91.108.20.0/22 91.108.56.0/22 91.105.192.0/23 95.161.64.0/20 185.76.151.0/24"}
 TG_CIDRS6=${TG_CIDRS6:-"2001:67c:4e8::/48 2001:b28:f23c::/47 2001:b28:f23f::/48 2a0a:f280:203::/48"}
-tg_ports_csv() {
-    printf '%s' "$TG_TCP_PORTS" | sed 's/[[:space:]][[:space:]]*/,/g; s/,,*/,/g; s/^,//; s/,$//'
-}
 tg_cidrs_csv() {
     printf '%s %s' "$TG_CIDRS4" "$TG_CIDRS6" | sed 's/[[:space:]][[:space:]]*/,/g; s/,,*/,/g; s/^,//; s/,$//'
 }
@@ -1151,6 +1148,16 @@ write_telegram_status() {
     mv -f "$temporary" "$TG_STATUS" || { rm -f "$temporary"; return 1; }
 }
 
+# После смены портов нельзя ставить REDIRECT раньше готовности нового listener.
+telegram_ports_match() {
+    [ "$TG_ENABLED" = 1 ] || return 0
+    tg_pid=$(cat "$TG_PID" 2>/dev/null) || return 1
+    case "$tg_pid" in ''|*[!0-9]*) return 1 ;; esac
+    tg_args=$(tr '\000' ' ' < "$PROC/$tg_pid/cmdline" 2>/dev/null) || return 1
+    case " $tg_args " in *" --port $TG_PORT "*) ;; *) return 1 ;; esac
+    case " $tg_args " in *" --transparent-ports $1 "*) return 0 ;; *) return 1 ;; esac
+}
+
 telegram_ready() {
     component_running r2o-telegram "$TG_PID" || return 1
     snapshot=$("$MANAGER" exec --root "$ROOT" --component r2o-telegram -- \
@@ -1264,10 +1271,14 @@ telegram_start_locked() {
     fi
     [ -x "$MANAGER" ] || return 1
     [ -x "$TG_FIREWALL" ] || { write_telegram_status error; say "нет Telegram firewall adapter $TG_FIREWALL"; return 1; }
+    if [ "$TG_ENABLED" = 1 ]; then
+        tg_ports=$("$TG_FIREWALL" ports) || { write_telegram_status error; return 1; }
+        [ -n "$tg_ports" ] || return 1
+    fi
     prepare_dirs || return 1
     log_maintenance_start || say "ротация журналов не запустилась"
     if component_running r2o-telegram "$TG_PID"; then
-        if telegram_ready; then
+        if telegram_ready && telegram_ports_match "${tg_ports:-}"; then
             telegram_apply_firewall
             return $?
         fi
@@ -1287,7 +1298,7 @@ telegram_start_locked() {
     if [ "$TG_ENABLED" = 1 ]; then
         R2O_TG_DC_MAP_SYNC="$TG_FIREWALL"
         export R2O_TG_DC_MAP_SYNC
-        set -- "$@" --transparent-ports "$(tg_ports_csv)" --transparent-cidrs "$(tg_cidrs_csv)"
+        set -- "$@" --transparent-ports "$tg_ports" --transparent-cidrs "$(tg_cidrs_csv)"
     else
         unset R2O_TG_DC_MAP_SYNC
         set -- "$@" --no-transparent
@@ -1394,8 +1405,8 @@ telegram_disable() { telegram_set_mode TG_ENABLED 0; }
 
 telegram_restart() {
     telegram_lock || return 1
-    if [ "${1:-}" != settings ] && telegram_ready; then
-        telegram_apply_firewall
+    if [ "${1:-}" != settings ]; then
+        telegram_start_locked
         result=$?
     else
         telegram_stop_locked && telegram_start_locked
@@ -1481,6 +1492,13 @@ telegram_reapply() (
     trap telegram_unlock EXIT
     telegram_configured || exit 0
     if telegram_ready; then
+        if [ "$TG_ENABLED" = 1 ]; then
+            wanted_ports=$("$TG_FIREWALL" ports) || exit 1
+            if ! telegram_ports_match "$wanted_ports"; then
+                telegram_start_locked
+                exit $?
+            fi
+        fi
         telegram_apply_firewall "${1:-heal}"
     elif ! component_running r2o-telegram "$TG_PID"; then
         "$TG_FIREWALL" stop

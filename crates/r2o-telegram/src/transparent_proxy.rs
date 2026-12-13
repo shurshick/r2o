@@ -46,6 +46,18 @@ pub(crate) fn resolve_intercept(
     init: &transparent::ClientInit,
     repaired_prefix: bool,
 ) -> Result<(u32, bool, WorkerPort), &'static str> {
+    // Port 80 identifies neither HTTP nor a particular MTProto transport.
+    // Accept only parsed obfuscated2 within the same policy as REDIRECT.
+    if destination.port() == 80
+        && (config.port == 80
+            || !transparent::destination_allowed(
+                destination,
+                &config.transparent_ports,
+                &config.transparent_cidrs,
+            ))
+    {
+        return Err("port_not_allowed");
+    }
     let (ep, source) =
         match map.resolve_transparent_client(destination.ip(), destination.port(), init) {
             Ok(value) => value,
@@ -90,6 +102,11 @@ pub(crate) fn resolve_intercept(
                 });
             }
         };
+    // Neither CF Proxy nor the current Worker has an exact-port-80 route.
+    // Never silently remap a port-restricted option to standard WSS.
+    if destination.port() == 80 && ep.this_port_only {
+        return Err("unsupported_worker_port");
+    }
     let (dc, media, worker_only) = match transparent::select_transparent_route(init, Some(&ep)) {
         TransparentSelection::Wss { dc, is_media } => (dc, is_media, false),
         TransparentSelection::WorkerOnly { dc, is_media } => (dc, is_media, true),
@@ -181,11 +198,13 @@ pub async fn handle_transparent_client_with_runtime(
         "[{}] исходное назначение прозрачного потока: {}",
         peer, destination
     );
-    if !transparent::destination_allowed(
-        destination,
-        &config.transparent_ports,
-        &config.transparent_cidrs,
-    ) {
+    if destination.port() == config.port
+        || !transparent::destination_allowed(
+            destination,
+            &config.transparent_ports,
+            &config.transparent_cidrs,
+        )
+    {
         debug!(
             "[{}] прозрачное перенаправление отклонено политикой портов/CIDR/self-dial: {}",
             peer, destination
@@ -390,13 +409,13 @@ mod tests {
     }
 
     #[test]
-    fn dc2_media_443_and_5222_ignore_unsecret_padding_without_weakening_proxy_checks() {
+    fn dc2_media_80_443_and_5222_ignore_unsecret_padding_without_weakening_proxy_checks() {
         use crate::crypto::{ProtoTag, generate_client_handshake, generate_relay_init};
         use crate::transparent::{parse_client_init, parse_client_init_with_secrets};
 
         let store = DcMapStore::without_cache("unused");
         let address = "149.154.167.151".parse().unwrap();
-        for port in [443, 5222] {
+        for port in [80, 443, 5222] {
             for padding in [0, 222, 572, -222, -572] {
                 let packet = generate_relay_init(ProtoTag::Intermediate, padding);
                 let init = parse_client_init(&packet).unwrap();

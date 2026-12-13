@@ -35,7 +35,7 @@ EOF
 chmod 0755 "$TEMP/init-wrapper"
 mkdir -p "$TEMP/root/releases/test/builds" "$TEMP/root/state"
 cp "$TG_BIN" "$TEMP/root/releases/test/builds/r2o-telegram-linux-test"
-printf 'TG_ENABLED=0\nTG_MODE=local\nTG_PORT=30443\nSTATE_DIR=%s\n' \
+printf 'TG_ENABLED=0\nTG_MODE=local\nTG_PORT=30443\nTG_TCP_PORTS="443 5222 80"\nSTATE_DIR=%s\n' \
     "$TEMP/root/state" > "$TEMP/root/config"
 
 cat > "$TEMP/manager" <<'EOF'
@@ -71,6 +71,7 @@ esac
 EOF
 cat > "$TEMP/tg-firewall" <<'EOF'
 #!/bin/sh
+if [ "$1" = ports ]; then exec "$R2O_TG_PORT_ADAPTER" ports; fi
 printf '%s\n' "$1" >> "$TG_FW_CALLS"
 [ "$1" != stop ] || [ -z "${R2O_TG_FIREWALL_FAIL:-}" ] || [ ! -e "$R2O_TG_FIREWALL_FAIL" ] || exit 1
 exit 0
@@ -80,7 +81,7 @@ chmod 0755 "$TEMP/manager" "$TEMP/tg-firewall"
 run_service() {
     env R2O_DIR="$TEMP/root" R2O_CONFIG="$TEMP/root/config" \
         R2O_MANAGER="$TEMP/manager" R2O_TG_TEST_BINARY="$TEMP/root/releases/test/builds/r2o-telegram-linux-test" \
-        R2O_TG_FIREWALL="$TEMP/tg-firewall" R2O_PROC=/proc \
+        R2O_TG_PORT_ADAPTER="$ROOT/router/r2o-tg-firewall.sh" R2O_TG_FIREWALL="$TEMP/tg-firewall" R2O_PROC=/proc \
         R2O_INIT="$TEMP/init-wrapper" \
         R2O_TG_MANAGER_FAIL="$TEMP/manager-fail" \
         R2O_TG_FIREWALL_FAIL="$TEMP/firewall-fail" \
@@ -97,6 +98,8 @@ run_service telegram-enable
 grep -q '^TG_ENABLED=1$' "$TEMP/root/config"
 grep -q '^local$' "$TEMP/root/state/telegram.status"
 [ -s "$TEMP/root/run/r2o-telegram.pid" ]
+listener_pid=$(cat "$TEMP/root/run/r2o-telegram.pid")
+tr '\000' ' ' < "/proc/$listener_pid/cmdline" | grep -qF -- '--transparent-ports 443,5222,80 ' || fail "порты listener расходятся с настройкой"
 [ -s "$TEMP/root/run/r2o-telegram-watchdog.pid" ]
 run_service telegram-check
 ! grep -q -- --check-extended "$TEMP/tg-check-args" || fail "обычная проверка запустила расширенную"

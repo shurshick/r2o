@@ -33,7 +33,8 @@ case "$1 ${2:-}" in
     "list set")
         [ -f "$NFT_STATE/last-transaction" ] || exit 1
         elements=$(awk -v set="$5" '$1 == "add" && $2 == "element" && $5 == set { line=$0; sub(/^add element [^ ]+ [^ ]+ [^ ]+ [^ ]+ [{][[:space:]]*/, "", line); sub(/[[:space:]]*[}][[:space:]]*$/, "", line); print line }' "$NFT_STATE/last-transaction")
-        [ -n "$elements" ] || exit 1
+        # Пустой набор существует и не содержит строки elements.
+        if [ -z "$elements" ]; then printf 'set %s { }\n' "$5"; exit 0; fi
         printf 'set %s { elements = { %s }; }\n' "$5" "$elements" ;;
     "delete table") [ -e "$NFT_STATE/${3}_$4" ] || exit 1; rm -f "$NFT_STATE/${3}_$4" ;;
     *) exit 0 ;;
@@ -65,7 +66,24 @@ for rule in \
     'ip6 daddr . tcp dport @tg6_pairs counter redirect to :1443'; do
     printf '%s\n' "$rules" | grep -qF "$rule" || fail "отсутствует перенаправление: $rule"
 done
-[ "$(printf '%s\n' "$rules" | grep -c 'redirect to :1443')" -eq 12 ] || fail "число правил перенаправления не равно 12"
+if table | grep -qF 'tcp dport 80 '; then fail "перехват порта 80 включён без настройки"; fi
+
+[ "$(run_tg env TG_TCP_PORTS='443 5222,80 80' sh "$TG_FW" ports)" = 443,5222,80 ]
+if run_tg env TG_TCP_PORTS='80 443' TG_PORT=80 sh "$TG_FW" heal 2>/dev/null; then fail "listener в списке перехвата"; fi
+if run_tg env TG_TCP_PORTS='80 8080' sh "$TG_FW" heal 2>/dev/null; then fail "неподдерживаемый порт"; fi
+printf 'TG_TCP_PORTS="443 5222 80"\n' > "$TEMP/tg-config"
+[ "$(run_tg env R2O_CONFIG="$TEMP/tg-config" sh "$TG_FW" ports)" = 443,5222,80 ]
+run_tg env TG_TCP_PORTS='443 5222,80 80' sh "$TG_FW" heal
+[ "$(table | grep -cF 'tcp dport 80 redirect to :1443')" -eq 4 ]
+sed -i 's/meta mark 0x31 /meta mark 0x00000031 /; s/_pairs counter redirect/_pairs counter packets 12 bytes 800 redirect/' "$TEMP/nft/inet_r2o_tg"
+: > "$TEMP/nft/calls"
+run_tg env TG_TCP_PORTS='80 443 5222' sh "$TG_FW" heal
+! grep -q '^-f' "$TEMP/nft/calls" || fail "повторное применение без изменений"
+sed -i 's/ip6 daddr @tg6 tcp dport 80/ip6 daddr @tg6 tcp dport 443/g' "$TEMP/nft/inet_r2o_tg"
+run_tg env TG_TCP_PORTS='443 5222 80' sh "$TG_FW" heal
+[ "$(table | grep -cF 'ip6 daddr @tg6 tcp dport 80 redirect to :1443')" -eq 2 ]
+run_tg sh "$TG_FW" heal
+if table | grep -qF 'tcp dport 80 '; then fail "лишний порт"; fi
 
 MANIFEST=$TEMP/telegram-dc-endpoints.tsv
 printf 'r2o-tg-dc-options-v1 1 2\n149.154.175.52 443\n2001:67c:4e8::1 5222\n' > "$MANIFEST"
@@ -77,6 +95,12 @@ grep -qF 'flush set inet r2o_tg tg4_pairs' "$TEMP/nft/last-transaction" || fail 
 grep -qF 'flush set inet r2o_tg tg6_pairs' "$TEMP/nft/last-transaction" || fail "пакет не очищает набор IPv6 пар"
 grep -qF 'add element inet r2o_tg tg4_pairs { 149.154.175.52 . 443 }' "$TEMP/nft/last-transaction" || fail "IPv4-пара не добавлена"
 grep -qF 'add element inet r2o_tg tg6_pairs { 2001:67c:4e8::1 . 5222 }' "$TEMP/nft/last-transaction" || fail "IPv6-пара не добавлена"
+printf '203.0.113.42 80\n' >> "$MANIFEST"
+run_tg env TG_TCP_PORTS='80 5222' R2O_TG_DC_MAP_ENDPOINTS_PATH="$MANIFEST" sh "$TG_FW" heal
+grep -qF '2001:67c:4e8::1 . 5222' "$TEMP/nft/last-transaction"
+if grep -qE ' \. (80|443) ' "$TEMP/nft/last-transaction"; then fail "пара расширяет перехват или возвращает старый порт"; fi
+run_tg env R2O_TG_DC_MAP_ENDPOINTS_PATH="$MANIFEST" sh "$TG_FW" heal
+grep -qF '149.154.175.52 . 443' "$TEMP/nft/last-transaction"
 cp "$TEMP/nft/last-transaction" "$TEMP/nft/expected-transaction"
 
 printf 'r2o-tg-dc-options-v1 1 2\n149.154.175.52 81\n' > "$MANIFEST"
@@ -230,6 +254,18 @@ export NO_IPV6_NAT=0
 run_iptables heal
 grep -qF -- '-d 2001:67c:4e8::1/128 -p tcp -m tcp --dport 443 -j REDIRECT --to-ports 1443' "$v6"
 grep -qF -- '! --mark 0x31' "$v4"
+export TG_TCP_PORTS='80,5222'
+run_iptables heal
+for f in "$v4" "$v6"; do
+    grep -qF -- '--dport 80 -j REDIRECT' "$f"
+    if grep -qF -- '--dport 443 ' "$f"; then fail "устаревший порт карты или CIDR"; fi
+done
+sed -i '/--dport 80 /d' "$v4"
+run_iptables heal
+grep -qF -- '--dport 80 -j REDIRECT' "$v4"
+unset TG_TCP_PORTS
+run_iptables heal
+if grep -qF -- '--dport 80 ' "$v4" "$v6"; then fail "устаревший TCP 80"; fi
 cp "$v6" "$TEMP/last-good"
 printf 'r2o-tg-dc-options-v1 1 3
 149.154.175.53 443

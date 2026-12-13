@@ -141,9 +141,8 @@ pub fn endpoint_pairs(snapshot: &DcSnapshot, allowed_ports: &[u16]) -> Vec<(IpAd
             allowed_ports.to_vec()
         };
         for port in ports {
-            if port == 0
-                || port == 80
-                || !allowed_ports.contains(&port)
+            if !crate::transparent::supports_destination_port(port, allowed_ports)
+                || (port == 80 && (endpoint.this_port_only || endpoint.tcpo_only || endpoint.cdn))
                 || (endpoint.this_port_only && port != endpoint.port)
             {
                 continue;
@@ -1047,6 +1046,8 @@ mod tests {
         endpoints.push(legacy_port);
 
         let pairs = endpoint_pairs(&complete(endpoints), &[80, 443, 5222]);
+        assert!(!pairs.contains(&("149.154.175.52".parse().unwrap(), 80)));
+        assert!(pairs.contains(&("2001:db8::4".parse().unwrap(), 80)));
         assert!(pairs.contains(&("149.154.175.52".parse().unwrap(), 443)));
         assert!(pairs.contains(&("149.154.175.52".parse().unwrap(), 5222)));
         assert!(pairs.contains(&("149.154.167.151".parse().unwrap(), 5222)));
@@ -1063,7 +1064,7 @@ mod tests {
         let directory = test_directory("endpoint-manifest");
         let path = directory.join("telegram-dc-endpoints.tsv");
         let snapshot = current_complete(primary_endpoints_at(unix_time()));
-        let count = write_endpoint_manifest(&path, &snapshot, &[80, 443, 5222]).unwrap();
+        let count = write_endpoint_manifest(&path, &snapshot, &[443, 5222]).unwrap();
         let previous = fs::read_to_string(&path).unwrap();
         assert_eq!(count, 10);
         assert!(previous.starts_with("r2o-tg-dc-options-v1 "));

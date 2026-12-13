@@ -50,6 +50,9 @@ impl RouterPolicy for Policy {
     fn original_destination(&self, stream: &TcpStream) -> Option<SocketAddr> {
         let address = transparent::original_destination(stream).ok()?;
         let address = SocketAddr::new(address.ip().to_canonical(), address.port());
+        if address.port() == self.config.port {
+            return None;
+        }
         let in_policy = transparent::destination_allowed(
             address,
             &self.config.transparent_ports,
@@ -73,7 +76,7 @@ impl RouterPolicy for Policy {
         let secrets = map.handshake_secrets_for(destination.ip(), destination.port());
         // Some iOS builds put the plain Abridged marker in the random prefix.
         // Byte zero is outside both AES keys/IVs. Keep every other prefix check.
-        let abridged_prefix = header[0] == 0xef;
+        let abridged_prefix = destination.port() != 80 && header[0] == 0xef;
         if abridged_prefix {
             header[0] = 0;
         }
@@ -745,7 +748,7 @@ mod tests {
 
     fn intercept_policy(worker: &str) -> Policy {
         let config = Config::try_from_cli_line(
-            &format!("--transparent-ports 443,5222 --transparent-cidrs 149.154.160.0/20,91.108.56.0/22,93.184.216.0/24 --cf-worker-domain {worker} --cf-domain reserve.example --cf-ip 127.0.0.1 --cf-transport plain"),
+            &format!("--transparent-ports 443,5222,80 --transparent-cidrs 149.154.160.0/20,91.108.56.0/22,93.184.216.0/24 --cf-worker-domain {worker} --cf-domain reserve.example --cf-ip 127.0.0.1 --cf-transport plain"),
         ).unwrap();
         let runtime = Runtime::new(crate::outbound::OutboundConnector::direct())
             .with_cf_ips(config.cf_ips.clone())
@@ -772,6 +775,7 @@ mod tests {
             "91.108.56.140:80",
             "127.0.0.1:443",
             "149.154.165.136:5222",
+            "149.154.165.136:80",
         ] {
             assert!(
                 policy
@@ -806,12 +810,13 @@ mod tests {
         };
         const RESPONSE_SIZE: usize = 4 + 24 + 64 * 1024;
         let policy = intercept_policy("exact-worker.example");
-        for (ip, expected_dc) in [
-            ("149.154.165.136", -4),
-            ("91.108.56.140", 5),
-            ("91.108.56.142", 0),
+        for (ip, incoming_port, expected_dc) in [
+            ("149.154.165.136", 443, -4),
+            ("149.154.167.151", 80, -2),
+            ("91.108.56.140", 443, 5),
+            ("91.108.56.142", 443, 0),
         ] {
-            let destination = SocketAddr::new(ip.parse().unwrap(), 443);
+            let destination = SocketAddr::new(ip.parse().unwrap(), incoming_port);
             // The final bytes of an ordinary obfuscated2 header are padding,
             // not a request for DC2.
             let mut header = crate::crypto::generate_relay_init(ProtoTag::Intermediate, -2);
@@ -844,6 +849,7 @@ mod tests {
                         let suffix = match dc_idx {
                             0 => "",
                             -4 => "&dc=4&media=1",
+                            -2 => "&dc=2&media=1",
                             5 => "&dc=5&media=0",
                             _ => unreachable!(),
                         };
@@ -1195,6 +1201,51 @@ mod tests {
         }
         for sensitive in ["private", ".example", "127.0.0.1", ":31789"] {
             assert!(!row.to_string().contains(sensitive));
+        }
+    }
+
+    #[test]
+    fn port_80_requires_enabled_mapped_obfuscated_transport() {
+        let mut policy = Policy {
+            config: Arc::new(Config::try_from_cli_line("r2o-telegram").unwrap()),
+            runtime: Arc::new(Runtime::new(crate::outbound::OutboundConnector::direct())),
+            interception_ip: None,
+        };
+        let known = "149.154.175.100:80".parse().unwrap();
+        let init = crate::crypto::generate_relay_init(ProtoTag::Intermediate, -3);
+        assert!(policy.intercepted_route(known, &mut init.clone()).is_none());
+        policy.config = Arc::new(
+            Config::try_from_cli_line(
+                "r2o-telegram --transparent-ports 80,443,5222 --transparent-cidrs 149.154.160.0/20",
+            )
+            .unwrap(),
+        );
+        for tag in [
+            ProtoTag::Abridged,
+            ProtoTag::Intermediate,
+            ProtoTag::PaddedIntermediate,
+        ] {
+            let init = crate::crypto::generate_relay_init(tag, -3);
+            let mut input = init;
+            assert!(matches!(
+                policy.intercepted_route(known, &mut input),
+                Some(InterceptedRoute::Tunnel {
+                    worker_port: WorkerPort::Standard,
+                    ..
+                })
+            ));
+            assert_eq!(input, init);
+            for prefix in [*b"POST", *b"GET ", [0xef; 4], [0xee; 4], [0xdd; 4]] {
+                input[..4].copy_from_slice(&prefix);
+                assert!(policy.intercepted_route(known, &mut input).is_none());
+            }
+        }
+        for address in ["149.154.165.254:80", "127.0.0.1:80", "91.108.56.137:80"] {
+            assert!(
+                policy
+                    .intercepted_route(address.parse().unwrap(), &mut init.clone())
+                    .is_none()
+            );
         }
     }
 

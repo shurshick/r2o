@@ -260,8 +260,12 @@ fn прозрачный_режим_отличает_tls_и_неизвестны�
 }
 
 #[test]
-fn transparent_policy_never_accepts_tcp_80_even_if_legacy_cli_configures_it() {
+fn transparent_policy_accepts_tcp_80_only_when_configured() {
     assert!(!r2o_telegram::transparent::supports_destination_port(
+        80,
+        &[443, 5222]
+    ));
+    assert!(r2o_telegram::transparent::supports_destination_port(
         80,
         &[80, 443, 5222]
     ));

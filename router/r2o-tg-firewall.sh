@@ -13,7 +13,23 @@ PAIR4=r2o_tg_pair4
 PAIR6=r2o_tg_pair6
 DC_MAP_ENDPOINTS=${R2O_TG_DC_MAP_ENDPOINTS_PATH:-$ROOT/state/telegram-dc-endpoints.tsv}
 PORT=${TG_PORT:-1443}
-TCP_PORTS="443 5222"
+# Одна нормализация для argv listener, правил и карты. Stop всегда доступен.
+TCP_PORTS=
+if [ "${1:-}" != stop ]; then
+    TCP_PORTS=$(printf '%s\n' "${TG_TCP_PORTS:-443 5222}" | awk -v listener="$PORT" '
+        BEGIN { FS = "[,[:space:]]+" }
+        { for (i=1;i<=NF;i++) {
+            if ($i == "") continue
+            if ($i !~ /^(80|443|5222)$/ || $i == listener) exit 1
+            if (!seen[$i]++) ports = ports (ports ? " " : "") $i
+        } }
+        END { if (!ports) exit 1; print ports }
+    ') || { echo "неверный TG_TCP_PORTS: допустимы 443, 5222, 80 кроме TG_PORT" >&2; exit 2; }
+    if [ "${1:-}" = ports ]; then
+        printf '%s\n' "$TCP_PORTS" | tr ' ' ','
+        exit 0
+    fi
+fi
 OUTBOUND_MARK=0x31
 OUTBOUND_COMMENT=r2o-tg-outbound
 CIDRS4="149.154.160.0/20 91.108.4.0/22 91.108.8.0/22 91.108.12.0/22 91.108.16.0/22 91.108.20.0/22 91.108.56.0/22 91.105.192.0/23 95.161.64.0/20 185.76.151.0/24"
@@ -133,13 +149,38 @@ table inet $NFT_TABLE {
 EOF2
 }
 
+# Каждый hook должен содержать по одному правилу для каждой семьи и
+# порта, а также для каждой карты пар. Лишнее правило тоже требует heal.
+nft_redirects_match() {
+    printf '%s\n' "$listed" | awk -v ports="$1" -v listener=":$PORT" '
+        BEGIN {
+            n=split(ports, port, " ")
+            for (c=1;c<=2;c++) for (f=4;f<=6;f+=2) {
+                chain=(c==1 ? "pre" : "out")
+                ip=(f==4 ? "ip" : "ip6")
+                for(i=1;i<=n;i++) want[chain,ip " daddr @tg" f " tcp dport " port[i]]=1
+                want[chain,ip " daddr . tcp dport @tg" f "_pairs counter"]=1
+            }
+        }
+        $1=="chain" { chain=$2 }
+        /redirect to/ {
+            if ($NF!=listener) bad=1
+            sub(/^[[:space:]]+/, "")
+            sub(/ redirect to .*/, "")
+            sub(/ counter packets [0-9]+ bytes [0-9]+$/, " counter")
+            if (--want[chain,$0]!=0) bad=1
+        }
+        END { for (key in want) if (want[key]) bad=1; exit bad+0 }
+    '
+}
+
 nft_owned() {
     listed=$(nft list table inet "$NFT_TABLE" 2>/dev/null) || return 1
     printf '%s\n' "$listed" | grep -F -q 'comment "r2o-managed"' && return 0
     # Предыдущая таблица r2o имела то же имя и точный набор перенаправлений.
     # Разрешить однократное обновление этой формы; чужие таблицы не трогать.
-    [ "$(printf '%s\n' "$listed" | grep -c "redirect to :$PORT")" -eq 12 ] || return 1
-    [ "$(printf '%s\n' "$listed" | grep -c 'meta mark 0x31 return')" -eq 1 ] || return 1
+    nft_redirects_match "443 5222" || return 1
+    [ "$(printf '%s\n' "$listed" | grep -c 'meta mark 0x0*31 return')" -eq 1 ] || return 1
     [ "$(printf '%s\n' "$listed" | grep -c 'reject with tcp reset')" -eq 0 ]
 }
 
@@ -154,13 +195,8 @@ nft_installed() {
         [ "$(printf '%s\n' "$listed" | grep -c "r2o-user-$USER_STAMP")" -eq "$USER_RULES" ] || return 1
     elif printf '%s\n' "$listed" | grep -q 'r2o-user-'; then return 1
     fi
-    [ "$(printf '%s\n' "$listed" | grep -c "redirect to :$PORT")" -eq 12 ] || return 1
-    for port in $TCP_PORTS; do
-        [ "$(printf '%s\n' "$listed" | grep -cF "tcp dport $port redirect to :$PORT")" -eq 4 ] || return 1
-    done
-    [ "$(printf '%s\n' "$listed" | grep -c "meta mark $OUTBOUND_MARK return")" -eq 1 ] &&
-        [ "$(printf '%s\n' "$listed" | grep -cF 'ip daddr . tcp dport @tg4_pairs counter redirect')" -eq 2 ] &&
-        [ "$(printf '%s\n' "$listed" | grep -cF 'ip6 daddr . tcp dport @tg6_pairs counter redirect')" -eq 2 ] &&
+    nft_redirects_match "$TCP_PORTS" || return 1
+    [ "$(printf '%s\n' "$listed" | grep -c 'meta mark 0x0*31 return')" -eq 1 ] &&
         [ "$(printf '%s\n' "$listed" | grep -c 'reject with tcp reset')" -eq 0 ]
 }
 
@@ -188,6 +224,8 @@ nft_up() {
     rm -f "$f"
     # Не оставляем прежний безусловный перехват при отказе нового фильтра.
     if [ "$rc" != 0 ] && [ "$MARKS" != all ]; then nft_stop || return 1; fi
+    # Пересоздание таблицы при смене портов уничтожает прежние наборы.
+    if [ "$rc" = 0 ] && [ -n "$DC_MAP_RECORDS" ]; then nft_sync_dc_map || return 1; fi
     return "$rc"
 }
 
@@ -492,7 +530,7 @@ manifest_records() {
             next
         }
         {
-            if (pairs >= 1024 || NF != 2 || $2 !~ /^[0-9]+$/ || !($2 in allowed_port)) {
+            if (pairs >= 1024 || NF != 2 || $2 !~ /^(80|443|5222)$/) {
                 invalid = 1
                 exit 1
             }
@@ -502,8 +540,10 @@ manifest_records() {
                 if ($1 !~ /^[0-9.]+$/ || split($1, octets, ".") != 4) { invalid = 1; exit 1 }
                 for (i = 1; i <= 4; i++) if (octets[i] !~ /^[0-9]+$/ || octets[i] > 255) { invalid = 1; exit 1 }
             }
-            print $1, $2
             pairs++
+            # Старая карта не должна возвращать исключённый порт. Для TCP 80
+            # достаточно CIDR-правил, пары не расширяют область перехвата.
+            if ($2 != 80 && ($2 in allowed_port)) print $1, $2
         }
         END { if (invalid || !header || !pairs) exit 1 }
     ' "$DC_MAP_ENDPOINTS"
@@ -634,7 +674,7 @@ case "${1:-}" in
         fi
         exit "$result" ;;
     sync-dc-map)
-        [ -n "$DC_MAP_RECORDS" ] || exit 0
+        [ -f "$DC_MAP_ENDPOINTS" ] || exit 0
         if [ "$FW" = nft ]; then
             if nft_owned; then nft_sync_dc_map; fi
         else
