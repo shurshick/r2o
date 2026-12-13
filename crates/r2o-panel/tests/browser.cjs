@@ -170,6 +170,44 @@ async function verifyPanelInteraction(call, evaluate, press) {
     await evaluate(`window.fetch = workerTest.original; delete window.workerTest;
       document.querySelector('[aria-labelledby="tg-worker-title"]').close()`);
   }
+  // Use the real embedded panel and its temporary config. Saving an uncommitted
+  // field used to restart Telegram with an empty list.
+  async function openWorkers() {
+    await waitFor(() => evaluate("!!document.querySelector('[data-control=telegram-workers]:enabled')"), "редактирование Worker");
+    await evaluate("document.querySelector('[data-control=telegram-workers]').click()");
+    await waitFor(() => evaluate("!!document.querySelector('.tg-worker-dialog[open] [data-worker-input]:enabled')"), "поле Worker");
+    await evaluate("document.querySelector('[data-worker-input]').focus()");
+  }
+  await openWorkers();
+  await call("Input.insertText", {text: "https://invalid.example/path"});
+  await evaluate("document.querySelector('[data-worker-save]').click()");
+  assert.equal(await evaluate("document.activeElement.matches('[data-worker-input][aria-invalid=true]')"), true);
+  await evaluate("document.querySelector('[data-worker-input]').select()");
+  await call("Input.insertText", {text: "https://First.Test.Workers.Dev/"});
+  await evaluate("document.querySelector('[data-worker-save]').click()");
+  await waitFor(() => evaluate(`!document.querySelector('.tg-worker-dialog').open &&
+    document.querySelector('[data-tg-setting-workers]').textContent.includes('first.test.workers.dev')`), "сохранён первый Worker");
+  assert.match(await evaluate("document.querySelector('[data-tg-setting-workers]').textContent"), /Приоритет перед CF Proxy/);
+  await waitFor(() => evaluate("!!document.querySelector('[data-control=telegram-cf-proxy]:enabled')"), "редактирование CF Proxy");
+  await evaluate("document.querySelector('[data-control=telegram-cf-proxy]').click()");
+  await waitFor(() => evaluate("!!document.querySelector('.tg-proxy-section-head button:enabled')"), "свой домен CF Proxy");
+  await evaluate("document.querySelector('.tg-proxy-section-head button').click()");
+  await call("Input.insertText", {text: "relay.example"});
+  await evaluate("document.querySelector('.tg-proxy-form button[type=submit]').click()");
+  await waitFor(() => evaluate(`!document.querySelector('.tg-proxy-form') &&
+    document.querySelector('[data-tg-setting-proxy]').textContent.includes('relay.example')`), "свой домен виден в смешанном режиме");
+  await openWorkers();
+  assert.match(await evaluate("document.querySelector('[data-worker-list]').textContent"), /^first\.test\.workers\.dev/);
+  await call("Input.insertText", {text: "first.test.workers.dev"});
+  await evaluate("document.querySelector('[data-worker-save]').click()");
+  assert.equal(await evaluate("document.activeElement.matches('[data-worker-input][aria-invalid=true]')"), true);
+  await evaluate("document.querySelector('[data-worker-input]').select()");
+  await call("Input.insertText", {text: "second.test.workers.dev"});
+  await evaluate("document.querySelector('[data-worker-add]').click(); document.querySelector('[data-worker-save]').click()");
+  await waitFor(() => evaluate("!document.querySelector('.tg-worker-dialog').open"), "сохранён второй Worker");
+  assert.deepEqual(await evaluate("fetch('/api/telegram/workers').then(r=>r.json()).then(r=>r.domains)"),
+    ["first.test.workers.dev", "second.test.workers.dev"]);
+  assert.deepEqual(await evaluate("fetch('/api/telegram/cf-proxy').then(r=>r.json()).then(r=>r.domains)"), ["relay.example"]);
   await evaluate(`(() => {
     window.diagTest = { original: window.fetch, reports: 0 };
     window.fetch = (url, opts) => {

@@ -85,11 +85,16 @@ impl RouterPolicy for Policy {
         let Some(init) = transparent::parse_client_init_with_secrets(header, &secrets) else {
             return reject("invalid_handshake");
         };
-        let (dc, is_media, worker_port) =
-            match transparent_proxy::resolve_intercept(map, destination, &init, abridged_prefix) {
-                Ok(route) => route,
-                Err(reason) => return reject(reason),
-            };
+        let (dc, is_media, worker_port) = match transparent_proxy::resolve_intercept(
+            map,
+            &self.config,
+            destination,
+            &init,
+            abridged_prefix,
+        ) {
+            Ok(route) => route,
+            Err(reason) => return reject(reason),
+        };
         let dc = i16::try_from(dc).ok()?;
         let dc_idx = if is_media { -dc } else { dc };
         let proto = match init.proto {
@@ -203,6 +208,7 @@ impl RouterPolicy for Policy {
                             pending: Mutex::new(WssResponse::default()),
                             request: Notify::new(),
                             watch_media: media
+                                || dc == 0
                                 || (intercepted
                                     && transparent_proxy::dc_candidate_for_unmapped(destination)
                                         == Some(dc)),
@@ -558,6 +564,9 @@ pub(crate) async fn run(
             .stats()
             .set_dc_map(snapshot.config_date as u64, snapshot.fetched_at);
     }
+    runtime
+        .stats()
+        .set_configured_workers(config.cf_worker_domains());
     let domains = runtime.cf_domains();
     runtime
         .stats()
@@ -704,6 +713,237 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::MetadataExt;
     use std::sync::Barrier;
+
+    fn intercept_policy(worker: &str) -> Policy {
+        let config = Config::try_from_cli_line(
+            &format!("--transparent-ports 443,5222 --transparent-cidrs 149.154.160.0/20,91.108.56.0/22,93.184.216.0/24 --cf-worker-domain {worker} --cf-domain reserve.example --cf-ip 127.0.0.1 --cf-transport plain"),
+        ).unwrap();
+        let runtime = Runtime::new(crate::outbound::OutboundConnector::direct())
+            .with_cf_ips(config.cf_ips.clone())
+            .with_cf_transport(config.cf_transport)
+            .with_cf_worker_domains(config.cf_worker_domains.clone())
+            .with_cf_domain_pool(config.cf_domains.clone(), false, Default::default());
+        Policy {
+            config: Arc::new(config),
+            runtime: Arc::new(runtime),
+            interception_ip: None,
+        }
+    }
+
+    #[test]
+    fn exact_worker_without_dc_requires_valid_header_and_both_address_policies() {
+        let policy = intercept_policy("exact-worker.example");
+        let header = crate::crypto::generate_relay_init(ProtoTag::Intermediate, -2);
+        // Local policy alone, Telegram ranges alone, and a valid host on an
+        // unverified port must each fail even with a configured Worker.
+        for address in [
+            "93.184.216.34:443",
+            "91.108.8.199:443",
+            "91.108.56.140:5222",
+            "91.108.56.140:80",
+            "127.0.0.1:443",
+            "149.154.165.136:5222",
+        ] {
+            assert!(
+                policy
+                    .intercepted_route(address.parse().unwrap(), &mut header.clone())
+                    .is_none(),
+                "{address}"
+            );
+        }
+        let target = "91.108.56.140:443".parse().unwrap();
+        assert!(policy.intercepted_route(target, &mut [0; 64]).is_none());
+        let mut repaired = header;
+        repaired[0] = 0xef;
+        assert!(policy.intercepted_route(target, &mut repaired).is_none());
+        let mut policy = policy;
+        Arc::get_mut(&mut policy.config)
+            .unwrap()
+            .cf_worker_domains
+            .clear();
+        assert!(
+            policy
+                .intercepted_route(target, &mut header.clone())
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn reported_media_destinations_use_worker_first_and_preserve_original_ip() {
+        use futures_util::{SinkExt, StreamExt};
+        use tungstenite::{
+            Message,
+            handshake::server::{Request, Response},
+        };
+        const RESPONSE_SIZE: usize = 4 + 24 + 64 * 1024;
+        let policy = intercept_policy("exact-worker.example");
+        for (ip, expected_dc) in [("149.154.165.136", -4), ("91.108.56.140", 0)] {
+            let destination = SocketAddr::new(ip.parse().unwrap(), 443);
+            // The final bytes of an ordinary obfuscated2 header are padding,
+            // not a request for DC2.
+            let mut header = crate::crypto::generate_relay_init(ProtoTag::Intermediate, -2);
+            let original = header;
+            let Some(InterceptedRoute::Tunnel {
+                dc_idx,
+                worker_port,
+                proto,
+                ..
+            }) = policy.intercepted_route(destination, &mut header)
+            else {
+                panic!("no route to {ip}");
+            };
+            assert_eq!(dc_idx, expected_dc);
+            assert!(
+                worker_port
+                    == if dc_idx == 0 {
+                        WorkerPort::Require443
+                    } else {
+                        WorkerPort::Standard
+                    }
+            );
+            let edge = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = edge.local_addr().unwrap().port();
+            let server = async {
+                let (conn, _) = edge.accept().await.unwrap();
+                let mut ws =
+                    tokio_tungstenite::accept_hdr_async(conn, |req: &Request, res: Response| {
+                        assert_eq!(req.headers()["Host"], "exact-worker.example");
+                        let suffix = if dc_idx == 0 { "" } else { "&dc=4&media=1" };
+                        assert_eq!(
+                            req.uri().path_and_query().unwrap().as_str(),
+                            format!("/apiws?dst={ip}{suffix}")
+                        );
+                        Ok(res)
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(ws.next().await.unwrap().unwrap().into_data(), original);
+                let mut reply = vec![0x31; RESPONSE_SIZE];
+                reply[..4].copy_from_slice(&((RESPONSE_SIZE - 4) as u32).to_le_bytes());
+                let mut cipher = crate::crypto::direct_server_stream_cipher(&original);
+                crate::crypto::apply_keystream(&mut cipher, &mut reply);
+                for part in reply.chunks(3071) {
+                    ws.send(Message::Binary(part.to_vec())).await.unwrap();
+                }
+            };
+            let client = async {
+                let selected = policy
+                    .select_upstream(RouteRequest {
+                        peer: "127.0.0.1:31789".parse().unwrap(),
+                        destination,
+                        dc: dc_idx.unsigned_abs().into(),
+                        media: dc_idx < 0,
+                        intercepted: true,
+                        worker_port,
+                    })
+                    .await;
+                let Some(RouterUpstream::Ws {
+                    mut stream,
+                    observer,
+                    packet_framing: false,
+                }) = selected
+                else {
+                    panic!("not a Worker tunnel");
+                };
+                observer.start(
+                    proto,
+                    Some(crate::crypto::direct_server_stream_cipher(&header)),
+                );
+                observer.upload(header.len());
+                stream.send(Message::Binary(header.to_vec())).await.unwrap();
+                observer.sent(header.len());
+                let mut count = 0;
+                while count < RESPONSE_SIZE {
+                    let bytes = stream.next().await.unwrap().unwrap().into_data();
+                    observer.download(&bytes);
+                    count += bytes.len();
+                }
+                assert_eq!(count, RESPONSE_SIZE);
+                observer.finished(BridgeEnd::ClientClosed);
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(crate::ws_client::TEST_WS_PORT.scope(port, client), server);
+            })
+            .await
+            .unwrap();
+            let rows: Vec<serde_json::Value> =
+                serde_json::from_slice(&policy.runtime.stats().history_json().unwrap()).unwrap();
+            let row = rows
+                .iter()
+                .rev()
+                .find(|r| r["destination_ip"] == ip && r["route"] == "cloudflare_worker")
+                .unwrap();
+            assert_eq!(row["attempts"].as_array().unwrap().len(), 1);
+            assert_eq!(row["attempts"][0]["destination_ip"], ip);
+            assert_eq!(row["worker"], 1);
+            assert_eq!(row["bytes_from_upstreams"], RESPONSE_SIZE);
+            assert_eq!(row["telegram_response_seen"], true);
+            if dc_idx == 0 {
+                assert!(row["dc"].is_null() && row["is_media"].is_null());
+                assert_eq!(row["dc_lookup"], "address_not_listed");
+                assert_eq!(row["route_reason"], "require_worker_443");
+            } else {
+                assert_eq!(row["dc"], 4);
+                assert_eq!(row["is_media"], true);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_dc_worker_failure_does_not_use_the_configured_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let policy = intercept_policy("failed-worker.example");
+        let destination = "91.108.56.141:443".parse().unwrap();
+        let mut header = crate::crypto::generate_relay_init(ProtoTag::Intermediate, -4);
+        let Some(InterceptedRoute::Tunnel {
+            dc_idx,
+            worker_port,
+            ..
+        }) = policy.intercepted_route(destination, &mut header)
+        else {
+            panic!("no Worker route");
+        };
+        assert_eq!(dc_idx, 0);
+        let edge = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = edge.local_addr().unwrap().port();
+        let server = async {
+            let (mut socket, _) = edge.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            assert!(request.starts_with(b"GET /apiws?dst=91.108.56.141 HTTP/"));
+            socket
+                .write_all(b"HTTP/1.1 504 Timeout\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let request = RouteRequest {
+            peer: "127.0.0.1:31234".parse().unwrap(),
+            destination,
+            dc: 0,
+            media: false,
+            intercepted: true,
+            worker_port,
+        };
+        let dial = crate::ws_client::TEST_WS_PORT.scope(port, policy.select_upstream(request));
+        let (selected, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(dial, server) })
+                .await
+                .unwrap();
+        assert!(selected.is_none());
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&policy.runtime.stats().history_json().unwrap()).unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r["destination_ip"] == "91.108.56.141")
+            .unwrap();
+        assert!(row["dc"].is_null() && row["route"].is_null());
+        assert_eq!(row["attempts"].as_array().unwrap().len(), 1);
+        assert_eq!(row["attempts"][0]["transport"], "cloudflare_worker");
+        assert_eq!(row["attempts"][0]["http_status"], 504);
+        assert_eq!(row["end"], "cf_exhausted");
+    }
 
     #[test]
     fn unlisted_destination_is_rejected_with_evidence_before_dial() {

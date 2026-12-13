@@ -37,10 +37,11 @@ async fn read_initial_prefix(
     Ok(prefix)
 }
 
-// Both listeners must enforce the same destination policy. Unverified DC hints
-// are never enough to send traffic to a Worker or to a different DC.
+// Both listeners must enforce the same destination policy. An ordinary
+// obfuscated2 header carries no trusted DC. Never use its padding to pick one.
 pub(crate) fn resolve_intercept(
     map: &DcMapStore,
+    config: &Config,
     destination: SocketAddr,
     init: &transparent::ClientInit,
     repaired_prefix: bool,
@@ -58,9 +59,26 @@ pub(crate) fn resolve_intercept(
                 if !repaired_prefix
                     && !init.used_official_secret
                     && error == RouteLookupError::AddressNotListed
-                    && let Some(dc) = dc_candidate_for_unmapped(destination)
+                    && destination.port() == 443
                 {
-                    return Ok((dc, init.is_media, WorkerPort::Standard));
+                    if let Some(dc) = dc_candidate_for_unmapped(destination) {
+                        return Ok((dc, init.is_media, WorkerPort::Standard));
+                    }
+                    // A Worker can carry the original bytes to the identical IP:443
+                    // without a DC. Require both the local policy and Telegram's ranges.
+                    // Zero is internal only; no KWS, media alternate or TCP fallback.
+                    if !config.cf_worker_domains().is_empty()
+                        && transparent::destination_allowed(
+                            destination,
+                            &config.transparent_ports,
+                            &config.transparent_cidrs,
+                        )
+                        && tg_ws_proxy_rs::inbound::socks::is_telegram(
+                            destination.ip().to_canonical(),
+                        )
+                    {
+                        return Ok((0, false, WorkerPort::Require443));
+                    }
                 }
                 return Err(match error {
                     RouteLookupError::AddressNotListed => "address_not_listed",
@@ -236,7 +254,7 @@ pub async fn handle_transparent_client_with_runtime(
         return;
     };
     let (dc, is_media, mode) =
-        match resolve_intercept(runtime.dc_map(), destination, &init_info, false) {
+        match resolve_intercept(runtime.dc_map(), &config, destination, &init_info, false) {
             Ok(route) => route,
             Err(reason) => {
                 telemetry.reject_destination(destination, reason);
@@ -304,7 +322,7 @@ pub async fn handle_transparent_client_with_runtime(
                 feedback,
                 telemetry.clone(),
                 runtime.stats().memory_budget(),
-                is_media || dc_candidate_for_unmapped(destination) == Some(dc),
+                is_media || dc == 0 || dc_candidate_for_unmapped(destination) == Some(dc),
             )
             .await;
         }

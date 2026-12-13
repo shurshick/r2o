@@ -56,7 +56,7 @@ fn is_production_dc(dc: i16) -> bool {
 // media IPv6 addresses only arrive via help.getConfig, so they are not here.
 // Exact destination addresses, not whole Telegram subnets: a subnet may host
 // multiple DCs. Unknown/new/CDN endpoints need an explicit --socks-dc mapping.
-pub(crate) const DC_IPS: &[(i16, IpAddr)] = &[
+pub const DC_IPS: &[(i16, IpAddr)] = &[
     (1, v4(149, 154, 175, 50)),
     (1, v4(149, 154, 175, 51)),
     (1, v4(149, 154, 175, 53)),
@@ -143,7 +143,7 @@ pub(crate) const TELEGRAM_RANGES: &[(IpAddr, u8)] = &[
     (v6(0x2a0a, 0xf280, 0), 32),
 ];
 
-pub(crate) fn is_telegram(ip: IpAddr) -> bool {
+pub fn is_telegram(ip: IpAddr) -> bool {
     TELEGRAM_RANGES.iter().any(|&(net, len)| match (net, ip) {
         (IpAddr::V4(net), IpAddr::V4(ip)) => {
             u32::from(net) >> (32 - len) == u32::from(ip) >> (32 - len)

@@ -210,6 +210,9 @@ pub async fn run_with_listen(
                 None
             }
         };
+    runtime
+        .stats()
+        .set_configured_workers(config.cf_worker_domains());
     let cf_snapshot = runtime.cf_domains();
     info!(
         "Пул CF-прокси готов: {} доменов, поколение {}, время последнего обновления {}",

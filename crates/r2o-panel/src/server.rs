@@ -2024,10 +2024,9 @@ fn snapshot(
         .as_deref()
         .and_then(|raw| telegram_proxy::Settings::read(raw).ok())
         .map(|settings| settings.json());
-    let worker_count = telegram_config
+    let worker_domains = telegram_config
         .as_deref()
-        .and_then(|raw| worker_domains_from_bytes(raw).ok())
-        .map(|domains| domains.len());
+        .and_then(|raw| worker_domains_from_bytes(raw).ok());
     let tg_running = pid_path_running(&config.telegram_pid_path).is_some();
     let tg_mtproto = telegram_config
         .as_deref()
@@ -2139,7 +2138,8 @@ fn snapshot(
         "unknown_keys":config.unknown_keys,"started_at":started,"uptime_seconds":uptime,"stages":stages,"absent":absent,
         "meta_protection":meta,
         "telegram_diagnostics":telegram_diagnostics_snapshot(config),
-        "telegram_cf_proxy":proxy_settings,"telegram_worker_count":worker_count
+        "telegram_cf_proxy":proxy_settings,"telegram_worker_count":worker_domains.as_ref().map(Vec::len),
+        "telegram_worker_domains":worker_domains
     })
 }
 
@@ -2920,25 +2920,7 @@ fn add_domain(domains: &mut Vec<String>, input: &str, allow_url: bool) -> Result
         }
         value = value.split(['/', '?', '#']).next().unwrap_or("");
     }
-    if value.is_empty() || value.len() > 253 || !value.is_ascii() {
-        return Err(());
-    }
-    let labels: Vec<_> = value.split('.').collect();
-    if labels.len() < 2
-        || labels.iter().any(|label| {
-            label.is_empty()
-                || label.len() > 63
-                || label.starts_with('-')
-                || label.ends_with('-')
-                || !label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-    {
-        return Err(());
-    }
-    let tld = labels[labels.len() - 1];
-    if tld.len() < 2 || !tld.bytes().any(|b| b.is_ascii_alphabetic()) {
+    if !r2o_core::telegram_cf::valid_proxy_domain(value) {
         return Err(());
     }
     let normalized = value.to_ascii_lowercase();

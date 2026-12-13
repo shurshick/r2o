@@ -630,7 +630,11 @@ impl RuntimeStats {
         self.mtproto_success.fetch_add(1, Ordering::Relaxed);
         self.last_mtproto_response_at
             .store(unix_time(), Ordering::Release);
-        let key = format!("dc{dc}:{transport}");
+        let key = if dc == 0 {
+            format!("unknown:{transport}")
+        } else {
+            format!("dc{dc}:{transport}")
+        };
         {
             let mut sessions = self
                 .sessions_by_route
@@ -680,6 +684,20 @@ impl RuntimeStats {
     pub fn record_mtproto_failure(&self, stage: &str) {
         self.mtproto_failure.fetch_add(1, Ordering::Relaxed);
         self.record_failure(stage);
+    }
+
+    pub(crate) fn set_configured_workers(&self, domains: &[String]) {
+        let mut workers = self.workers.lock().expect("состояние Worker занято");
+        workers.clear();
+        for domain in domains.iter().take(8) {
+            workers.insert(
+                domain.clone(),
+                WorkerState {
+                    state: "configured",
+                    ..Default::default()
+                },
+            );
+        }
     }
 
     pub fn record_worker_success(&self, domain: &str) {
@@ -1145,8 +1163,8 @@ impl ConnectionTelemetry {
             .expect("маршруты заняты")
             .get_mut(&self.id)
         {
-            session.snapshot.dc = Some(dc);
-            session.snapshot.is_media = Some(is_media);
+            session.snapshot.dc = (dc != 0).then_some(dc);
+            session.snapshot.is_media = (dc != 0).then_some(is_media);
         }
     }
 
@@ -2135,6 +2153,22 @@ mod tests {
         assert_eq!(stats.snapshot().failures.get("dns"), Some(&1));
         assert_eq!(stats.snapshot().failures.get("tcp_timeout"), Some(&1));
         assert_eq!(stats.snapshot().failures.get("other"), Some(&1));
+    }
+
+    #[test]
+    fn configured_worker_does_not_count_as_a_telegram_response() {
+        let stats = RuntimeStats::new();
+        stats.set_configured_workers(&["saved.example".to_owned()]);
+        let snapshot = stats.stats_snapshot();
+        let state = &snapshot.workers["saved.example"];
+        assert_eq!(state.state, "configured");
+        assert_eq!(state.last_success_at, 0);
+        assert_eq!(snapshot.mtproto_success, 0);
+        stats.record_worker_success("saved.example");
+        assert_eq!(
+            stats.stats_snapshot().workers["saved.example"].state,
+            "healthy"
+        );
     }
 
     #[test]

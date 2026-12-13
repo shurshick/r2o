@@ -743,7 +743,13 @@ impl Route<'_> {
             };
             t.set_destination(
                 destination,
-                if intercepted { "resolved" } else { "mtproto" },
+                if !intercepted {
+                    "mtproto"
+                } else if self.dc == 0 {
+                    "address_not_listed"
+                } else {
+                    "resolved"
+                },
                 reason,
             );
             t.finish("routing_cancelled", None);

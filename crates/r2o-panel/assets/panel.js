@@ -2425,7 +2425,7 @@
   };
 
   function normalizeWorkerInput(value) {
-    var domain = str(value).trim().toLowerCase();
+    var domain = str(value).trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\.?\/?$/, "");
     if (!domain || domain.length > 253) return null;
     var labels = domain.split("."), tld = labels[labels.length - 1];
     if (labels.length < 2 || tld.length < 2 || !/[a-z]/.test(tld)) return null;
@@ -2476,7 +2476,7 @@
     if (note) {
       note.textContent = this.m && !this.m.snap.controls_enabled
         ? "Управление отключено в конфигурации. Список доступен только для просмотра."
-        : this.workerDomains.length >= 8 ? "Добавлено 8 из 8 доменов." : "Добавьте hostname Worker без схемы и пути.";
+        : this.workerDomains.length >= 8 ? "Добавлено 8 из 8 доменов." : "Можно вставить домен или ссылку на Worker. Чтобы добавить один домен, сразу нажмите «Сохранить».";
     }
   };
 
@@ -2555,7 +2555,7 @@
         }
       });
       function addDomain() {
-        if (input.disabled) return;
+        if (input.disabled) return false;
         var domain = normalizeWorkerInput(input.value);
         if (!domain || self.workerDomains.includes(domain)) {
           message.textContent = domain ? "Этот домен уже добавлен." : "Введите корректный домен, например my-worker.example.com.";
@@ -2570,13 +2570,17 @@
         message.textContent = "";
         self.renderWorkerDialog();
         input.focus();
+        return true;
       }
       addButton.addEventListener("click", addDomain);
       input.addEventListener("keydown", function (event) {
         if (!event.isComposing && event.key === "Enter") { event.preventDefault(); addDomain(); }
       });
       cancel.addEventListener("click", function () { dialog.close(); });
-      save.addEventListener("click", function () { self.saveTelegramWorkers(message); });
+      save.addEventListener("click", function () {
+        if (input.value.trim() && !addDomain()) return;
+        self.saveTelegramWorkers(message);
+      });
     }
     var dialog = this.workerDialog;
     var message = dialog.querySelector(".tg-worker-message");
@@ -2775,7 +2779,7 @@
       input.type = "text";
       input.name = "domain";
       input.value = domain;
-      input.maxLength = 254;
+      input.maxLength = 263;
       input.placeholder = "proxy.example.com";
       input.autocapitalize = "none";
       input.spellcheck = false;
@@ -2859,7 +2863,7 @@
         if (!domain) {
           input.setAttribute("aria-invalid", "true");
           input.setAttribute("aria-describedby", message.id);
-          setMessage("Введите домен без схемы, порта и пути.", "bad");
+          setMessage("Введите домен без порта и пути.", "bad");
           input.focus();
           return;
         }
@@ -6213,7 +6217,7 @@
     var stale = doc.body.getAttribute("data-stale") === "true";
     var key = JSON.stringify([st, snap.telegram_enabled, snap.telegram_configured, snap.telegram_running, snap.telegram_port, stats, snap.telegram_diagnostics,
       snap.telegram_transparent_enabled, snap.telegram_mtproto_enabled,
-      snap.telegram_cf_proxy, snap.telegram_worker_count,
+      snap.telegram_cf_proxy, snap.telegram_worker_domains, snap.telegram_worker_count,
       snap.controls_enabled, busy, this.pending, stale]);
     if (!force && body.__r2oKey === key) return;
     var focused = doc.activeElement && body.contains(doc.activeElement)
@@ -6272,15 +6276,31 @@
       if (ui.port.textContent !== portText) ui.port.textContent = portText;
     }
     var proxy = snap.telegram_cf_proxy;
-    var workerCount = snap.telegram_worker_count;
+    var workers = list(snap.telegram_worker_domains);
     var active = stats && stats.cf_domain_pool && stats.cf_domain_pool.domains;
-    var workersLabel = sceneStatus(workerCount, snap.telegram_running);
+    function saved(domains) {
+      return domains[0] + (domains.length > 1 ? " и ещё " + (domains.length - 1) : "");
+    }
+    var workersLabel = sceneStatus(snap.telegram_worker_count, snap.telegram_running);
+    if (workers.length) {
+      workersLabel = saved(workers) + " · Сохранено · Приоритет перед CF Proxy";
+      if (!snap.telegram_running) workersLabel += " · Прокси остановлен";
+      else if (stats && stats.workers && workers.length === 1) {
+        var state = stats.workers[workers[0]];
+        if (state) workersLabel += " · " + (state.state === "healthy" ? "MTProto подтверждён" :
+          state.state === "unavailable" ? "Последняя попытка не удалась" : "Загружен прокси");
+      }
+    }
     var proxyCount = proxy && proxy.mode === "own" ? list(proxy.domains).length : (Array.isArray(active) ? active.length : null);
     var proxyLabel = proxy ? CF_PROXY_MODES[proxy.mode] + " · " + sceneStatus(proxyCount, snap.telegram_running) : "Настройки недоступны";
     function sceneStatus(size, running) {
       if (size === 0) return "Нет доменов";
       if (typeof size !== "number") return "Нет данных о доменах";
       return count(size, "домен", "домена", "доменов") + (running ? "" : " · Прокси остановлен");
+    }
+    if (proxy && list(proxy.domains).length) {
+      proxyLabel = CF_PROXY_MODES[proxy.mode] + " · " + saved(proxy.domains) +
+        (proxy.mode === "public" ? " · Свои отключены" : " · Сохранено");
     }
     ui.scene.querySelector("[data-tg-setting-workers]").textContent = workersLabel;
     ui.scene.querySelector("[data-tg-setting-proxy]").textContent = proxyLabel;

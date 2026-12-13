@@ -376,6 +376,17 @@ impl DcMapStore {
         }
 
         let (id, media_only) = crate::config::default_dc_route_for_ip(address)
+            .or_else(|| {
+                // The embedded Telegram engine also tracks exact media endpoints.
+                // Its address table carries no permission for other ports.
+                if original_port != 443 {
+                    return None;
+                }
+                tg_ws_proxy_rs::inbound::socks::DC_IPS
+                    .iter()
+                    .find(|(_, ip)| *ip == address)
+                    .map(|&(dc, _)| (u32::from(dc.unsigned_abs()), dc < 0))
+            })
             .ok_or(RouteLookupError::AddressNotListed)?;
         if media_only && media_hint == Some(false) {
             return Err(RouteLookupError::MediaFlagMismatch);

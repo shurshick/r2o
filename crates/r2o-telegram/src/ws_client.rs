@@ -1351,6 +1351,9 @@ impl WorkerTarget<'_> {
 /// Worker принимает WebSocket на `/apiws`, открывает обычное TCP-соединение
 /// с `dst:443` и пересылает полезные данные каждого сообщения как байты TCP.
 pub fn cf_worker_path(dst: &str, dc: u32, is_media: bool) -> String {
+    if dc == 0 {
+        return format!("/apiws?dst={dst}");
+    }
     format!(
         "/apiws?dst={}&dc={}&media={}",
         dst,
