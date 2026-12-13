@@ -299,7 +299,7 @@ pub fn r2o_routes_change_line(change: R2oRoutesChange, error: Option<&str>) -> O
     })
 }
 
-/// C `routes_refresh` quiet-строка (без префикса и перевода строки).
+/// Снимок RPDB и интерфейсов, без выводов о конкретном потоке.
 pub fn r2o_routes_quiet_line(rules: &str, oifs4: &str, oifs6: &str, changes: u32) -> String {
     let more = if changes > 1 {
         format!(" [смен с прошлой записи: {changes}]")
@@ -307,9 +307,7 @@ pub fn r2o_routes_quiet_line(rules: &str, oifs4: &str, oifs6: &str, changes: u32
         String::new()
     };
     format!(
-        "метки маршрута по ip rule (клиент с такой меткой — без плана): {rules}; \
-         выход сырой посылки IPv4: {oifs4}, IPv6: {oifs6} \
-         (клиент, уходящий через другой интерфейс, — без плана){more}"
+        "обнаружены селекторы ip rule: {rules}; выход по умолчанию IPv4: {oifs4}, IPv6: {oifs6}{more}"
     )
 }
 
@@ -645,6 +643,28 @@ impl R2oRouteGate {
     /// Включает ограничение выбранной политикой или отключает его значением `None`.
     pub fn r2o_set_policy(&mut self, policy: Option<R2oRoutePolicy>) {
         self.r2o_policy = policy.map(PolicyFilter::Mask);
+    }
+
+    /// Эффективный фильтр после разрешения политик, включая режим исключения.
+    pub fn r2o_describe_policy(&self) -> String {
+        match &self.r2o_policy {
+            None => "фильтр не задан".into(),
+            Some(PolicyFilter::Mask(p)) if p.found => {
+                format!("ONLY_MARK={:#x}/{:#x}", p.mark, p.mask)
+            }
+            Some(PolicyFilter::Keenetic(marks)) if !marks.is_empty() => marks
+                .iter()
+                .map(|mark| {
+                    if *mark == 0 {
+                        "по умолчанию (0x0)".to_owned()
+                    } else {
+                        format!("{mark:#x}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            _ => "нет разрешённых меток".into(),
+        }
     }
 
     pub fn set_keenetic_marks(&mut self, marks: std::sync::Arc<[u32]>) -> bool {
@@ -2133,14 +2153,19 @@ mod tests {
     }
 
     #[test]
-    fn routes_quiet_строка_повторяет_c_и_счётчик_смен() {
+    fn routes_quiet_separates_selectors_and_effective_policy() {
         let without = r2o_routes_quiet_line("0x1/0xff v4", "eth0", "#7", 1);
-        assert_eq!(
-            without,
-            "метки маршрута по ip rule (клиент с такой меткой — без плана): 0x1/0xff v4; \
-             выход сырой посылки IPv4: eth0, IPv6: #7 \
-             (клиент, уходящий через другой интерфейс, — без плана)"
-        );
+        assert!(without.contains("ip rule: 0x1/0xff v4"));
+        assert!(!without.contains("без плана"));
+        let mut gate = R2oRouteGate::default();
+        assert_eq!(gate.r2o_describe_policy(), "фильтр не задан");
+        gate.set_keenetic_marks(vec![0, 1].into());
+        assert_eq!(gate.r2o_describe_policy(), "по умолчанию (0x0), 0x1");
+        assert!(!gate.r2o_mark_is_routed(R2oRouteFamily::Ipv4, 1));
+        gate.set_keenetic_marks(vec![].into());
+        assert_eq!(gate.r2o_describe_policy(), "нет разрешённых меток");
+        gate.r2o_set_policy(Some(R2oRoutePolicy::new(true, 1, 255)));
+        assert_eq!(gate.r2o_describe_policy(), "ONLY_MARK=0x1/0xff");
         let with = r2o_routes_quiet_line("нет", "нет", "нет", 3);
         assert!(with.ends_with(" [смен с прошлой записи: 3]"));
         assert_eq!(R2oRoutesPart::RulesV4.r2o_c_name(), "правила IPv4 по метке");

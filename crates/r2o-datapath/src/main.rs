@@ -1335,8 +1335,9 @@ mod app {
                 let oifs4 = gate.r2o_describe_default_ifindices(R2oRouteFamily::Ipv4, 128);
                 let oifs6 = gate.r2o_describe_default_ifindices(R2oRouteFamily::Ipv6, 128);
                 eprintln!(
-                    "r2o-datapath: {}",
-                    r2o_routes_quiet_line(&rules, &oifs4, &oifs6, changes)
+                    "r2o-datapath: {}; разрешены политикой: {}",
+                    r2o_routes_quiet_line(&rules, &oifs4, &oifs6, changes),
+                    gate.r2o_describe_policy()
                 );
             } else if let Some(line) = r2o_routes_change_line(change, status.first_error.as_deref())
             {
@@ -1345,14 +1346,18 @@ mod app {
         }
     }
 
-    fn r2o_log_routed_stats(routed_flows: u64) {
+    fn r2o_log_routed_stats(routed_flows: u64, scope: &RouteScopeStats, keenetic: bool) {
         eprintln!(
-            "r2o-datapath: потоков клиентов с меткой маршрутизации (ядром, без плана): {routed_flows}"
-        );
-        eprintln!(
-            "r2o-datapath: UDP с меткой клиента или через другой интерфейс, хвосты ядром: {} потоков",
+            "r2o-datapath: с запуска пропущено по маршрутизации: потоков {routed_flows}, пакетов {}; записей о передаче UDP ядру {}",
+            scope.total,
             R2O_UDP_MARKED_KEPT.load(Ordering::Relaxed)
         );
+        if keenetic {
+            eprintln!(
+                "r2o-datapath: причины пропуска пакетов с запуска: вне политики {}, другой выход {}, метка маршрутизации {}, ранее исключённый поток {}",
+                scope.policy, scope.egress, scope.marked, scope.known_flow
+            );
+        }
     }
 
     fn r2o_log_plan_table_stats(name_plans: &NamePlans) {
@@ -2183,7 +2188,7 @@ mod app {
                 r2o_log_plan_stats(&tcp_sessions, raw.as_ref());
                 r2o_log_hold_ownership();
                 r2o_log_nat_stats(&conntrack_gate);
-                r2o_log_routed_stats(routed_flows.routed_flows());
+                r2o_log_routed_stats(routed_flows.routed_flows(), &route_scope, keenetic_runtime);
                 r2o_log_plan_table_stats(&name_plans);
                 r2o_log_raw_stats(raw.as_ref());
                 if raw.is_some() {
@@ -2327,7 +2332,7 @@ mod app {
                         }
                         let [prepared, done, refused, unsent, damaged] = journal_counts;
                         health["keenetic"] = serde_json::json!({
-                            "route_scope": route_scope.diagnostics(&route_gate, &default_egress),
+                            "route_scope": route_scope.diagnostics(&route_gate, &default_egress, routed_flows.routed_flows()),
                             "socket_marks": {
                                 "raw": raw_mark, "probe": options.probe_mark, "measure": measure_mark,
                             },
@@ -2396,7 +2401,7 @@ mod app {
                 r2o_log_plan_stats(&tcp_sessions, raw.as_ref());
                 r2o_log_hold_ownership();
                 r2o_log_nat_stats(&conntrack_gate);
-                r2o_log_routed_stats(routed_flows.routed_flows());
+                r2o_log_routed_stats(routed_flows.routed_flows(), &route_scope, keenetic_runtime);
                 r2o_log_plan_table_stats(&name_plans);
                 r2o_log_raw_stats(raw.as_ref());
                 if raw.is_some() {
@@ -6969,8 +6974,16 @@ mod app {
             }
         }
 
-        fn diagnostics(&self, gate: &R2oRouteGate, default_egress: &str) -> serde_json::Value {
+        fn diagnostics(
+            &self,
+            gate: &R2oRouteGate,
+            default_egress: &str,
+            routed_flows: u64,
+        ) -> serde_json::Value {
             serde_json::json!({
+                "allowed_policy": gate.r2o_describe_policy(),
+                "skipped_flows_total": routed_flows,
+                "skipped_packets_total": self.total,
                 "outside_policy_packets": self.policy,
                 "other_egress_packets": self.egress,
                 "routing_mark_packets": self.marked,
@@ -8394,6 +8407,30 @@ mod app {
             assert!(super::r2o_poll_extra_ready(&ready, Some(2)));
             assert!(!super::r2o_poll_extra_ready(&ready, Some(3)));
             assert!(!super::r2o_poll_extra_ready(&[libc::POLLOUT], Some(0)));
+        }
+
+        #[test]
+        fn route_scope_reports_flows_separately_from_packet_reasons() {
+            let mut gate = super::R2oRouteGate::default();
+            gate.set_keenetic_marks(vec![7].into());
+            let mut stats = super::RouteScopeStats::default();
+            for reason in [
+                super::RouteScopeSkip::Policy,
+                super::RouteScopeSkip::Egress,
+                super::RouteScopeSkip::Mark(9),
+                super::RouteScopeSkip::KnownFlow,
+            ] {
+                stats.total += 1;
+                stats.record(reason, Some(12));
+            }
+            let scope = stats.diagnostics(&gate, "eth0", 3);
+            assert_eq!(scope["allowed_policy"], "0x7");
+            assert_eq!(scope["skipped_flows_total"], 3);
+            assert_eq!(scope["skipped_packets_total"], 4);
+            assert_eq!(scope["by_mark"]["9"], 1);
+            assert_eq!(scope["by_egress_ifindex"]["12"], 1);
+            assert_eq!(scope["outside_policy_packets"], 1);
+            assert_eq!(scope["known_flow_packets"], 1);
         }
 
         #[test]
