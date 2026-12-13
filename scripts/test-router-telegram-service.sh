@@ -134,6 +134,9 @@ grep -qF "$TEMP/tg-firewall|$TEMP/root/state/telegram-dc-endpoints.tsv" "$TEMP/t
 
 old_pid=$(cat "$TEMP/root/run/r2o-telegram.pid")
 old_watchdog_pid=$(cat "$TEMP/root/run/r2o-telegram-watchdog.pid")
+run_service telegram-restart
+[ "$(cat "$TEMP/root/run/r2o-telegram.pid")" = "$old_pid" ] || fail "при неизменных портах заменён исправный listener"
+[ "$(cat "$TEMP/root/run/r2o-telegram-watchdog.pid")" = "$old_watchdog_pid" ] || fail "при исправном listener заменён сторож"
 kill -KILL "$old_pid"
 attempt=0
 recovered=
@@ -179,6 +182,7 @@ while :; do
 done
 
 second_pid=$(cat "$TEMP/root/run/r2o-telegram.pid")
+tr '\000' ' ' < "/proc/$second_pid/cmdline" | grep -qF -- '--transparent-ports 443,5222,80 ' || fail "после восстановления потеряны порты перехвата"
 kill -KILL "$second_pid"
 attempt=0
 while :; do

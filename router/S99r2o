@@ -1405,8 +1405,9 @@ telegram_disable() { telegram_set_mode TG_ENABLED 0; }
 
 telegram_restart() {
     telegram_lock || return 1
-    if [ "${1:-}" != settings ]; then
-        telegram_start_locked
+    # При аварии listener заменяем и вызвавшего нас сторожа под той же блокировкой.
+    if [ "${1:-}" != settings ] && telegram_configured && telegram_ready; then
+        telegram_refresh_ready
         result=$?
     else
         telegram_stop_locked && telegram_start_locked
@@ -1487,19 +1488,23 @@ telegram_apply_firewall() {
     telegram_watchdog_start || say "сторож Telegram не запустился"
 }
 
+telegram_refresh_ready() {
+    if [ "$TG_ENABLED" = 1 ]; then
+        wanted_ports=$("$TG_FIREWALL" ports) || return 1
+        if ! telegram_ports_match "$wanted_ports"; then
+            telegram_start_locked
+            return $?
+        fi
+    fi
+    telegram_apply_firewall "${1:-heal}"
+}
+
 telegram_reapply() (
     telegram_lock || exit 1
     trap telegram_unlock EXIT
     telegram_configured || exit 0
     if telegram_ready; then
-        if [ "$TG_ENABLED" = 1 ]; then
-            wanted_ports=$("$TG_FIREWALL" ports) || exit 1
-            if ! telegram_ports_match "$wanted_ports"; then
-                telegram_start_locked
-                exit $?
-            fi
-        fi
-        telegram_apply_firewall "${1:-heal}"
+        telegram_refresh_ready "${1:-heal}"
     elif ! component_running r2o-telegram "$TG_PID"; then
         "$TG_FIREWALL" stop
     fi
