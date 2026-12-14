@@ -46,6 +46,8 @@ fn unavailable(reason: &'static str) -> Value {
 
 pub(super) struct RuntimeSampler {
     control: Sender<bool>,
+    #[cfg(test)]
+    worker: std::thread::JoinHandle<()>,
 }
 
 #[derive(serde::Serialize)]
@@ -71,11 +73,23 @@ impl RuntimeSampler {
         root: PathBuf,
     ) -> io::Result<Self> {
         let (control, receiver) = mpsc::channel();
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("r2o-diagnostics".into())
             .stack_size(256 * 1024)
             .spawn(move || sample_until_stopped(receiver, dir, proc, run, health, root))?;
-        Ok(Self { control })
+        #[cfg(not(test))]
+        drop(worker);
+        Ok(Self {
+            control,
+            #[cfg(test)]
+            worker,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn stop_and_join(self) {
+        drop(self.control);
+        self.worker.join().expect("diagnostics sampler");
     }
 
     pub(super) fn set_active(&self, active: bool) {

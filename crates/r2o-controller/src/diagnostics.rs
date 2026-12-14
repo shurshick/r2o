@@ -2237,6 +2237,18 @@ mod tests {
     static MEMORY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[cfg(unix)]
+    impl Recorder {
+        fn remove_test_dir(self, dir: std::path::PathBuf) {
+            // The Linux sampler can still be publishing runtime.json after tick returns.
+            #[cfg(target_os = "linux")]
+            if let Some(worker) = self.runtime {
+                worker.stop_and_join();
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn madvise_get_and_reset_match_c() {
         let mut recorder = Recorder::new(std::env::temp_dir(), std::env::temp_dir());
@@ -2797,7 +2809,7 @@ mod tests {
         assert_eq!(row[6], json!(null));
         assert_eq!(row[7], json!([1024, 2048, 512, 256, 8]));
         assert_eq!(row[8], json!(512));
-        fs::remove_dir_all(root).unwrap();
+        recorder.remove_test_dir(root);
     }
 
     #[cfg(unix)]
@@ -2860,7 +2872,7 @@ mod tests {
         // C-очистка при выключении: кольца пусты.
         assert!(recorder.samples.is_empty());
         assert!(recorder.memory_history.is_empty());
-        fs::remove_dir_all(root).unwrap();
+        recorder.remove_test_dir(root);
     }
 
     #[test]
@@ -2979,7 +2991,7 @@ mod tests {
         assert_eq!(voice["total"], 1);
         assert_eq!(voice["recent"][0]["reason"], "same_current");
         assert_eq!(voice["recent"][0]["client_port"], 51_002);
-        fs::remove_dir_all(dir).unwrap();
+        recorder.remove_test_dir(dir);
     }
 
     #[cfg(unix)]
@@ -3018,7 +3030,7 @@ mod tests {
             .unwrap();
         assert_eq!(process["pid"], 321);
         assert_eq!(process["rss_kib"], 2048);
-        fs::remove_dir_all(root).unwrap();
+        recorder.remove_test_dir(root);
     }
 
     #[cfg(unix)]
@@ -3069,7 +3081,7 @@ mod tests {
         recorder.checked = None;
         recorder.tick(Counts::default);
         assert!(!dir.join("report.json").exists());
-        fs::remove_dir_all(dir).unwrap();
+        recorder.remove_test_dir(dir);
     }
 
     #[cfg(unix)]
@@ -3131,7 +3143,7 @@ mod tests {
         if let Ok(path) = std::env::var("R2O_DIAGNOSTIC_TICK_DIFF_OUTPUT") {
             fs::write(path, output).unwrap();
         }
-        fs::remove_dir_all(root).unwrap();
+        recorder.remove_test_dir(root);
     }
 
     #[cfg(unix)]
@@ -3226,7 +3238,7 @@ mod tests {
             )
             .unwrap();
         }
-        fs::remove_dir_all(dir).unwrap();
+        recorder.remove_test_dir(dir);
     }
 
     #[cfg(unix)]
@@ -3275,7 +3287,7 @@ mod tests {
         }
         assert_eq!(detail["first"]["pid"], 123);
         assert!(detail["latest"].is_null());
-        fs::remove_dir_all(root).unwrap();
+        recorder.remove_test_dir(root);
     }
 
     #[cfg(unix)]
@@ -3463,7 +3475,7 @@ mod tests {
         let reused = read_report();
         assert_eq!(reused["memory_details"][0]["first"]["rss_kib"], 5120);
         assert_eq!(reused["memory_details"][0]["first"]["start_ticks"], 222);
-        fs::remove_dir_all(root).unwrap();
+        recorder.remove_test_dir(root);
     }
 
     #[test]
