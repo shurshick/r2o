@@ -3,6 +3,12 @@
 (function (global) {
   "use strict";
 
+  function postHeaders(json) {
+    var headers = json ? { "Content-Type": "application/json" } : {};
+    if (global.location) headers["X-R2O-Origin"] = global.location.origin;
+    return headers;
+  }
+
   var POLL_MS = 2000;
   /* Результат живёт 15 секунд после завершения: этого хватает, чтобы
      прочитать сводку; наведение, фокус или раскрытые подробности
@@ -631,9 +637,8 @@
       this.error = null;
       this.render();
       try {
-        const options = { method: "POST", cache: "no-store" };
+        const options = { method: "POST", cache: "no-store", headers: postHeaders(!!body) };
         if (body) {
-          options.headers = { "Content-Type": "application/json" };
           options.body = JSON.stringify(body);
         }
         const reply = await this.win.fetch("/api/warp/" + command, options);
@@ -1334,6 +1339,7 @@
     var win = this.win, ctrl = typeof AbortController === "function" ? new AbortController() : null;
     var timer = win.setTimeout(function () { if (ctrl) ctrl.abort(); }, 5000);
     return win.fetch(path, {
+      headers: post ? postHeaders(false) : undefined,
       method: post ? "POST" : "GET", cache: "no-store", credentials: "same-origin",
       signal: ctrl ? ctrl.signal : undefined
     }).then(function (r) {
@@ -2668,7 +2674,7 @@
     this.renderTelegram(this.m, true);
     this.renderWorkerDialog();
     this.win.fetch("/api/telegram/workers", {
-      method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" },
+      method: "POST", cache: "no-store", headers: postHeaders(true),
       body: JSON.stringify({ domains: this.workerDomains })
     }).then(function (reply) {
       return reply.json().catch(function () { return {}; }).then(function (body) {
@@ -2796,7 +2802,7 @@
       setMessage(domain + " · проверяем MTProto…");
       updateButtons();
       self.win.fetch("/api/telegram/cf-proxy/check", {
-        method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" },
+        method: "POST", cache: "no-store", headers: postHeaders(true),
         body: JSON.stringify({ domain: domain })
       }).then(function (reply) {
         return reply.json().then(function (report) {
@@ -2912,7 +2918,7 @@
       setMessage("Сохраняем настройки…");
       updateButtons();
       self.win.fetch("/api/telegram/cf-proxy", {
-        method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" },
+        method: "POST", cache: "no-store", headers: postHeaders(true),
         body: JSON.stringify({ mode: mode.value, domains: domains })
       }).then(function (reply) {
         return reply.json().then(function (body) {
@@ -2980,7 +2986,7 @@
     this.renderMetaProtection(this.m);
     this.renderLists(this.m);
     this.renderTelegram(this.m, true);
-    this.win.fetch("/api/control/" + endpoint, { method: "POST", cache: "no-store" })
+    this.win.fetch("/api/control/" + endpoint, { method: "POST", cache: "no-store", headers: postHeaders(false) })
       .then(function (r) {
         return r.json().catch(function () { return {}; }).then(function (body) {
           if (body.action) self.lastAction = str(body.action);
@@ -4765,7 +4771,7 @@
           return;
         }
         var reply = await self.win.fetch("/api/exclusions", {
-          method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" },
+          method: "POST", cache: "no-store", headers: postHeaders(true),
           body: JSON.stringify({ preview: true, list: merged.list, previous: self.exclusionText })
         });
         var body = await reply.json();
@@ -4832,7 +4838,7 @@
     this.exclusionControls(true);
     try {
       var reply = await this.win.fetch("/api/exclusions", {
-        method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify(edit)
+        method: "POST", cache: "no-store", headers: postHeaders(true), body: JSON.stringify(edit)
       });
       var body = await reply.json();
       if (!reply.ok) throw new Error(body.message || "Не удалось сохранить исключения.");
@@ -5741,7 +5747,7 @@
       dialog.remove();
     });
     dialog.showModal();
-    this.win.fetch("/api/telegram/mtproto-link", { method: "POST", cache: "no-store" }).then(function (response) {
+    this.win.fetch("/api/telegram/mtproto-link", { method: "POST", cache: "no-store", headers: postHeaders(false) }).then(function (response) {
       return response.json().then(function (payload) {
         if (!response.ok) throw new Error(payload.message);
         return payload;
@@ -7009,7 +7015,7 @@
     var busy = false, loading = false;
     async function api(path, body) {
       var res = await global.fetch("/api/panel/" + path, body ?
-        { method: "POST", redirect: "error", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } :
+        { method: "POST", redirect: "error", headers: postHeaders(true), body: JSON.stringify(body) } :
         { cache: "no-store" });
       if (res.status === 404 || res.status === 403 && !body) return null;
       var data = await res.json();

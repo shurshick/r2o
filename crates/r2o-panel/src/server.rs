@@ -298,6 +298,7 @@ struct Request<'a> {
     headers: Vec<(&'a str, &'a str)>,
     body: &'a [u8],
     https_proxy: bool,
+    any_network: bool,
     remote: bool,
 }
 
@@ -341,6 +342,7 @@ impl<'a> Request<'a> {
             headers,
             body: &raw[end + 4..],
             https_proxy: false,
+            any_network: false,
             remote: false,
         })
     }
@@ -2411,19 +2413,36 @@ fn api_control_path(config: &Config, request: &Request<'_>, path: &str) -> Respo
 }
 
 fn same_origin(request: &Request<'_>) -> bool {
-    let (Some(host), Some(origin)) = (
-        request.unique_header("Host"),
-        request.unique_header("Origin"),
-    ) else {
+    let Some(host) = request.unique_header("Host") else {
+        return false;
+    };
+    if (request.https_proxy || request.any_network)
+        && request.header("Sec-Fetch-Site").is_some()
+        && request.unique_header("Sec-Fetch-Site") != Some("same-origin")
+    {
+        return false;
+    }
+    // KeenDNS can remove Origin and replace Host. A cross-site form cannot
+    // supply this header, and R2O never grants CORS preflights. Only the
+    // explicit any-network mode uses it, never local security settings.
+    if request.any_network && request.header("X-R2O-Origin").is_some() {
+        let Some(page) = request.unique_header("X-R2O-Origin") else {
+            return false;
+        };
+        return page
+            .strip_prefix("https://")
+            .or_else(|| page.strip_prefix("http://"))
+            .is_some_and(remote_access::valid_authority)
+            && (request.header("Origin").is_none()
+                || request.unique_header("Origin") == Some(page));
+    }
+    let Some(origin) = request.unique_header("Origin") else {
         return false;
     };
     if request.https_proxy {
-        return request
-            .header("Sec-Fetch-Site")
-            .is_none_or(|site| site == "same-origin")
-            && origin.strip_prefix("https://").is_some_and(|authority| {
-                authority.eq_ignore_ascii_case(host.strip_suffix(":443").unwrap_or(host))
-            });
+        return origin.strip_prefix("https://").is_some_and(|authority| {
+            authority.eq_ignore_ascii_case(host.strip_suffix(":443").unwrap_or(host))
+        });
     }
     origin
         .strip_prefix("http://")
@@ -3755,6 +3774,126 @@ fn read_telegram_stats(path: &Path) -> Option<Value> {
 mod http_tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn keendns_proxy_any_network_handles_rewritten_requests_only_when_enabled() {
+        use sha2::{Digest, Sha256};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let backend = listener.local_addr().unwrap().to_string();
+        let _client = TcpStream::connect(&backend).unwrap();
+        let (proxy, _) = listener.accept().unwrap();
+        let mut nonce = [0; 8];
+        assert!(r2o_core::random::fill_exact(&mut nonce));
+        let root = std::env::temp_dir().join(format!("r2o-proxy-{}", hex::encode(nonce)));
+        fs::create_dir_all(root.join("state")).unwrap();
+        let config = Config {
+            keenetic: true,
+            panel_listen: backend.clone(),
+            mode: "off".into(),
+            control_enabled: true,
+            manager_root: root.clone(),
+            state_dir: root.join("state"),
+            ..Config::default()
+        };
+        let access = |value: &str| {
+            r2o_write_config_atomically(
+                &root.join("state/panel-access.json"),
+                value.as_bytes(),
+                None,
+                "fixture",
+            )
+            .unwrap()
+        };
+        let send = |target: &str, host: &str, headers: &str, body: &str| {
+            let raw = format!("{target} HTTP/1.1\r\nHost: {host}\r\n{headers}\r\n{body}");
+            handle_request_at(&config, raw.as_bytes(), Some(&proxy))
+        };
+        let public = "r2o.home.keenetic.pro";
+        let ip = "X-Real-IP: 192.0.2.19\r\n";
+        let page = "X-R2O-Origin: https://r2o.home.keenetic.pro\r\n";
+        let post = "POST /api/control/start";
+        let status = "GET /api/status";
+        assert_eq!(send(status, &backend, ip, "").status, 403);
+        assert_eq!(send("GET /api/update", &backend, "", "").status, 200);
+        assert_eq!(
+            send("GET /", &backend, "Sec-Fetch-Site: none\r\n", "").status,
+            403
+        );
+        access(r#"{"any_network":true,"without_key":true}"#);
+        for host in [public, &backend] {
+            for proxy in [
+                ip,
+                "",
+                "X-Forwarded-Proto: http\r\n",
+                "X-Forwarded-Host: r2o.home.keenetic.pro\r\n",
+            ] {
+                assert_eq!(send(status, host, proxy, "").status, 200);
+                for origin in ["", "Origin: https://r2o.home.keenetic.pro\r\n"] {
+                    let headers = format!("{proxy}{origin}{page}Sec-Fetch-Site: same-origin\r\n");
+                    // MODE=off reaches the control handler without starting a service.
+                    assert_eq!(send(post, host, &headers, "").status, 409);
+                }
+            }
+        }
+        let http = "X-R2O-Origin: http://panel.example.net:8080\r\nX-Forwarded-Proto: http\r\n";
+        assert_eq!(send(post, &backend, http, "").status, 409);
+        for bad in [
+            "Sec-Fetch-Site: cross-site\r\n",
+            "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\n",
+            "Origin: null\r\n",
+            "Origin: https://other.example\r\n",
+            "Origin: https://r2o.home.keenetic.pro\r\nOrigin: https://other.example\r\n",
+            page,
+        ] {
+            assert_eq!(
+                send(post, &backend, &format!("{ip}{page}{bad}"), "").status,
+                403
+            );
+        }
+        for bad in [
+            "",
+            "X-R2O-Origin: null\r\n",
+            "X-R2O-Origin: https://a.example/path\r\n",
+        ] {
+            assert_eq!(send(post, &backend, &format!("{ip}{bad}"), "").status, 403);
+        }
+        for path in ["access", "keendns", "rci-token"] {
+            assert_eq!(
+                send(&format!("POST /api/panel/{path}"), &backend, page, "{}").status,
+                403
+            );
+        }
+        access(
+            &json!({"any_network":true, "digest":hex::encode(Sha256::digest(b"test-key"))})
+                .to_string(),
+        );
+        assert_eq!(send(status, &backend, ip, "").status, 401);
+        let login = send(
+            "POST /api/panel/login",
+            &backend,
+            &format!("{ip}{page}Content-Type: application/json\r\n"),
+            r#"{"password":"test-key"}"#,
+        );
+        assert_eq!(login.status, 200);
+        let cookie = &login
+            .headers
+            .iter()
+            .find(|h| h.0 == "Set-Cookie")
+            .unwrap()
+            .1;
+        assert!(cookie.starts_with("__Host-r2o-panel=") && cookie.contains("; Secure;"));
+        let headers = format!(
+            "{ip}{page}Cookie: {}\r\n",
+            cookie.split(';').next().unwrap()
+        );
+        assert_eq!(send(post, &backend, &headers, "").status, 409);
+        let renamed = headers.replace("__Host-r2o-panel=", "r2o-vpn=");
+        assert_eq!(send(status, &backend, &renamed, "").status, 401);
+        access("null");
+        assert_eq!(send(post, &backend, &headers, "").status, 403);
+        assert_eq!(send(post, &backend, page, "").status, 403);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(feature = "keendns")]
     #[test]

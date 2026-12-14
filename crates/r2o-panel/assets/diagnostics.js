@@ -973,7 +973,9 @@
       root.clearTimeout(poll);
       renderState();
       Promise.resolve(request).then(function () {
-        return root.fetch("/api/diagnostics?" + action, { method: "POST", cache: "no-store" });
+        return root.fetch("/api/diagnostics?" + action, {
+          method: "POST", cache: "no-store", headers: { "X-R2O-Origin": root.location.origin }
+        });
       }).then(function (response) {
         if (!response.ok) throw new Error(String(response.status));
         return response.json();

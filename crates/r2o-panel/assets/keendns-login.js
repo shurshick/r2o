@@ -12,7 +12,7 @@ if (location.protocol === "https:" || location.hostname === "localhost" || locat
     try {
       const response = await fetch("/api/panel/login", {
         method: "POST", cache: "no-store", redirect: "error",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-R2O-Origin": location.origin },
         body: JSON.stringify({ password: password.value })
       });
       const result = await response.json();

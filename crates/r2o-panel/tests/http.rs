@@ -2158,12 +2158,13 @@ fn remote_any_network_requires_explicit_consent_key_and_matching_origin() {
         get(&config, "router.local", "/api/status", &cloudflare).status,
         401
     );
-    for malformed in [
+    // Forwarding headers are not credentials. The key is still required.
+    for proxy in [
         "X-Forwarded-Proto: http\r\n",
         "X-Forwarded-Proto: https\r\nX-Forwarded-Proto: http\r\n",
         "X-Real-IP: 127.0.0.1\r\n",
     ] {
-        assert_eq!(get(&config, host, "/api/status", malformed).status, 403);
+        assert_eq!(get(&config, host, "/api/status", proxy).status, 401);
     }
     for invalid in [
         "panel.example.org/path",

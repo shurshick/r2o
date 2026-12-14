@@ -49,6 +49,7 @@ struct Session {
     token: [u8; 32],
     salt: [u8; 16],
     peer: Option<IpAddr>,
+    secure: bool,
     host: String,
     expires: Instant,
 }
@@ -138,7 +139,7 @@ fn valid_host(host: &str) -> bool {
     r2o_core::telegram_cf::valid_proxy_domain(host)
 }
 
-fn valid_authority(host: &str) -> bool {
+pub(super) fn valid_authority(host: &str) -> bool {
     if host.len() > 259 {
         return false;
     }
@@ -234,8 +235,15 @@ fn restrict(
         Some(v) if v["any_network"] == true && v.get("networks").is_none() => true,
         Some(_) => return Some(denied()),
     };
-    // Headers can require stronger checks, never prove the client's network.
-    let proxied = proxy_header || public_host && (stream.is_some() || any);
+    // A local KeenDNS upstream may receive only the router's own Host.
+    // Browser metadata can require stronger checks, never prove LAN access.
+    let proxied = proxy_header
+        || public_host && (stream.is_some() || any)
+        || !any
+            && (config.keenetic && local_proxy && request.header("Sec-Fetch-Site").is_some()
+                || request
+                    .header("X-R2O-Origin")
+                    .is_some_and(|origin| origin.starts_with("https://")));
     if !any && (proxied || config.keenetic && dns_host.is_some()) {
         let legacy = if config.keenetic {
             match Access::load(config) {
@@ -296,14 +304,15 @@ fn restrict(
     // A proxy can be a LAN peer even with no forwarding headers. Apply
     // the selected login policy to every connection, including LAN.
     if any {
-        if !host.is_some_and(valid_authority)
-            || (proxy_header && request.unique_header("X-Forwarded-Proto") != Some("https"))
-        {
+        // Forwarding headers describe individual hops, not the browser's
+        // scheme. Their presence, contents and order never grant access.
+        if !host.is_some_and(valid_authority) {
             return Some(denied());
         }
         let Some(value) = access.as_ref() else {
             return Some(denied());
         };
+        request.any_network = !setup;
         request.https_proxy = proxied;
         request.remote = true;
         let reply = check_access(config, request, value, peer);
@@ -806,14 +815,24 @@ fn login(
     if sessions.active.len() == MAX_SESSIONS {
         sessions.active.remove(0);
     }
+    // A proxy can rewrite Host and omit the external scheme. The browser
+    // sends its own origin on login, even if subsequent GETs contain neither.
+    let secure = if request.any_network
+        && let Some(origin) = request.unique_header("X-R2O-Origin")
+    {
+        origin.starts_with("https://")
+    } else {
+        request.https_proxy
+    };
     sessions.active.push(Session {
+        secure,
         token,
         peer,
         salt: password.salt,
         host: request.unique_header("Host").unwrap_or_default().into(),
         expires: now + Duration::from_secs(MAX_AGE),
     });
-    let (name, secure) = if request.https_proxy {
+    let (name, secure) = if secure {
         (COOKIE, " Secure;")
     } else {
         (VPN_COOKIE, "")
@@ -833,21 +852,21 @@ fn authenticated(
     password: &Password,
     peer: Option<IpAddr>,
 ) -> bool {
-    let name = if request.https_proxy {
-        COOKIE
-    } else {
-        VPN_COOKIE
-    };
-    let Some(value) = request.unique_header("Cookie").and_then(|cookies| {
-        cookies
-            .split(';')
-            .filter_map(|cookie| cookie.trim().split_once('='))
-            .find_map(|(key, value)| (key == name).then_some(value))
-    }) else {
+    let Some(cookies) = request.unique_header("Cookie") else {
         return false;
     };
-    let mut token = [0; 32];
-    if hex::decode_to_slice(value, &mut token).is_err() {
+    let read = |name| {
+        let value = cookies
+            .split(';')
+            .filter_map(|cookie| cookie.trim().split_once('='))
+            .find_map(|(key, value)| (key == name).then_some(value))?;
+        let mut token = [0; 32];
+        hex::decode_to_slice(value, &mut token).ok()?;
+        Some(token)
+    };
+    let tls = read(COOKIE);
+    let plain = read(VPN_COOKIE);
+    if tls.is_none() && plain.is_none() {
         return false;
     }
     let Some(host) = request.unique_header("Host") else {
@@ -861,11 +880,13 @@ fn authenticated(
         .active
         .iter()
         .any(|session| {
-            session.expires > now
+            let token = if session.secure { tls } else { plain };
+            (request.any_network || session.secure == request.https_proxy)
+                && session.expires > now
                 && session.peer == peer
                 && session.host.eq_ignore_ascii_case(host)
                 && session.salt == password.salt
-                && session.token.ct_eq(&token).into()
+                && token.is_some_and(|token| session.token.ct_eq(&token).into())
         })
 }
 

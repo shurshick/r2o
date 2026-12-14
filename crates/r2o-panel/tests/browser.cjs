@@ -215,7 +215,10 @@ async function verifyPanelInteraction(call, evaluate, press) {
         diagTest.reports++;
         return Promise.resolve(Response.json({ enabled: false, samples: [], events: [] }));
       }
-      if (url === "/api/diagnostics?enable") return Promise.resolve(new Response("", { status: 403 }));
+      if (url === "/api/diagnostics?enable") {
+        diagTest.origin = new Headers(opts.headers).get("X-R2O-Origin");
+        return Promise.resolve(new Response("", { status: 403 }));
+      }
       return diagTest.original(url, opts);
     };
   })()`);
@@ -231,6 +234,7 @@ async function verifyPanelInteraction(call, evaluate, press) {
     await waitFor(() => evaluate(`!document.querySelector('#diagnostic-toggle').disabled &&
       document.querySelector('#diagnostic-status').textContent.includes('Управление сбором недоступно')`),
       "после перерисовки видна ошибка управления диагностикой");
+    assert.equal(await evaluate("diagTest.origin === location.origin"), true);
   } finally {
     await evaluate(`window.fetch = diagTest.original; delete window.diagTest;
       document.querySelector('[data-nav=now]').click()`);
@@ -574,6 +578,7 @@ esac
   let nextId = 0;
   const pending = new Map();
   const runtimeErrors = [];
+  let controlOrigin;
   socket.addEventListener("message", (event) => {
     const message = JSON.parse(String(event.data));
     if (message.id) {
@@ -582,6 +587,11 @@ esac
       pending.delete(message.id);
       if (message.error) request.reject(new Error(message.error.message));
       else request.resolve(message.result);
+    } else if (message.method === "Network.requestWillBeSent") {
+      const req = message.params.request;
+      if (req.method === "POST" && req.url.endsWith("/api/control/meta-lists-refresh")) {
+        controlOrigin = new Headers(req.headers).get("X-R2O-Origin");
+      }
     } else if (message.method === "Runtime.exceptionThrown") {
       runtimeErrors.push(message.params.exceptionDetails.text);
     }
@@ -1206,8 +1216,11 @@ esac
     { id: "geosite-meta", origin: "downloaded", synced_at: metaTime, entries: 43 },
     { id: "meta-ranges", origin: "bundled", entries: 24 },
   ];
+  await call("Network.enable");
   await evaluate("document.querySelector('#meta-lists-refresh').click()");
   await waitFor(() => fs.readFileSync(serviceLog, "utf8").includes("meta-lists-refresh\n"), "кнопка запрашивает обновление базы");
+  await call("Network.disable");
+  assert.equal(controlOrigin, await evaluate("location.origin"));
   fs.writeFileSync(metaListStatus, JSON.stringify({ sources, processed: 1, total: 2, active_source: "meta-ranges" }));
   await waitFor(() => evaluate("document.querySelector('#meta-protection-sync-state').textContent.includes('50%')"), "загрузка показывает фактический процент");
   assert.equal(await evaluate("document.querySelector('#meta-protection-progress').value"), 50);
