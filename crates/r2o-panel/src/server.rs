@@ -298,6 +298,7 @@ struct Request<'a> {
     headers: Vec<(&'a str, &'a str)>,
     body: &'a [u8],
     https_proxy: bool,
+    keendns_host: Option<&'a str>,
     any_network: bool,
     remote: bool,
 }
@@ -342,6 +343,7 @@ impl<'a> Request<'a> {
             headers,
             body: &raw[end + 4..],
             https_proxy: false,
+            keendns_host: None,
             any_network: false,
             remote: false,
         })
@@ -352,6 +354,10 @@ impl<'a> Request<'a> {
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| *value)
+    }
+
+    fn panel_authority(&self) -> Option<&'a str> {
+        self.keendns_host.or_else(|| self.unique_header("Host"))
     }
 
     fn unique_header(&self, name: &str) -> Option<&'a str> {
@@ -2413,7 +2419,7 @@ fn api_control_path(config: &Config, request: &Request<'_>, path: &str) -> Respo
 }
 
 fn same_origin(request: &Request<'_>) -> bool {
-    let Some(host) = request.unique_header("Host") else {
+    let Some(host) = request.panel_authority() else {
         return false;
     };
     if (request.https_proxy || request.any_network)
@@ -2423,30 +2429,40 @@ fn same_origin(request: &Request<'_>) -> bool {
         return false;
     }
     // KeenDNS can remove Origin and replace Host. A cross-site form cannot
-    // supply this header, and R2O never grants CORS preflights. Only the
-    // explicit any-network mode uses it, never local security settings.
-    if request.any_network && request.header("X-R2O-Origin").is_some() {
+    // supply this header, and R2O never grants CORS preflights. A legacy
+    // password still requires an exact match against the configured name.
+    if (request.any_network || request.keendns_host.is_some())
+        && request.header("X-R2O-Origin").is_some()
+    {
         let Some(page) = request.unique_header("X-R2O-Origin") else {
             return false;
         };
-        return page
-            .strip_prefix("https://")
-            .or_else(|| page.strip_prefix("http://"))
-            .is_some_and(remote_access::valid_authority)
-            && (request.header("Origin").is_none()
-                || request.unique_header("Origin") == Some(page));
+        if request.header("Origin").is_some() && request.unique_header("Origin") != Some(page) {
+            return false;
+        }
+        if request.any_network {
+            return page
+                .strip_prefix("https://")
+                .or_else(|| page.strip_prefix("http://"))
+                .is_some_and(remote_access::valid_authority);
+        }
+        return https_origin(page, host);
     }
     let Some(origin) = request.unique_header("Origin") else {
         return false;
     };
     if request.https_proxy {
-        return origin.strip_prefix("https://").is_some_and(|authority| {
-            authority.eq_ignore_ascii_case(host.strip_suffix(":443").unwrap_or(host))
-        });
+        return https_origin(origin, host);
     }
     origin
         .strip_prefix("http://")
         .is_some_and(|authority| !authority.is_empty() && authority == host)
+}
+
+fn https_origin(origin: &str, host: &str) -> bool {
+    origin.strip_prefix("https://").is_some_and(|authority| {
+        authority.eq_ignore_ascii_case(host.strip_suffix(":443").unwrap_or(host))
+    })
 }
 
 fn local_proxy_connection(stream: &TcpStream) -> bool {
@@ -3928,6 +3944,32 @@ mod http_tests {
         assert_eq!(handle_request(&config, enable).status, 403);
         // Existing deployments retain their HTTPS-only password and session contract.
         remote_access::legacy_fixture(&config);
+        // A separate KeenDNS password survives turning off the any-network mode.
+        r2o_write_config_atomically(
+            &root.join("state/panel-access.json"),
+            br#"{"any_network":true,"without_key":true}"#,
+            None,
+            "fixture",
+        )
+        .unwrap();
+        let disable_any = b"POST /api/panel/access HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nOrigin: http://127.0.0.1:8090\r\nContent-Type: application/json\r\n\r\n{\"disable\":true}";
+        assert_eq!(handle_request(&config, disable_any).status, 200);
+        let name = "X-Forwarded-Host: r2o.home.keenetic.pro\r\n";
+        let page = "X-R2O-Origin: https://r2o.home.keenetic.pro\r\n";
+        let forwarded = |target: &str, headers: &str| {
+            format!("{target} HTTP/1.1\r\nHost: 127.0.0.1:8090\r\n{headers}\r\n")
+        };
+        let entry = forwarded("GET /", name);
+        assert_eq!(handle_request(&config, entry.as_bytes()).status, 403);
+        assert_eq!(
+            handle_request_at(&config, entry.as_bytes(), Some(&proxy)).status,
+            200
+        );
+        let status = forwarded("GET /api/status", name);
+        assert_eq!(
+            handle_request_at(&config, status.as_bytes(), Some(&proxy)).status,
+            401
+        );
         let record = fs::read_to_string(root.join("state/panel-keendns.json")).unwrap();
         assert!(!record.contains("long-password-129"));
         assert_eq!(handle_request(&config, remote).status, 403);
@@ -3963,6 +4005,27 @@ mod http_tests {
             .as_str();
         assert!(cookie.contains("; Secure; HttpOnly; SameSite=Strict"));
         let cookie = cookie.split(';').next().unwrap();
+
+        let control_via_proxy = |headers: &str| {
+            let raw = forwarded(
+                "POST /api/control/start",
+                &format!("Cookie: {cookie}\r\n{headers}"),
+            );
+            handle_request_at(&config, raw.as_bytes(), Some(&proxy)).status
+        };
+        assert_eq!(control_via_proxy(&format!("{name}{page}")), 409);
+        for headers in [
+            page.to_string(),
+            format!("X-Forwarded-Host: other.example\r\n{page}"),
+            format!("{name}{name}{page}"),
+            format!("{name}{page}{page}"),
+            format!("{name}X-R2O-Origin: http://r2o.home.keenetic.pro\r\n"),
+            format!("{name}X-R2O-Origin: https://other.example\r\n"),
+            format!("{name}{page}Origin: https://other.example\r\n"),
+            format!("{name}{page}Sec-Fetch-Site: cross-site\r\n"),
+        ] {
+            assert_eq!(control_via_proxy(&headers), 403, "{headers}");
+        }
 
         for headers in [
             "Origin: http://r2o.home.keenetic.pro\r\n",

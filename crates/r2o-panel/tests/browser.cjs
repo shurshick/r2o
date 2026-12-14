@@ -2522,12 +2522,37 @@ esac
   const anyKey = await waitFor(() => evaluate("document.querySelector('#access-key').value"), "ключ для внешнего доступа");
   assert.equal(anyKey.length, 48);
   assert.equal(fs.readFileSync(path.join(managerRoot, "state/panel-access.json"), "utf8").includes(anyKey), false);
-  await evaluate("document.querySelector('#access-close').click()");
-  await waitFor(() => evaluate("document.querySelector('#keendns-login-password')?.offsetWidth").catch(() => false), "вход по ключу");
-  await evaluate(`document.querySelector('#keendns-login-password').value = ${JSON.stringify(anyKey)};
-    document.querySelector('#keendns-login-form button').click()`);
-  await waitFor(() => evaluate(`${anySwitch}?.checked && !${anySwitch}.disabled`).catch(() => false), "локальный вход с ключом");
-  assert.equal(await evaluate("document.querySelector('#access-switch').disabled"), true);
+  async function loginWithKey(secret) {
+    await evaluate("document.querySelector('#access-close').click()");
+    await waitFor(() => evaluate("document.querySelector('#keendns-login-password')?.offsetWidth").catch(() => false), "вход по ключу");
+    await evaluate(`document.querySelector('#keendns-login-password').value = ${JSON.stringify(secret)};
+      document.querySelector('#keendns-login-form button').click()`);
+    await waitFor(() => evaluate(`${anySwitch}?.checked && !${anySwitch}.disabled`).catch(() => false), "локальный вход с ключом");
+    assert.equal(await evaluate("document.querySelector('#access-switch').disabled"), true);
+  }
+  await loginWithKey(anyKey);
+  const authButton = "document.querySelector('#external-auth')";
+  assert.equal(await evaluate(`${authButton}.offsetWidth > 0 && ${authButton}.textContent.includes("Отключить")`), true);
+  await evaluate(`${authButton}.click()`);
+  assert.equal(await evaluate(`${critical}.open && document.querySelector('#external-confirm').disabled &&
+    !document.querySelector('#external-without-key').offsetWidth && ${critical}.scrollWidth <= ${critical}.clientWidth`), true);
+  await press("Escape", 27);
+  await waitFor(() => evaluate(`!${critical}.open && ${anySwitch}.checked && document.activeElement === ${authButton}`), "отмена смены входа");
+  async function changeExternalLogin() {
+    await evaluate(`${authButton}.click(); document.querySelector('#external-risk').click()`);
+    assert.equal(await evaluate("document.querySelector('#external-confirm').disabled"), true);
+    assert.equal(await typeWord("ПОДТВЕРЖДАЮ"), false);
+    await evaluate("document.querySelector('#external-confirm').click()");
+  }
+  await changeExternalLogin();
+  await waitFor(() => evaluate(`${anySwitch}.checked && document.querySelector('#external-state').hasAttribute('data-keyless') &&
+    !document.querySelector('dialog[open]')`), "ключ отключён без закрытия доступа");
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(managerRoot, "state/panel-access.json"), "utf8")), { any_network: true, without_key: true });
+  await changeExternalLogin();
+  const freshKey = await waitFor(() => evaluate("document.querySelector('#access-key').value"), "новый ключ для внешнего доступа");
+  assert.equal(freshKey.length, 48);
+  assert.notEqual(freshKey, anyKey);
+  await loginWithKey(freshKey);
   await evaluate(`${anySwitch}.click()`);
   await waitFor(() => evaluate(`!${anySwitch}.checked && !${anySwitch}.disabled`), "отключение внешнего доступа");
   assert.equal(fs.readFileSync(path.join(managerRoot, "state/panel-access.json"), "utf8"), "null");

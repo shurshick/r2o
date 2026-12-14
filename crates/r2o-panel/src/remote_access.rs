@@ -191,6 +191,24 @@ pub(super) fn route(
     stream: Option<&TcpStream>,
 ) -> Response {
     if let Some(response) = restrict(config, &mut request, stream) {
+        if response.status == 403
+            && request.method == "GET"
+            && request.path == "/"
+            && request.header("Accept").is_some_and(|v| {
+                v.split(',').any(|mime| {
+                    mime.split(';')
+                        .next()
+                        .is_some_and(|name| name.trim().eq_ignore_ascii_case("text/html"))
+                })
+            })
+        {
+            // The closed panel must not need cookies, assets or a privileged endpoint.
+            return private(Response::new(
+                403,
+                "text/html; charset=utf-8",
+                include_str!("access-denied.html"),
+            ));
+        }
         return response;
     }
     let proxied = request.https_proxy || request.remote;
@@ -253,8 +271,19 @@ fn restrict(
         } else {
             None
         };
+        // The old password can only be used for its configured HTTPS name.
+        // Accept a forwarded name only from the router's own proxy when it
+        // rewrites Host to the actual panel listener.
+        let authority = if local_proxy
+            && warp::panel_host(config, request, stream)
+            && request.header("X-Forwarded-Host").is_some()
+        {
+            request.unique_header("X-Forwarded-Host")
+        } else {
+            host
+        };
         let exact = legacy.as_ref().is_some_and(|access| {
-            host.is_some_and(|host| {
+            authority.is_some_and(|host| {
                 host.strip_suffix(":443")
                     .unwrap_or(host)
                     .eq_ignore_ascii_case(&access.host)
@@ -268,6 +297,7 @@ fn restrict(
             else {
                 return Some(denied());
             };
+            request.keendns_host = authority;
             request.https_proxy = true;
             return require_login(config, request, password, None);
         }
@@ -327,7 +357,7 @@ fn restrict(
             #[cfg(not(all(unix, feature = "keenetic")))]
             return Some(text_response(404, "not found\n"));
         }
-        return Some(settings(config, request, peer));
+        return Some(settings(config, request, peer, access.as_ref()));
     }
     None
 }
@@ -608,7 +638,12 @@ fn rci_settings(config: &Config, request: &Request<'_>) -> Response {
     status("saved")
 }
 
-fn settings(config: &Config, request: &Request<'_>, admin: Option<IpAddr>) -> Response {
+fn settings(
+    config: &Config,
+    request: &Request<'_>,
+    admin: Option<IpAddr>,
+    expected: Option<&Value>,
+) -> Response {
     let legacy = request.path == SETTINGS;
     if legacy && !config.keenetic {
         return text_response(404, "not found\n");
@@ -669,6 +704,11 @@ fn settings(config: &Config, request: &Request<'_>, admin: Option<IpAddr>) -> Re
     if legacy || input.get("accept_risk") != Some(&Value::Bool(true)) {
         return denied();
     }
+    let change_login = match input.remove("change_login") {
+        None => false,
+        Some(Value::Bool(true)) if input.contains_key("without_key") => true,
+        _ => return denied(),
+    };
     let without_key = match input.remove("without_key") {
         None => false,
         Some(Value::Bool(flag)) => flag,
@@ -684,7 +724,21 @@ fn settings(config: &Config, request: &Request<'_>, admin: Option<IpAddr>) -> Re
         None if input.len() == 2 => false,
         _ => return denied(),
     };
-    if !matches!(record(&access_path(config)), Ok(None)) {
+    let Ok(current) = record(&access_path(config)) else {
+        return denied();
+    };
+    if change_login {
+        // The LAN request has already passed authentication for "expected".
+        // Recheck under the session lock, then replace the record in one write.
+        if !any
+            || current.as_ref() != expected
+            || !expected.is_some_and(|old| {
+                old["any_network"] == true && (old["without_key"] == true) != without_key
+            })
+        {
+            return error(409, "Настройки входа изменились. Обновите страницу.");
+        }
+    } else if current.is_some() {
         return error(409, "Сначала выключите действующий режим доступа");
     }
     let mut stored = if any {
@@ -829,7 +883,7 @@ fn login(
         token,
         peer,
         salt: password.salt,
-        host: request.unique_header("Host").unwrap_or_default().into(),
+        host: request.panel_authority().unwrap_or_default().into(),
         expires: now + Duration::from_secs(MAX_AGE),
     });
     let (name, secure) = if secure {
@@ -869,7 +923,7 @@ fn authenticated(
     if tls.is_none() && plain.is_none() {
         return false;
     }
-    let Some(host) = request.unique_header("Host") else {
+    let Some(host) = request.panel_authority() else {
         return false;
     };
     let now = Instant::now();
@@ -925,8 +979,8 @@ fn vpn_key_and_cookie_are_scoped_to_the_allowed_peer() {
     let saved = || record(&access_path(&config)).unwrap();
     assert!(vpn_access(saved().as_ref(), peer).is_none());
     let set=Request::parse(b"POST /api/panel/access HTTP/1.1\r\nHost: router\r\nOrigin: http://router\r\nContent-Type: application/json\r\n\r\n{\"networks\":\"10.2.0.0/24\\nfd42::1\",\"accept_risk\":true}").unwrap();
-    assert_eq!(settings(&config, &set, Some(peer)).status, 400);
-    let data: Value = serde_json::from_slice(&settings(&config, &set, None).body).unwrap();
+    assert_eq!(settings(&config, &set, Some(peer), None).status, 400);
+    let data: Value = serde_json::from_slice(&settings(&config, &set, None, None).body).unwrap();
     let key = vpn_access(saved().as_ref(), peer)
         .and_then(key_from_record)
         .unwrap();
@@ -961,7 +1015,7 @@ fn vpn_key_and_cookie_are_scoped_to_the_allowed_peer() {
     assert!(!authenticated(&config, &req, &key, Some(other)));
     assert!(!authenticated(&config, &req, &key, None));
     let disable = Request::parse(b"POST /api/panel/access HTTP/1.1\r\nHost: router\r\nOrigin: http://router\r\nContent-Type: application/json\r\n\r\n{\"disable\":true}").unwrap();
-    assert_eq!(settings(&config, &disable, None).status, 200);
+    assert_eq!(settings(&config, &disable, None, None).status, 200);
     assert!(!authenticated(&config, &req, &key, Some(peer)));
     std::fs::remove_dir_all(&config.manager_root).unwrap();
 }

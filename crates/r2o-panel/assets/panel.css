@@ -4257,6 +4257,7 @@ button.metric-card:hover::after { border-color: var(--acc); }
 .sys-danger h3 { margin-bottom: 6px; }
 .sys-danger label, #policy-fields { font-size: .86rem; }
 #system-access .tg-mode-switch:checked { background: var(--collector-tone); border-color: var(--collector-tone); }
+#external-auth { grid-column: 1/-1; justify-self: start; white-space: normal; min-height: 44px; }
 #access-state, #external-state, #legacy-off, #policy-note, #policy-fields { grid-column: 1/-1; overflow-wrap: anywhere; }
 #policy-fields { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; min-width: 0; border: 0; padding: 0; }
 #policy-list:not([hidden]) { order: 2; flex: 1 0 100%; display: grid; gap: 6px 12px; grid-template-columns: repeat(auto-fit,minmax(min(100%,205px),1fr)); }

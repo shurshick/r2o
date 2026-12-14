@@ -2278,6 +2278,108 @@ fn remote_any_network_requires_explicit_consent_key_and_matching_origin() {
 }
 
 #[test]
+fn remote_change_login_keeps_proxy_access_until_explicit_disable() {
+    let dir = TempDir::new();
+    fs::create_dir(dir.file("state")).unwrap();
+    let panel = || {
+        let mut cfg = Config::default();
+        cfg.manager_root = dir.0.clone();
+        cfg.panel_listen = "router.local".into();
+        cfg.control_enabled = true;
+        cfg
+    };
+    let config = panel();
+    let path = "/api/panel/access";
+    let args = json!({"any_network":true,"confirm":"ПОДТВЕРЖДАЮ","accept_risk":true});
+    let action = |cookie: &str, body: &Value| {
+        let raw = format!(
+            "POST {path} HTTP/1.1\r\nHost: router.local\r\nOrigin: http://router.local\r\nCookie: {cookie}\r\nContent-Type: application/json\r\n\r\n{body}"
+        );
+        handle_request(&config, raw.as_bytes())
+    };
+    let proxy = |target: &str, cookie: &str, body: &str| {
+        let raw = format!(
+            "{target} HTTP/1.1\r\nHost: router.local\r\nX-Real-IP: 192.0.2.4\r\nCookie: {cookie}\r\nX-R2O-Origin: https://r2o.home.keenetic.pro\r\nAccept: text/html\r\nContent-Type: application/json\r\n\r\n{body}"
+        );
+        handle_request(&config, raw.as_bytes())
+    };
+    let cookie = |response: r2o_panel::server::Response| {
+        assert_eq!(response.status, 200);
+        response
+            .headers
+            .iter()
+            .find(|h| h.0 == "Set-Cookie")
+            .unwrap()
+            .1
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let mut change = args.clone();
+    change["change_login"] = json!(true);
+    change["without_key"] = json!(true);
+    assert_eq!(action("", &change).status, 409);
+    let response = action("", &args);
+    let data: Value = serde_json::from_slice(&response.body).unwrap();
+    let login = json!({"password":data["key"]}).to_string();
+    let local = cookie(proxy_post(&config, "/api/panel/login", &login));
+    assert_eq!(action("", &change).status, 401);
+    assert_eq!(
+        proxy("POST /api/panel/access", &local, &change.to_string()).status,
+        403
+    );
+    let mut invalid = change.clone();
+    invalid["confirm"] = json!("нет");
+    assert_eq!(action(&local, &invalid).status, 403);
+    assert_eq!(proxy("GET /api/status", "", "").status, 401);
+    assert_eq!(action(&local, &change).status, 200);
+    assert_eq!(action("", &change).status, 409);
+    assert_eq!(proxy("GET /api/status", "", "").status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(dir.file("state/panel-access.json")).unwrap())
+            .unwrap(),
+        json!({"any_network":true,"without_key":true})
+    );
+    change["without_key"] = json!(false);
+    let response = action("", &change);
+    assert_eq!(response.status, 200);
+    let fresh: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_ne!(fresh["key"], data["key"]);
+    let disable = json!({"disable":true});
+    assert_eq!(action(&local, &disable).status, 401);
+    let password = json!({"password":fresh["key"]}).to_string();
+    let remote = cookie(proxy("POST /api/panel/login", "", &password));
+    assert_eq!(proxy("GET /api/status", &remote, "").status, 200);
+    // A restart forgets sessions but reads the latest key from disk.
+    let restarted = panel();
+    let admin = cookie(proxy_post(&restarted, "/api/panel/login", &password));
+    let raw = format!(
+        "POST {path} HTTP/1.1\r\nHost: router.local\r\nOrigin: http://router.local\r\nCookie: {admin}\r\nContent-Type: application/json\r\n\r\n{disable}"
+    );
+    assert_eq!(handle_request(&restarted, raw.as_bytes()).status, 200);
+    for token in ["", &remote] {
+        let page = proxy("GET /", token, "");
+        assert_eq!(page.status, 403);
+        assert!(page.content_type.starts_with("text/html"));
+        assert!(
+            page.headers
+                .iter()
+                .any(|(key, value)| key == "Cache-Control" && value == "no-store")
+        );
+        assert!(String::from_utf8_lossy(&page.body).contains("Проверить снова"));
+        let api = proxy("GET /api/status", token, "");
+        assert_eq!(api.status, 403);
+        assert!(api.content_type.starts_with("application/json"));
+    }
+    assert_eq!(
+        action("", &json!({"networks":"10.8.0.2","accept_risk":true})).status,
+        200
+    );
+    assert_eq!(action("", &change).status, 409);
+}
+
+#[test]
 fn remote_without_key_is_explicit_persistent_and_still_checks_origin() {
     let temp = TempDir::new();
     fs::create_dir(temp.file("state")).unwrap();

@@ -7224,17 +7224,20 @@
     }
     var external = get("external-switch"), critical = get("external-dialog"), word = get("external-word");
     var externalNote = get("external-state"), result = get("access-result"), key = get("access-key");
+    var changeLogin = get("external-auth");
     function render(data) {
       access.hidden = false;
       toggle.checked = external.disabled = !!data.enabled && !data.any_network;
       external.checked = toggle.disabled = !!data.any_network;
       note.toggleAttribute("data-keyless", toggle.checked && data.without_key === true);
       externalNote.toggleAttribute("data-keyless", external.checked && data.without_key === true);
+      changeLogin.hidden = !external.checked;
+      changeLogin.textContent = data.without_key ? "Включить ключ R2O" : "Отключить только ключ";
       note.textContent = toggle.checked ?
         (data.without_key ? "Вход без ключа · " : "Вход по ключу · ") + data.networks.split("\n").join(", ") :
         external.checked ? "Чтобы указать список IP, выключите доступ из любых сетей." : "Выключено";
       externalNote.textContent = external.checked ?
-        (data.without_key ? "Включено без ключа. Любой, кто откроет панель, сможет менять настройки." : "Включено. Для входа нужен ключ R2O.") :
+        (data.without_key ? "Включено без ключа. Любой, кто откроет панель, сможет менять настройки." : "Вход по ключу R2O. Выключатель закроет доступ через прокси, включая KeenDNS. Чтобы убрать только запрос ключа, используйте кнопку ниже.") :
         toggle.checked ? "Чтобы разрешить любой IP, выключите доступ по списку." : "Выключено";
     }
     function bindAccess(prefix, button, popup, field, message) {
@@ -7243,7 +7246,15 @@
       var submit = get(prefix + "-confirm"), error = get(prefix + "-error");
       var withoutKey = get(prefix + "-without-key"), keyNote = get(prefix + "-key-note");
       var regularNote = keyNote.textContent, regularAction = submit.textContent;
+      var changing = false;
       function updateKeyChoice() {
+        if (changing) {
+          keyNote.textContent = withoutKey.checked ?
+            "Доступ через KeenDNS и другие прокси сохранится. Прежний ключ перестанет действовать. Любой, кто откроет панель, сможет менять настройки без ключа." :
+            "Доступ из любых сетей сохранится. R2O выдаст новый ключ и запросит его при следующем входе, в том числе из домашней сети.";
+          submit.textContent = withoutKey.checked ? "Отключить ключ" : "Создать ключ";
+          return;
+        }
         keyNote.textContent = !withoutKey.checked ? regularNote : any ?
           "Любой, кто откроет панель, сможет менять настройки и запускать обновления без ключа." :
           "Все устройства из указанных сетей смогут менять настройки без ключа.";
@@ -7265,7 +7276,21 @@
           finally { busy = button.disabled = false; }
           return;
         }
+        showAccess(false);
+      };
+      if (any) changeLogin.onclick = function () {
+        if (!busy && button.checked) showAccess(true);
+      };
+      function showAccess(change) {
+        changing = change;
         entry.reset();
+        if (any) {
+          withoutKey.closest("label").hidden = changing;
+          if (changing) withoutKey.checked = !externalNote.hasAttribute("data-keyless");
+          get("external-heading").textContent = changing ?
+            (withoutKey.checked ? "Отключить только ключ R2O?" : "Включить ключ R2O?") :
+            "Разрешить вход из любых сетей?";
+        }
         updateKeyChoice();
         entry.hidden = false;
         result.hidden = true;
@@ -7274,7 +7299,7 @@
         get("access-heading").textContent = "Разрешить доступ через VPN?";
         validate();
         popup.showModal();
-      };
+      }
       get(prefix + "-cancel").onclick = function () { if (!busy) popup.close(); };
       popup.oncancel = function (event) { if (busy) event.preventDefault(); };
       popup.onclose = function () {
@@ -7287,7 +7312,8 @@
             return;
           }
         }
-        if (!dialog.open && !critical.open) button.focus();
+        if (!dialog.open && !critical.open) (changing ? changeLogin : button).focus();
+        changing = false;
       };
       entry.onsubmit = async function (event) {
         event.preventDefault();
@@ -7299,7 +7325,8 @@
         try {
           var params = any ? { any_network: true, accept_risk: true, confirm: field.value } :
             { networks: field.value.trim(), accept_risk: true };
-          if (withoutKey.checked) params.without_key = true;
+          if (changing) params.change_login = true;
+          if (changing || withoutKey.checked) params.without_key = withoutKey.checked;
           var data = await api("access", params);
           render(data);
           if (data.without_key === true) {
@@ -7309,7 +7336,7 @@
           if (any) popup.close();
           form.hidden = true;
           dialog.setAttribute("aria-describedby", "access-instructions");
-          get("access-heading").textContent = any ? "Вход из любых сетей включён" : "Удалённый доступ включён";
+          get("access-heading").textContent = changing ? "Ключ R2O включён" : any ? "Вход из любых сетей включён" : "Удалённый доступ включён";
           get("access-close").textContent = any ? "Перейти ко входу" : "Готово";
           result.hidden = false;
           key.value = data.key;
