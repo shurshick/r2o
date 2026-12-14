@@ -852,9 +852,64 @@ esac
   const userList = path.join(work, "user-cidr.txt");
   await waitFor(() => fs.existsSync(userList) && fs.readFileSync(userList, "utf8") === "2001:db8::a\n", "у IPv6 удалён порт");
   await waitFor(() => fs.existsSync(serviceLog) && fs.readFileSync(serviceLog, "utf8").includes("exclusions-apply"), "применение исключений");
+  const ex = (name, action) => evaluate(`document.getElementById('exclusion-${name}').${action}`);
+  const typeRule = async (name, value) => {
+    await evaluate(`(() => {
+      const field = document.getElementById("exclusion-${name}");
+      field.value = ${JSON.stringify(value)};
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+  };
+  const submitRule = async (address, comment) => {
+    await typeRule("address", address);
+    await typeRule("comment", comment);
+    await ex("add", "click()");
+    await waitFor(async () => !(await ex("address", "disabled")), "проверка адреса закончилась");
+  };
+  await waitFor(async () => (await ex("count", "textContent")) === "1 правило", "счётчик свёрнутого списка");
   await evaluate("document.querySelector('#user-exclusions').open = true");
-  await waitFor(() => evaluate("!document.querySelector('#exclusion-text').disabled"), "список доступен для редактирования");
-  await evaluate("document.querySelector('#exclusion-text').value = '192.0.2.0/24 # VPN'; document.querySelector('#exclusion-save').click()");
+  assert.match(await ex("list", "textContent"), /2001:db8::a/);
+  assert.equal(await ex("save", "disabled"), true);
+  await submitRule("bad..example", "");
+  assert.equal(await ex("address", "getAttribute('aria-invalid')"), "true");
+  assert.equal(await ex("text", "value"), "2001:db8::a\n");
+  await submitRule("пример.рф", "Работа");
+  assert.equal(await ex("text", "value"), "2001:db8::a\nxn--e1afmkfd.xn--p1ai # Работа\n");
+  await submitRule("*.ПРИМЕР.РФ", "");
+  assert.match(await ex("error", "textContent"), /Уже в списке/);
+  await ex("cancel", "click()");
+  await typeRule("search", "работа");
+  assert.equal(await ex("list", "children.length"), 1);
+  await ex("list", "querySelector('[data-action=edit]').click()");
+  assert.equal(await ex("comment", "value"), "Работа");
+  await submitRule("example.org", "Мой # VPN");
+  assert.match(await ex("list", "textContent"), /Мой # VPN/);
+  await typeRule("search", "example.org");
+  await ex("list", "querySelector('[data-action=erase]').click()");
+  assert.equal(await ex("text", "value"), "2001:db8::a\n");
+  assert.equal(await ex("dirty", "hidden"), true);
+  assert.equal(await ex("empty", "hidden"), false);
+  await ex("mode", "click()");
+  await typeRule("text", "# Записи\n\n" + Array.from({length: 8}, (_, i) => "192.0.2." + i).join("\n"));
+  await ex("mode", "click()");
+  assert.equal(await ex("count", "textContent"), "8 правил");
+  await ex("next", "click()");
+  assert.match(await ex("list", "textContent"), /192\.0\.2\.7/);
+  await submitRule("2001:db8:ffff:ffff:ffff:ffff:ffff:ffff/128", "x".repeat(90));
+  assert.equal(await ex("text", "value.startsWith('# Записи\\n\\n')"), true);
+  for (const width of [320, 390, 768, 1440]) {
+    await call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+    assert.equal(await evaluate(`[...document.querySelectorAll('#user-exclusions, .exclusion-row, .exclusion-copy, .exclusion-tools .btn')]
+      .every(el => el.scrollWidth <= el.clientWidth + 1)`), true, "исключения без переполнения при " + width);
+  }
+  assert.equal(fs.readFileSync(userList, "utf8"), "2001:db8::a\n", "правки до сохранения остаются в черновике");
+  await ex("reload", "click()");
+  await evaluate("document.querySelector('#ask [data-ask=yes]').click()");
+  await waitFor(async () => await ex("dirty", "hidden") && !(await ex("address", "disabled")), "отмена правок");
+  assert.equal(await ex("text", "value"), "2001:db8::a\n");
+  await ex("mode", "click()");
+  await typeRule("text", "192.0.2.0/24 # VPN");
+  await ex("save", "click()");
   await evaluate("document.querySelector('#ask [data-ask=yes]').click()");
   await waitFor(() => fs.readFileSync(userList, "utf8") === "192.0.2.0/24 # VPN", "замена строки и комментарий");
   const importTxt = async texts => {
@@ -877,7 +932,10 @@ esac
   assert.equal(fs.readFileSync(userList, "utf8"), "192.0.2.0/24 # VPN", "импорт не применяет настройки");
   await evaluate("document.querySelector('#exclusion-save').click(); document.querySelector('#ask [data-ask=yes]').click()");
   await waitFor(() => fs.readFileSync(userList, "utf8").includes("#@r2o-host example.org # офис"), "применён импорт");
-  await waitFor(() => evaluate("!document.querySelector('#exclusion-save').disabled"), "список применён");
+  await waitFor(async () => await ex("dirty", "hidden") && !(await ex("import", "disabled")), "список применён");
+  await ex("mode", "click()");
+  assert.equal(await ex("count", "textContent"), "3 правила");
+  assert.equal(await ex("list", "querySelectorAll('[data-changed]').length"), 0);
   await evaluate(`document.querySelector('#boxes-body [aria-label="Не трогать office.example"]').click()`);
   await waitFor(() => evaluate(`document.querySelector('#ask').open && !document.querySelector('#exclusion-scope').hidden
     && document.querySelector('#exclusion-scope [value=host]').checked
@@ -885,6 +943,7 @@ esac
   await evaluate("document.querySelector('#ask [data-ask=yes]').click()");
   await waitFor(() => fs.readFileSync(userList, "utf8").includes("#@r2o-host office.example"), "добавлено имя с привязки");
   assert.ok(!fs.readFileSync(userList, "utf8").includes("192.0.2.17"));
+  await waitFor(async () => (await ex("list", "textContent")).includes("office.example"), "кнопка «Не трогать» обновляет список");
   await evaluate("document.querySelector('#user-exclusions').open = false");
   assert.equal(await evaluate("document.querySelector('#discovery-recipes').open"), false);
   await evaluate(`document.querySelector('a[href="#recipes-heading"]').click()`);
@@ -1367,6 +1426,14 @@ esac
   await waitFor(() => evaluate("!document.querySelector('#system-access').hidden && !document.querySelector('#access-switch').disabled"), "доступ к настройкам из локальной сети");
   assert.equal(await evaluate("document.querySelector('[data-nav=diagnostics] .nav-full').textContent"), "Система");
   assert.equal(await evaluate("document.querySelector('#keendns-password')"), null);
+  assert.equal(await evaluate(`(() => {
+    const guide = document.querySelector('#system-access .access-guide');
+    guide.querySelector('summary').click();
+    const fits = guide.open && guide.scrollWidth <= guide.clientWidth &&
+      guide.innerText.includes("KeenDNS") && guide.innerText.includes("Cloudflare Tunnel");
+    guide.open = false;
+    return fits;
+  })()`), true, "подсказки по подключению через прокси");
   assert.equal(await evaluate("document.querySelector('#access-switch').checked"), false);
   await evaluate("document.querySelector('#access-switch').click()");
   assert.equal(await evaluate("document.querySelector('#access-dialog').open && document.querySelector('#access-confirm').disabled"), true);

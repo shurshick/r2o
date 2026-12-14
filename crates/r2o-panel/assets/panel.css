@@ -4100,12 +4100,118 @@ button.metric-card:hover::after { border-color: var(--acc); }
   #diagnostics .diag-stat-strip > div:last-child dd { margin: 0; }
 }
 
-#user-exclusions { padding: 16px 20px; font-size: .88rem; color: var(--ink-2); }
-#user-exclusions summary { min-height: 32px; line-height: 32px; color: var(--ink); cursor: pointer; font-weight: 650; }
-#user-exclusions label { flex: 1 1 17rem; }
-.exclusion-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 14px; }
-.exclusion-tools .btn { font-size: .82rem; }
-#exclusion-message { overflow-wrap: anywhere; }
+#user-exclusions {
+  padding: 6px clamp(14px,1.55vw,22px); font-size: .86rem; color: var(--ink-2);
+  container: exclusions / inline-size;
+}
+#user-exclusions summary {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-height: 48px;
+  color: var(--ink); cursor: pointer; font-weight: 750; font-size: .98rem; list-style: none;
+}
+#user-exclusions summary::-webkit-details-marker { display: none; }
+#user-exclusions summary svg { color: var(--acc); width: 19px; height: 19px; }
+#user-exclusions summary svg:last-child { color: var(--ink-2); margin-left: auto; }
+#user-exclusions[open] summary svg:last-child, #exclusion-import svg { transform: rotate(180deg); }
+#exclusion-count, #exclusion-dirty, .exclusion-type {
+  font-size: .74rem; font-weight: 700; border-radius: 6px; padding: 3px 7px;
+  font-variant-numeric: tabular-nums; background: var(--surface-3); color: var(--ink-2);
+}
+#exclusion-dirty, .exclusion-type[data-kind="Подсеть"] { color: var(--amber); background: var(--warn-wash); }
+.exclusion-type[data-kind="Домен"] { color: var(--acc); background: var(--acc-wash); }
+.exclusion-type[data-kind="IP"] { color: var(--info); background: var(--info-wash); }
+.exclusion-editor, #exclusion-raw { border-block: 1px solid var(--line); padding-block: 18px; }
+.exclusion-editor { display: grid; grid-template-columns: minmax(255px, .54fr) minmax(0, 1fr); gap: 22px; }
+#user-exclusions :is(form, .exclusion-browser, .exclusion-copy) { min-width: 0; }
+#exclusion-form { border-right: 1px solid var(--line); padding-right: 22px; }
+#exclusion-form label, #exclusion-raw label {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 9px;
+  margin-bottom: 7px; color: var(--ink); font-weight: 650;
+}
+#exclusion-form label span { font-size: .76rem; font-weight: 500; color: var(--ink-3); }
+#exclusion-form label:not(:first-child) { margin-top: 14px; }
+#user-exclusions :is(input,textarea) {
+  display: block; min-width: 0; width: 100%; padding: 9px 12px; min-height: 42px;
+  font: inherit; line-height: 1.5; color: var(--ink); background: var(--surface-deep);
+  border: 1px solid var(--line-strong); border-radius: 9px; scroll-margin-block: 105px;
+}
+#user-exclusions :is(input,textarea):focus { border-color: var(--acc); outline: 2px solid var(--acc-line); }
+#user-exclusions input::placeholder { color: var(--ink-3); font-size: .82rem; }
+#user-exclusions input[aria-invalid] { border-color: var(--bad); }
+#user-exclusions #exclusion-text { font-family: var(--mono); line-height: 1.65; resize: vertical; }
+.exclusion-entry-actions, .exclusion-tools, .exclusion-pages {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+}
+.exclusion-entry-actions { margin-top: 14px; }
+#exclusion-add { flex: 1; }
+#exclusion-add:enabled { background: var(--acc-wash); color: var(--acc); border-color: var(--acc-line); }
+#exclusion-add:enabled:hover { border-color: var(--acc); }
+#user-exclusions p { font-size: .81rem; line-height: 1.5; overflow-wrap: anywhere; margin: 10px 0 0; }
+#user-exclusions p:empty { display: none; }
+#exclusion-error { color: var(--bad); }
+.exclusion-search { display: block; position: relative; }
+.exclusion-search svg { position: absolute; top: 50%; left: 12px; translate: 0 -50%; pointer-events: none; }
+#user-exclusions #exclusion-search { padding-left: 38px; }
+#exclusion-list { margin: 8px 0 0; padding: 0; list-style: none; }
+.exclusion-row {
+  display: grid; grid-template-columns: 72px minmax(0,1fr) auto auto;
+  align-items: center; gap: 0 6px; min-height: 52px; padding: 7px 0;
+}
+.exclusion-row + .exclusion-row { border-top: 1px solid var(--line-soft); }
+.exclusion-type { justify-self: start; }
+.exclusion-copy { display: grid; gap: 3px; overflow-wrap: anywhere; line-height: 1.4; font-size: .8rem; }
+.exclusion-copy strong { color: var(--ink); font: 600 .87rem/1.45 var(--mono); }
+.exclusion-row[data-changed] strong::before {
+  content: ""; display: inline-block; vertical-align: middle; width: 6px; height: 6px;
+  background: var(--amber); border-radius: 50%; margin-right: 6px;
+}
+#user-exclusions .btn { font-size: .81rem; min-height: 38px; }
+#user-exclusions :is(.exclusion-row,.exclusion-pages) .btn {
+  width: 38px; padding: 0; background: transparent; color: var(--ink-2); border-color: transparent;
+}
+#user-exclusions .btn[data-action]:enabled:hover { color: var(--acc); background: var(--acc-wash); }
+#user-exclusions .btn[data-action=erase]:enabled:hover { color: var(--bad); background: var(--bad-wash); }
+.exclusion-row .btn svg { width: 18px; height: 18px; stroke-width: 1.7; }
+#user-exclusions #exclusion-empty { text-align: center; padding: 28px 8px; }
+.exclusion-pages { justify-content: flex-end; gap: 4px; font-size: .8rem; font-variant-numeric: tabular-nums; }
+#exclusion-prev svg { transform: rotate(90deg); }
+#exclusion-next svg { transform: rotate(-90deg); }
+.exclusion-tools { padding-block: 14px 8px; }
+#exclusion-reload { margin-left: auto; }
+@container exclusions (max-width: 740px) {
+  #exclusion-form { border-right: none; padding-right: 0; }
+  #exclusion-reload { margin: 0; }
+  .exclusion-content { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 8px; padding-bottom: 8px; }
+  .exclusion-editor, .exclusion-tools { display: contents; }
+  #exclusion-form, .exclusion-browser, #exclusion-raw, #exclusion-message { grid-column: 1/-1; }
+  #exclusion-form { padding-top: 12px; border-top: 1px solid var(--line); }
+  .exclusion-browser { margin-top: 4px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+  #user-exclusions #exclusion-message { margin: 0; }
+  #exclusion-save:not([data-changes]) { display: none; }
+  .exclusion-content:has(#exclusion-save[data-changes]) :is(#exclusion-form,#exclusion-raw) { order: -3; }
+  .exclusion-content:has(#exclusion-save[data-changes]) #exclusion-message { order: -2; }
+  .exclusion-content:has(#exclusion-save[data-changes]) :is(#exclusion-save,#exclusion-reload) { order: -1; }
+  .exclusion-content:has(#exclusion-save[data-changes]) #exclusion-mode { grid-column: 1/-1; }
+  #user-exclusions .btn { min-height: 44px; padding-inline: 8px; }
+  #user-exclusions :is(.exclusion-row,.exclusion-pages) .btn { width: 44px; }
+}
+@container exclusions (max-width: 465px) {
+  .exclusion-row { grid-template-columns: auto minmax(0,1fr) auto auto; column-gap: 0; row-gap: 4px; padding-block: 8px; }
+  .exclusion-type { grid-area: 2/1; margin-right: 7px; font-size: .71rem; padding: 1px 5px; }
+  .exclusion-copy { display: contents; }
+  .exclusion-copy strong { grid-area: 1/1/2/3; }
+  .exclusion-copy span { grid-area: 2/2; }
+  .exclusion-row [data-action=edit] { grid-area: 1/3/3; }
+  .exclusion-row [data-action=erase] { grid-area: 1/4/3; }
+  #user-exclusions .exclusion-tools .btn { font-size: .78rem; padding-inline: 5px; }
+  #user-exclusions summary { font-size: .9rem; gap: 5px; }
+}
+@container exclusions (max-width: 325px) {
+  #exclusion-dirty { font-size: 0; border-radius: 50%; padding: 4px; background: var(--amber); }
+}
+@media (pointer: coarse) {
+  #user-exclusions .btn { min-height: 44px; }
+  #user-exclusions :is(.exclusion-row,.exclusion-pages) .btn { width: 44px; }
+}
 #exclusion-scope { margin: 14px 0 0; border: 0; padding: 0; min-width: 0; font-size: .81rem; }
 #exclusion-scope legend { padding: 0; font-weight: 650; }
 #exclusion-scope label {
@@ -4116,17 +4222,6 @@ button.metric-card:hover::after { border-color: var(--acc); }
 #exclusion-scope input { flex: none; width: 18px; height: 18px; accent-color: var(--acc); }
 #exclusion-scope strong { display: block; margin-bottom: 3px; font-size: .9rem; color: var(--ink); overflow-wrap: anywhere; }
 #ask-title { overflow-wrap: anywhere; }
-@media (max-width: 520px) {
-  .exclusion-tools label, #exclusion-message { flex-basis: 100%; }
-  .exclusion-tools .btn, .exclusion-actions .btn { flex: 1 1 auto; min-height: 46px; }
-  #user-exclusions #exclusion-text { font-size: 16px; }
-}
-#exclusion-text {
-  display: block; width: 100%; margin: 10px 0; padding: 10px 12px; resize: vertical;
-  font: .85rem/1.6 var(--mono); color: var(--ink); background: var(--surface-2);
-  border: 1px solid var(--line-strong); border-radius: 9px;
-}
-.exclusion-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
 #boxes .exclude-ip { display: block; min-height: 30px; padding: 4px 8px; margin-top: 5px; font-size: .75rem; white-space: normal; }
 @media (pointer: coarse) { #boxes .exclude-ip { min-height: 44px; } }
 
@@ -4144,7 +4239,12 @@ button.metric-card:hover::after { border-color: var(--acc); }
 }
 #system-access h3 { margin: 0; color: var(--collector-tone); overflow-wrap: anywhere; }
 #system-access .diag-collector > div { display: contents; }
-#system-access .diag-collector :is(label,p) { grid-column: 1/-1; }
+#system-access .diag-collector :is(label,p,.access-guide) { grid-column: 1/-1; }
+.access-guide { font-size: .82rem; line-height: 1.55; }
+.access-guide summary { cursor: pointer; font-weight: 650; color: var(--ink); padding-block: 8px; }
+@media (pointer: coarse) { .access-guide summary { min-height: 44px; padding-block: 12px; } }
+.access-guide p { color: var(--ink-2); margin: 6px 0; }
+.access-guide strong { color: var(--ink); }
 #system-access .tg-mode-switch { grid-area: 1/2; position: relative; }
 #system-access .tg-mode-switch::after { content: ""; position: absolute; inset: -13px -5px; }
 #external-warning { color: var(--ink); }
@@ -4192,8 +4292,4 @@ button.metric-card:hover::after { border-color: var(--acc); }
   }
   .ask-actions { flex-wrap: wrap; gap: 8px; }
   .ask-actions .btn { flex: 1 1 auto; min-height: 48px; white-space: normal; }
-  #user-exclusions { padding: 4px 14px; }
-  #user-exclusions summary { padding-block: 13px; }
-  #user-exclusions label { margin-top: 0; }
-  #user-exclusions[open] { padding-bottom: 14px; }
 }

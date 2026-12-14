@@ -401,20 +401,55 @@
           <p class="filter-count" id="filter-count" role="status"></p>
         </div>
         <details class="card catalog-section" id="user-exclusions">
-          <summary>Исключения по доменам и IP</summary>
-          <div class="exclusion-tools">
-            <label for="exclusion-text">Домен, IP или подсеть CIDR на каждой строке</label>
-            <input id="exclusion-file" type="file" accept=".txt,text/plain" multiple hidden>
-            <button type="button" class="btn" id="exclusion-import" disabled>Импорт TXT</button>
-            <button type="button" class="btn" id="exclusion-export" disabled>Скачать TXT</button>
-          </div>
-          <textarea id="exclusion-text" rows="6" spellcheck="false" autocapitalize="off" disabled aria-describedby="exclusion-hint"
-                    placeholder="example.org # Сайт и поддомены&#10;192.0.2.7 # VPN&#10;2001:db8:1::/48"></textarea>
-          <p id="exclusion-hint">Домен включает поддомены. IP действует на всех портах. Для комментария используйте #. Импорт добавляет строки в этот список. До 64 КиБ, UTF-8.</p>
-          <div class="exclusion-actions">
-            <button type="button" class="btn" data-variant="primary" id="exclusion-save" disabled>Сохранить</button>
-            <button type="button" class="btn" id="exclusion-reload">Перечитать</button>
-            <span id="exclusion-message" role="status"></span>
+          <summary>
+            <svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 4 9 8 11 4-2 8-6 8-11V5zM8.5 11.5l2.5 2.5 4.5-5"/></svg>
+            Исключения <span id="exclusion-count" hidden></span>
+            <span id="exclusion-dirty" hidden>Черновик</span>
+            <svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chevron"/></svg>
+          </summary>
+          <div class="exclusion-content">
+            <div class="exclusion-editor" id="exclusion-editor">
+              <form id="exclusion-form" autocomplete="off">
+                <label for="exclusion-address">Домен, IP или подсеть</label>
+                <input id="exclusion-address" placeholder="example.org или 192.0.2.0/24" spellcheck="false" autocapitalize="off" autocorrect="off" required disabled aria-describedby="exclusion-help exclusion-error">
+                <label for="exclusion-comment">Комментарий <span>необязательно</span></label>
+                <input id="exclusion-comment" placeholder="Например, рабочий VPN" disabled>
+                <p id="exclusion-error" role="alert"></p>
+                <div class="exclusion-entry-actions">
+                  <button type="submit" class="btn" id="exclusion-add" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>Добавить в список</span></button>
+                  <button type="button" class="btn" id="exclusion-cancel" hidden>Отмена</button>
+                </div>
+                <p id="exclusion-help">R2O не обрабатывает трафик к этим адресам. Домен включает поддомены, а IP и подсеть охватывают все сайты и порты.</p>
+              </form>
+              <div class="exclusion-browser">
+                <label class="exclusion-search">
+                  <svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-search"/></svg>
+                  <input type="search" id="exclusion-search" placeholder="Адрес или комментарий" aria-label="Найти исключение по адресу или комментарию" spellcheck="false" autocapitalize="off" autocomplete="off">
+                </label>
+                <ul id="exclusion-list" aria-label="Мои исключения"></ul>
+                <p id="exclusion-empty" hidden></p>
+                <div class="exclusion-pages" id="exclusion-pages" hidden>
+                  <span id="exclusion-range" role="status"></span>
+                  <button type="button" class="btn" id="exclusion-prev" aria-label="Предыдущие правила"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+                  <button type="button" class="btn" id="exclusion-next" aria-label="Следующие правила"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+                </div>
+              </div>
+            </div>
+            <div id="exclusion-raw" hidden>
+              <label for="exclusion-text">Все правила и комментарии</label>
+              <textarea id="exclusion-text" rows="8" spellcheck="false" autocapitalize="off" disabled aria-describedby="exclusion-hint"
+                        placeholder="example.org # Сайт и поддомены&#10;192.0.2.7 # VPN&#10;2001:db8:1::/48"></textarea>
+              <p id="exclusion-hint">По одному домену, IP или подсети на строку. После # можно добавить комментарий. Импорт TXT дополняет список. Формат UTF-8, до 64 КиБ.</p>
+            </div>
+            <p id="exclusion-message" role="status"></p>
+            <div class="exclusion-tools">
+              <input id="exclusion-file" type="file" accept=".txt,text/plain" multiple hidden>
+              <button type="button" class="btn" id="exclusion-import" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-updates"/></svg>Импорт TXT</button>
+              <button type="button" class="btn" id="exclusion-export" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#i-updates"/></svg>Скачать TXT</button>
+              <button type="button" class="btn" id="exclusion-mode" disabled aria-controls="exclusion-raw exclusion-editor">Править текстом</button>
+              <button type="button" class="btn" id="exclusion-reload">Обновить список</button>
+              <button type="button" class="btn" data-variant="primary" id="exclusion-save" disabled>Сохранить</button>
+            </div>
           </div>
         </details>
         <section class="card catalog-section" id="catalog-families" aria-labelledby="families-title">
@@ -812,20 +847,26 @@
           <div class="diag-collector">
             <div>
               <h3 id="access-title">Удалённый доступ</h3>
-              <label for="access-switch">Только разрешённые IP и подсети</label>
-              <p class="diag-history-note">Для доверенных сетей через SSTP, WireGuard, OpenVPN или другой защищённый канал.</p>
+              <label for="access-switch">Доступ по списку IP и подсетей</label>
+              <p id="access-hint" class="diag-history-note">Для WireGuard, SSTP и OpenVPN. Укажите IP устройства в VPN или разрешите вход всем клиентам одной подсети.</p>
             </div>
-            <input id="access-switch" class="tg-mode-switch" type="checkbox" role="switch" aria-haspopup="dialog" disabled>
+            <input id="access-switch" aria-describedby="access-hint access-state" class="tg-mode-switch" type="checkbox" role="switch" aria-haspopup="dialog" disabled>
             <p class="diag-history-note" id="access-state" role="status"></p>
             <button type="button" class="btn" id="legacy-off" hidden>Отключить старый доступ KeenDNS</button>
           </div>
           <div class="diag-collector sys-critical" role="group" aria-labelledby="external-title">
             <div>
               <h3 id="external-title">Критически опасные настройки</h3>
-              <label for="external-switch">Разрешить подключения из любых сетей</label>
-              <p class="diag-history-note">Для прямого входа, KeenDNS, Cloudflare Tunnel и других обратных прокси. R2O не открывает порты WAN.</p>
+              <label for="external-switch">Доступ из любых сетей</label>
+              <p id="external-hint" class="diag-history-note">Подходит для KeenDNS, Cloudflare Tunnel и прямого входа с любого IP. R2O не открывает порты в интернет.</p>
+              <details class="access-guide">
+                <summary>Как подключить панель через прокси</summary>
+                <p><strong>KeenDNS.</strong> Добавьте веб-приложение в настройках KeenDNS. Выберите сам роутер, протокол HTTP и порт панели (обычно 8090). Разрешите вход нужным пользователям и откройте поддомен по HTTPS.</p>
+                <p><strong>Cloudflare Tunnel.</strong> Направьте туннель на локальный HTTP-адрес панели. Ограничьте вход через Cloudflare Access.</p>
+                <p>В R2O вводить домен или IP прокси не нужно.</p>
+              </details>
             </div>
-            <input id="external-switch" class="tg-mode-switch" type="checkbox" role="switch" aria-haspopup="dialog" aria-describedby="external-state" disabled>
+            <input id="external-switch" class="tg-mode-switch" type="checkbox" role="switch" aria-haspopup="dialog" aria-describedby="external-hint external-state" disabled>
             <p class="diag-history-note" id="external-state" role="status"></p>
           </div>
         </section>
@@ -886,11 +927,11 @@
 <dialog class="tg-worker-dialog sys-danger sys-critical" id="external-dialog" aria-labelledby="external-heading" aria-describedby="external-warning">
   <h2 id="external-heading">Разрешить вход из любых сетей?</h2>
   <form id="external-form" autocomplete="off">
-    <p id="external-warning" class="tg-worker-intro"><strong>ВНИМАНИЕ!</strong> Панель может стать доступной из интернета. Изменение настроек может нарушить работу роутера. Используйте HTTPS или VPN.</p>
+    <p id="external-warning" class="tg-worker-intro"><strong>Ограничений по IP не будет.</strong> Если панель доступна из интернета, подключиться к ней сможет любой. Защитите вход на стороне прокси и используйте HTTPS или VPN.</p>
     <label class="risk-check key-choice" for="external-without-key">
       <input type="checkbox" id="external-without-key" autocomplete="off" aria-describedby="external-key-note">Разрешить вход без ключа R2O
     </label>
-    <p class="tg-worker-intro key-note" id="external-key-note" role="status">Ключ потребуется и в локальной сети.</p>
+    <p class="tg-worker-intro key-note" id="external-key-note" role="status">R2O запросит ключ при входе из любой сети, включая домашнюю.</p>
     <label class="risk-check" for="external-risk"><input type="checkbox" id="external-risk" required>Я принимаю все риски и ответственность за безопасность подключения.</label>
     <label class="tg-worker-field" for="external-word">Введите слово ПОДТВЕРЖДАЮ
       <input id="external-word" type="text" required autocomplete="off" spellcheck="false" autocapitalize="characters" aria-describedby="external-error">
@@ -904,16 +945,16 @@
 </dialog>
 
 <dialog class="tg-worker-dialog sys-danger" id="access-dialog" aria-labelledby="access-heading" aria-describedby="access-warning">
-  <h2 id="access-heading">Разрешить удалённое управление?</h2>
+  <h2 id="access-heading">Разрешить доступ через VPN?</h2>
   <form id="access-form">
-    <p id="access-warning" class="tg-worker-intro">Клиенты из списка смогут менять настройки и запускать обновления. HTTP не шифрует данные. Используйте защищённый туннель.</p>
-    <label class="tg-worker-field" for="access-networks">IP или подсети клиентов VPN, по одному на строку
+    <p id="access-warning" class="tg-worker-intro">Введите адрес, который VPN выдал устройству, или подсеть клиентов. Для доступа через доменное имя KeenDNS выберите «Доступ из любых сетей».</p>
+    <label class="tg-worker-field" for="access-networks">IP или подсеть VPN, по одной записи на строку
       <textarea id="access-networks" aria-describedby="access-error" rows="3" placeholder="10.8.0.2&#10;fd42:abcd::/64" spellcheck="false" maxlength="2048" required></textarea>
     </label>
     <label class="risk-check key-choice" for="access-without-key">
       <input type="checkbox" id="access-without-key" autocomplete="off" aria-describedby="access-key-note">Разрешить вход без ключа R2O
     </label>
-    <p class="tg-worker-intro key-note" id="access-key-note" role="status">Для входа из указанных сетей потребуется ключ.</p>
+    <p class="tg-worker-intro key-note" id="access-key-note" role="status">R2O запросит ключ у клиентов из списка. В домашней сети вход останется прежним.</p>
     <label class="risk-check" for="access-risk"><input type="checkbox" id="access-risk" required>Я понимаю риски и принимаю ответственность за удалённый доступ к роутеру.</label>
     <p id="access-error" role="alert"></p>
     <div class="tg-worker-footer">
@@ -922,7 +963,7 @@
     </div>
   </form>
   <div id="access-result" hidden>
-    <p class="tg-worker-intro" id="access-instructions">Сохраните ключ для входа. Он показывается один раз. Чтобы заменить ключ, выключите доступ и включите его заново.</p>
+    <p class="tg-worker-intro" id="access-instructions">Скопируйте ключ сейчас. После закрытия окна посмотреть его снова не получится. Чтобы получить новый ключ, выключите и снова включите доступ.</p>
     <label class="tg-worker-field" for="access-key">Ключ доступа<input id="access-key" readonly autocomplete="off"></label>
     <button class="btn" type="button" id="access-close">Готово</button>
   </div>

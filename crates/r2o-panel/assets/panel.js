@@ -395,6 +395,7 @@
     stop: "M7 7h10v10H7z",
     restart: "M20 11.5a8 8 0 1 1-2.3-5.6M20 4.5v5h-5",
     reapply: "M4 7h11M4 12h16M4 17h9M17 15l3 2-3 2",
+    edit: "M15 5l4 4M4 20l5-1L21 7l-4-4L5 15z",
     erase: "M5 7h14M9 7V5h6v2M7 7l1 12h8l1-12M10.5 10.5v6M13.5 10.5v6",
     check: "M5 12.5l4.5 4.5L19 7.5",
     cross: "M6.5 6.5l11 11M17.5 6.5l-11 11",
@@ -901,6 +902,7 @@
       win.history.pushState(null, "", "#" + id);
     }
     if (!changed) return;
+    if (id === "boxes" && this.m && this.loadExclusions && this.exclusionText == null) this.loadExclusions();
     if (id === "diagnostics" && screen.refreshSystem) screen.refreshSystem();
     if (this.warp) this.warp.screenChanged();
     if (win.scrollTo) win.scrollTo(0, 0);
@@ -1911,13 +1913,17 @@
     if (cs !== "running") this.engineCommand = null;
     if (this.lastControl === "running" && CONTROL_RESULT[cs]) {
       if (this.lastAction === "Исключения" && this.$("exclusion-message")) {
+        this.exclusionRetry = cs !== "done";
+        if (this.exclusionRetry) this.syncExclusionButtons();
         this.$("exclusion-message").textContent = cs === "done" ? "Исключения применены." :
           "Список сохранён, но применить его не удалось. Проверьте службу и повторите сохранение.";
       }
       this.flash = { tone: CONTROL_RESULT[cs].tone, text: CONTROL_RESULT[cs].text, what: this.lastAction || "", at: Date.now() };
     }
     this.lastControl = cs;
+    var initial = !this.m;
     this.m = m;
+    if (initial && this.screen === "boxes" && this.loadExclusions && this.exclusionText == null) this.loadExclusions();
     this.renderMast(m);
     this.renderNotice();
     this.renderNow(m);
@@ -4713,18 +4719,19 @@
     }).join("\n");
   }
 
+  function exclusionKey(line) {
+    var item = line.split("#", 1)[0].trim().toLowerCase();
+    if (!/[a-z]/.test(item) || /[/:]/.test(item)) return item;
+    return item.replace(/^\*?\./, "").replace(/\.$/, "");
+  }
+
   function mergeExclusions(current, files) {
     var seen = new Set(), added = 0, repeated = 0, lines = [];
-    function key(line) {
-      var item = line.split("#", 1)[0].trim().toLowerCase();
-      if (!/[a-z]/.test(item) || /[/:]/.test(item)) return item;
-      return item.replace(/^\*?\./, "").replace(/\.$/, "");
-    }
     current = exclusionNames(current);
-    current.split("\n").forEach(function (line) { seen.add(key(line)); });
+    current.split("\n").forEach(function (line) { seen.add(exclusionKey(line)); });
     files.forEach(function (text) {
       exclusionNames(text).split("\n").forEach(function (line) {
-        var item = key(line);
+        var item = exclusionKey(line);
         if (!line.trim()) return;
         if (item && seen.has(item)) { repeated++; return; }
         if (item) { seen.add(item); added++; }
@@ -4739,20 +4746,211 @@
     var self = this, card = this.$("user-exclusions"), field = this.$("exclusion-text");
     if (!card) return;
     var message = this.$("exclusion-message"), save = this.$("exclusion-save");
-    var file = this.$("exclusion-file"), add = this.$("exclusion-import"), download = this.$("exclusion-export");
-    function controls(busy) {
-      field.disabled = busy || self.exclusionText == null;
-      download.disabled = field.disabled;
-      save.disabled = add.disabled = field.disabled || !self.m || !self.m.snap.controls_enabled;
-      field.readOnly = save.disabled;
-      self.$("exclusion-reload").disabled = busy;
+    var file = this.$("exclusion-file"), upload = this.$("exclusion-import"), download = this.$("exclusion-export");
+    var doc = this.doc, get = function (id) { return self.$("exclusion-" + id); };
+    var address = get("address"), comment = get("comment"), form = get("form"), error = get("error");
+    var search = get("search"), rows = get("list"), mode = get("mode"), reload = get("reload");
+    var editing = -1, page = 0, pageSize = 5, raw = false, busy = false, writable = false;
+    var entries = [], saved, indexedText;
+
+    // The TXT draft remains authoritative, including blank lines and standalone comments.
+    function indexDraft() {
+      entries = [];
+      if (!saved || self.exclusionText !== indexedText) {
+        indexedText = self.exclusionText;
+        saved = new Set((indexedText || "").split("\n").map(function (line) { return line.trim(); }));
+      }
+      field.value.split("\n").forEach(function (line, i) {
+        var hash = line.indexOf("#"), name = (hash < 0 ? line : line.slice(0, hash)).trim();
+        if (!name) return;
+        var note = hash < 0 ? "" : line.slice(hash + 1).trim();
+        entries.push({ name: name, note: note, line: i, changed: !saved.has(line.trim()) });
+      });
+      get("count").textContent = count(entries.length, "правило", "правила", "правил");
+      get("count").hidden = self.exclusionText == null;
+      get("dirty").hidden = field.value === (self.exclusionText || "").replace(/\r\n?/g, "\n");
+    }
+    function renderRows() {
+      var query = search.value.trim().toLowerCase(), host = query;
+      try { host = exclusionNames(query); } catch (_) {}
+      var matches = query ? entries.filter(function (item) {
+        var name = item.name.toLowerCase();
+        return name.includes(query) || name.includes(host) || item.note.toLowerCase().includes(query);
+      }) : entries;
+      var total = matches.length;
+      page = Math.max(0, Math.min(page, Math.ceil(total / pageSize) - 1));
+      var start = page * pageSize, end = Math.min(start + pageSize, total);
+      var fragment = doc.createDocumentFragment();
+      matches.slice(start, end).forEach(function (item) {
+        var type = item.name.includes("/") ? "Подсеть" : /:|^[\d.]+$/.test(item.name) ? "IP" : "Домен";
+        var kind = el(doc, "span", "exclusion-type", type);
+        kind.dataset.kind = type;
+        var copy = add(el(doc, "div", "exclusion-copy"), el(doc, "strong", "", item.name));
+        if (item.note) copy.appendChild(el(doc, "span", "", item.note));
+        var row = add(el(doc, "li", "exclusion-row"), kind, copy);
+        if (item.changed) {
+          row.dataset.changed = "";
+          copy.appendChild(el(doc, "span", "visually-hidden", "Не сохранено"));
+        }
+        if (writable) ["edit", "erase"].forEach(function (action) {
+          var button = add(el(doc, "button", "btn"), icon(doc, action));
+          button.type = "button";
+          button.dataset.action = action;
+          button.dataset.line = item.line;
+          button.title = action === "edit" ? "Изменить" : "Удалить";
+          button.setAttribute("aria-label", button.title + " " + item.name);
+          row.appendChild(button);
+        });
+        fragment.appendChild(row);
+      });
+      rows.replaceChildren(fragment);
+      get("empty").hidden = !!total || self.exclusionText == null;
+      get("empty").textContent = query ? "Совпадений нет. Измените запрос." :
+        writable ? "Пока нет исключений. Добавьте адрес или импортируйте TXT." : "Список исключений пуст.";
+      get("pages").hidden = total <= pageSize && !query;
+      get("range").textContent = total ? (start + 1) + "–" + end + " из " + total : "";
+      get("prev").disabled = page === 0;
+      get("next").disabled = end === total;
+      get("prev").hidden = get("next").hidden = total <= pageSize;
+      syncButtons();
+    }
+    function entryPending() { return editing >= 0 || !!(address.value || comment.value); }
+    self.exclusionEntryPending = entryPending;
+    function syncButtons() {
+      var partial = entryPending();
+      get("cancel").hidden = !partial;
+      get("cancel").disabled = busy;
+      get("add").disabled = busy || !writable || !address.value.trim();
+      upload.disabled = busy || !writable || partial;
+      var changes = !get("dirty").hidden || self.exclusionRetry;
+      save.toggleAttribute("data-changes", !!changes);
+      save.disabled = upload.disabled || !changes;
+      reload.textContent = get("dirty").hidden ? "Обновить список" : "Отменить правки";
+      mode.disabled = busy || field.disabled || partial;
+      rows.querySelectorAll("button").forEach(function (button) { button.disabled = busy || partial; });
+    }
+    function controls(wait) {
+      busy = wait;
+      writable = !!(self.exclusionText != null && self.m && self.m.snap.controls_enabled);
+      field.disabled = download.disabled = busy || self.exclusionText == null;
+      field.readOnly = !writable;
+      address.disabled = comment.disabled = busy || !writable;
+      reload.disabled = busy;
+      if (!busy) {
+        indexDraft();
+        if (!raw) { renderRows(); return; }
+      }
+      syncButtons();
     }
     this.exclusionControls = controls;
-    add.onclick = function () { file.click(); };
+    this.syncExclusionButtons = syncButtons;
+    function resetEntry() {
+      editing = -1;
+      form.reset();
+      get("add").querySelector("span").textContent = "Добавить в список";
+      get("add").querySelector("svg").removeAttribute("hidden");
+      address.removeAttribute("aria-invalid");
+      error.textContent = "";
+      syncButtons();
+    }
+    function reveal(line) {
+      search.value = "";
+      page = Math.floor(entries.findIndex(function (item) { return item.line === line; }) / pageSize);
+      renderRows();
+    }
+    function showEditor(textMode) {
+      raw = textMode;
+      get("editor").hidden = raw;
+      get("raw").hidden = !raw;
+      mode.textContent = raw ? "К списку" : writable ? "Править текстом" : "Текстовый вид";
+      if (!raw) { search.value = ""; indexDraft(); renderRows(); }
+    }
+    mode.onclick = function () {
+      showEditor(!raw);
+      (raw ? field : search).focus();
+    };
+    field.oninput = function () { indexDraft(); syncButtons(); message.textContent = ""; };
+    search.oninput = function () { page = 0; renderRows(); };
+    get("prev").onclick = function () { page--; renderRows(); };
+    get("next").onclick = function () { page++; renderRows(); };
+    form.oninput = function () {
+      address.removeAttribute("aria-invalid");
+      error.textContent = "";
+      syncButtons();
+    };
+    get("cancel").onclick = function () { resetEntry(); address.focus(); };
+    form.onkeydown = function (event) {
+      if (event.key === "Escape" && !busy && entryPending()) { event.preventDefault(); resetEntry(); address.focus(); }
+    };
+    rows.onclick = function (event) {
+      var button = event.target.closest("button[data-line]");
+      if (!button || button.disabled) return;
+      var i = Number(button.dataset.line), lines = field.value.split("\n");
+      if (button.dataset.action === "edit") {
+        var item = entries.find(function (entry) { return entry.line === i; });
+        editing = i;
+        address.value = item.name;
+        comment.value = item.note;
+        get("add").querySelector("span").textContent = "Готово";
+        get("add").querySelector("svg").setAttribute("hidden", "");
+        syncButtons();
+        address.focus();
+        return;
+      }
+      lines.splice(i, 1);
+      field.value = lines.join("\n");
+      indexDraft();
+      renderRows();
+      message.textContent = self.unsavedExclusions() ? "Правило удалено из черновика. Сохраните изменения." : "";
+      (rows.querySelector("button") || search).focus({ preventScroll: true });
+    };
+    async function preview(list) {
+      var reply = await self.win.fetch("/api/exclusions", {
+        method: "POST", cache: "no-store", headers: postHeaders(true),
+        body: JSON.stringify({ preview: true, list: list, previous: self.exclusionText })
+      });
+      var body = await reply.json();
+      if (!reply.ok || !body.valid) throw new Error(body.message || "Не удалось проверить список.");
+    }
+    form.onsubmit = async function (event) {
+      event.preventDefault();
+      if (get("add").disabled || self.pending) return;
+      var name = address.value.trim(), note = comment.value.trim();
+      self.exclusionLoading = true;
+      controls(true);
+      var duplicate, i = editing;
+      try {
+        if (/[#\s]/.test(name)) throw new Error("Введите один адрес. Комментарий укажите отдельно.");
+        name = exclusionNames(name);
+        var key = exclusionKey(name);
+        duplicate = entries.find(function (item) {
+          return item.line !== editing && exclusionKey(item.name) === key;
+        });
+        if (duplicate) throw new Error("Уже в списке. Нажмите «Отмена», чтобы изменить эту запись.");
+        var lines = field.value.split("\n");
+        if (i < 0) i = lines.length - (lines[lines.length - 1] ? 0 : 1);
+        lines[i] = name + (note ? " # " + note : "");
+        if (editing < 0) lines.push("");
+        var draft = exclusionNames(lines.join("\n"));
+        await preview(draft);
+        field.value = draft;
+        resetEntry();
+        message.textContent = self.unsavedExclusions() ? "Изменения в черновике. Нажмите «Сохранить», чтобы применить их." : "";
+      } catch (e) {
+        address.setAttribute("aria-invalid", "true");
+        error.textContent = e.message;
+      } finally {
+        self.exclusionLoading = false;
+        controls(false);
+        if (duplicate || !error.textContent) reveal(duplicate ? duplicate.line : i);
+        address.focus({ preventScroll: true });
+      }
+    };
+    upload.onclick = function () { file.click(); };
     file.onchange = async function () {
       var files = Array.from(file.files);
       file.value = "";
-      if (!files.length || add.disabled || self.pending || self.exclusionLoading) return;
+      if (!files.length || upload.disabled || self.pending || self.exclusionLoading) return;
       self.exclusionLoading = true;
       controls(true);
       message.textContent = "Проверяем файлы…";
@@ -4770,12 +4968,9 @@
           message.textContent = "В файлах нет новых записей.";
           return;
         }
-        var reply = await self.win.fetch("/api/exclusions", {
-          method: "POST", cache: "no-store", headers: postHeaders(true),
-          body: JSON.stringify({ preview: true, list: merged.list, previous: self.exclusionText })
-        });
-        var body = await reply.json();
-        if (!reply.ok || !body.valid) throw new Error(body.message || "Не удалось проверить список.");
+        await preview(merged.list);
+        search.value = "";
+        page = Math.floor(entries.length / pageSize);
         field.value = merged.list;
         message.textContent = "Добавлено записей — " + merged.added + ", пропущено повторов — " + merged.repeated + ". Проверьте список и нажмите «Сохранить».";
       } catch (error) {
@@ -4793,7 +4988,7 @@
       self.win.setTimeout(function () { URL.revokeObjectURL(link.href); }, 1000);
     };
     function load() {
-      if (self.exclusionLoading || self.pending) return;
+      if (self.exclusionLoading || self.pending || !self.m) return;
       self.exclusionLoading = true;
       controls(true);
       message.textContent = "Загружаем список…";
@@ -4802,19 +4997,22 @@
           if (!reply.ok || typeof body.list !== "string") throw new Error(body.message || "Не удалось получить список");
           self.exclusionText = body.list;
           field.value = body.list;
-          controls(false);
-          message.textContent = save.disabled ? "Доступен только просмотр." : "";
+          search.value = "";
+          page = 0;
+          resetEntry();
+          message.textContent = !self.m || !self.m.snap.controls_enabled ? "Доступен только просмотр." : "";
         });
       }).catch(function (error) {
         message.textContent = error.message || "Не удалось получить список.";
       }).finally(function () { self.exclusionLoading = false; controls(false); });
     }
+    this.loadExclusions = load;
     card.addEventListener("toggle", function () {
       if (card.open && self.exclusionText == null) load();
     });
     this.$("exclusion-reload").onclick = function () {
       if (self.unsavedExclusions()) {
-        self.ask({ title: "Перечитать список?", text: "Несохранённые правки будут потеряны.", yes: "Перечитать" }, load);
+        self.ask({ title: "Загрузить сохранённый список?", text: "Правки в черновике будут потеряны.", yes: "Загрузить" }, load);
       } else load();
     };
     save.onclick = function () {
@@ -4828,7 +5026,8 @@
   };
 
   App.prototype.unsavedExclusions = function () {
-    return this.exclusionText != null && this.$("exclusion-text").value !== this.exclusionText.replace(/\r\n?/g, "\n");
+    return this.exclusionText != null && (this.exclusionEntryPending() ||
+      this.$("exclusion-text").value !== this.exclusionText.replace(/\r\n?/g, "\n"));
   };
 
   App.prototype.saveExclusions = async function (edit) {
@@ -4843,6 +5042,7 @@
       var body = await reply.json();
       if (!reply.ok) throw new Error(body.message || "Не удалось сохранить исключения.");
       field.value = this.exclusionText = body.list;
+      this.exclusionRetry = false;
       this.lastControl = "running";
       this.lastAction = "Исключения";
       this.catalogRevision = null;
@@ -4873,8 +5073,8 @@
       if (self.unsavedExclusions()) {
         var card = self.$("user-exclusions");
         card.open = true;
-        self.$("exclusion-message").textContent = "Сначала сохраните правки в списке или перечитайте его.";
-        self.$("exclusion-text").focus();
+        self.$("exclusion-message").textContent = "Сначала завершите редактирование и сохраните список или загрузите его заново.";
+        self.$(self.$("exclusion-raw").hidden ? "exclusion-address" : "exclusion-text").focus();
         return;
       }
       self.ask({ title: "Не трогать " + (host || ip) + "?",
@@ -7032,10 +7232,10 @@
       externalNote.toggleAttribute("data-keyless", external.checked && data.without_key === true);
       note.textContent = toggle.checked ?
         (data.without_key ? "Вход без ключа · " : "Вход по ключу · ") + data.networks.split("\n").join(", ") :
-        external.checked ? "Сначала выключите доступ из любых сетей." : "Доступ по списку выключен";
+        external.checked ? "Чтобы указать список IP, выключите доступ из любых сетей." : "Выключено";
       externalNote.textContent = external.checked ?
-        (data.without_key ? "Вход без ключа из любых сетей" : "Вход по ключу без ограничений по IP") :
-        toggle.checked ? "Сначала выключите доступ по списку." : "Выключено";
+        (data.without_key ? "Включено без ключа. Любой, кто откроет панель, сможет менять настройки." : "Включено. Для входа нужен ключ R2O.") :
+        toggle.checked ? "Чтобы разрешить любой IP, выключите доступ по списку." : "Выключено";
     }
     function bindAccess(prefix, button, popup, field, message) {
       var any = button === external;
@@ -7045,8 +7245,8 @@
       var regularNote = keyNote.textContent, regularAction = submit.textContent;
       function updateKeyChoice() {
         keyNote.textContent = !withoutKey.checked ? regularNote : any ?
-          "Каждый, кто откроет панель, сможет управлять роутером без авторизации R2O." :
-          "Любое устройство из списка сможет управлять роутером без авторизации R2O.";
+          "Любой, кто откроет панель, сможет менять настройки и запускать обновления без ключа." :
+          "Все устройства из указанных сетей смогут менять настройки без ключа.";
         submit.textContent = withoutKey.checked ? "Включить без ключа" : regularAction;
       }
       withoutKey.onchange = updateKeyChoice;
@@ -7071,7 +7271,7 @@
         result.hidden = true;
         error.textContent = "";
         dialog.setAttribute("aria-describedby", "access-warning");
-        get("access-heading").textContent = "Разрешить удалённое управление?";
+        get("access-heading").textContent = "Разрешить доступ через VPN?";
         validate();
         popup.showModal();
       };
