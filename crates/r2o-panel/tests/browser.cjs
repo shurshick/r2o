@@ -1110,9 +1110,20 @@ esac
     const fetchStatus = window.fetch;
     window.restoreStatusFetch = () => { window.fetch = fetchStatus; };
     window.fetch = (url, options) => String(url).startsWith("/api/status")
-      ? Promise.reject(new Error("Связь с панелью прервана"))
+      ? (window.denyStatus ? Promise.resolve(new Response("", {status: window.denyStatus})) :
+        Promise.reject(new Error("Связь с панелью прервана")))
       : fetchStatus.call(window, url, options);
   })()`);
+  for (const [status, label] of [[401, "Войти снова"], [403, "Проверить доступ"]]) {
+    await evaluate(`window.denyStatus = ${status}; document.dispatchEvent(new Event('visibilitychange'))`);
+    await waitFor(() => evaluate(`(() => {
+      const link = document.querySelector('#notice a');
+      return link?.textContent === ${JSON.stringify(label)} && link.pathname === '/' && link.target === '_blank'
+        && document.body.dataset.stale === 'true';
+    })()`), "панель поясняет отказ " + status);
+  }
+  await evaluate("delete window.denyStatus; document.dispatchEvent(new Event('visibilitychange'))");
+  await waitFor(() => evaluate("!document.querySelector('#notice a')"), "ошибка сети отличается от отказа в доступе");
   await waitFor(() => evaluate(`(() => {
     const status = document.querySelector('#engine-state');
     return status.textContent.trim() === 'Статус движка неизвестен'

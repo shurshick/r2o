@@ -1,7 +1,7 @@
 use super::r2o_write_config_atomically;
 use super::{
-    Config, Request, Response, json_response, local_proxy_connection,
-    read_regular_file_with_metadata, route_request, same_origin, static_asset, text_response, warp,
+    Config, Request, Response, json_response, local_proxy_connection, read_open_file,
+    route_request, same_origin, static_asset, text_response, warp,
 };
 #[cfg(feature = "keendns")]
 use pbkdf2::pbkdf2_hmac_array;
@@ -73,7 +73,7 @@ impl Access {
     }
 
     fn load(config: &Config) -> io::Result<Option<Self>> {
-        let Some(value) = record(&Self::path(config))? else {
+        let Some(value) = read_record(&Self::path(config), false)? else {
             return Ok(None);
         };
         let invalid = || io::Error::other("некорректные настройки KeenDNS");
@@ -95,24 +95,99 @@ impl Access {
         }))
     }
 }
-fn record(path: &std::path::Path) -> io::Result<Option<Value>> {
-    let (bytes, metadata) = match read_regular_file_with_metadata(path, 8192) {
+#[cfg(unix)]
+fn trusted_state(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no arguments or preconditions.
+    let uid = unsafe { libc::geteuid() };
+    path.parent()
+        .and_then(|dir| dir.symlink_metadata().ok())
+        .is_some_and(|dir| dir.is_dir() && dir.uid() == uid && dir.mode() & 0o022 == 0)
+}
+
+fn panel_record(config: &Config) -> io::Result<Option<Value>> {
+    read_record(&access_path(config), true)
+}
+
+fn read_record(path: &std::path::Path, panel: bool) -> io::Result<Option<Value>> {
+    let (bytes, metadata, file) = match read_open_file(path, 8192) {
         Ok(data) => data,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
     #[cfg(unix)]
-    {
+    let tighten = {
         use std::os::unix::fs::MetadataExt;
         // SAFETY: geteuid has no arguments or preconditions.
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
-            return Err(io::Error::other("небезопасные права файла доступа"));
+        let uid = unsafe { libc::geteuid() };
+        if metadata.uid() != uid || metadata.nlink() != 1 {
+            return Err(io::Error::other(
+                "проверьте владельца и ссылки на файл доступа",
+            ));
+        }
+        let mode = metadata.mode() & 0o7777;
+        let extra = mode & 0o077 != 0;
+        // Transfers often add read bits. Never trust contents another user
+        // could have written, or change permissions through a link.
+        if extra && !(panel && matches!(mode, 0o640 | 0o644) && trusted_state(path)) {
+            return Err(io::Error::other(
+                "небезопасные права файла доступа или каталога state",
+            ));
+        }
+        extra
+    };
+    #[cfg(not(unix))]
+    let _ = (metadata, file);
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let mut value: Value = serde_json::from_slice(bytes)
+        .map_err(|_| io::Error::other("ошибка JSON в файле доступа"))?;
+    if panel && !value.is_null() {
+        normalize_access(&mut value)?;
+    }
+    #[cfg(unix)]
+    if tighten {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if value["networks"]
+            .as_str()
+            .is_some_and(|nets| allowed(nets).is_none())
+        {
+            return Err(io::Error::other("неверный список IP и подсетей VPN"));
+        }
+        // fchmod the validated descriptor, never a replacement at this path.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        if file.metadata()?.mode() & 0o777 != 0o600 {
+            return Err(io::Error::other("не удалось установить права 600"));
         }
     }
-    #[cfg(not(unix))]
-    let _ = metadata;
-    let value: Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     Ok((!value.is_null()).then_some(value))
+}
+
+// Accept only unambiguous fields from the panel's own status format. In
+// particular, a redacted keyed response can never grant anonymous access.
+fn normalize_access(value: &mut Value) -> io::Result<()> {
+    let invalid = || io::Error::other("проверьте режим, сети и ключ в panel-access.json");
+    let fields = value.as_object_mut().ok_or_else(invalid)?;
+    if fields.remove("enabled").is_some_and(|v| v != true)
+        || fields.remove("keenetic").is_some_and(|v| !v.is_boolean())
+    {
+        return Err(invalid());
+    }
+    if fields.get("any_network") == Some(&Value::Bool(true)) {
+        if fields.remove("networks").is_some_and(|v| !v.is_null()) {
+            return Err(invalid());
+        }
+    } else if fields.remove("any_network").is_some_and(|v| v != false)
+        || !fields.get("networks").is_some_and(Value::is_string)
+    {
+        return Err(invalid());
+    }
+    if fields.get("without_key") == Some(&Value::Bool(false)) {
+        fields.remove("without_key");
+    }
+    if fields.len() != 2 || !(value["without_key"] == true || key_from_record(value).is_some()) {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 fn read_byte_array<const N: usize>(value: &Value) -> Option<[u8; N]> {
@@ -243,16 +318,11 @@ fn restrict(
     .any(|name| request.header(name).is_some());
     let setup = matches!(request.path, SETTINGS | KEY_SETTINGS | RCI_TOKEN);
     let public_host = dns_host.is_some() && !warp::panel_host(config, request, stream);
-    let access = match record(&access_path(config)) {
+    let access = match panel_record(config) {
         Ok(value) => value,
         Err(_) => return Some(denied()),
     };
-    let any = match access.as_ref() {
-        None => false,
-        Some(v) if v.get("any_network").is_none() && v["networks"].is_string() => false,
-        Some(v) if v["any_network"] == true && v.get("networks").is_none() => true,
-        Some(_) => return Some(denied()),
-    };
+    let any = access.as_ref().is_some_and(|v| v["any_network"] == true);
     // A local KeenDNS upstream may receive only the router's own Host.
     // Browser metadata can require stronger checks, never prove LAN access.
     let proxied = proxy_header
@@ -320,15 +390,19 @@ fn restrict(
         };
         let (ip, local) = (client.ip().to_canonical(), local.ip().to_canonical());
         peer = Some(ip);
-        if (!any || setup) && !local_proxy && !same_lan(config, ip, local, access.as_ref()) {
-            if setup || !warp::panel_host(config, request, Some(stream)) || !private_ip(local) {
+        if (!any || setup) && !local_proxy {
+            // An SSTP address can share the LAN prefix. A newly installed
+            // allowlist must also take precedence over a cached LAN decision.
+            if let Some(value) = vpn_access(access.as_ref(), ip) {
+                if setup || !warp::panel_host(config, request, Some(stream)) || !private_ip(local) {
+                    return Some(denied());
+                }
+                request.remote = true;
+                return check_access(config, request, value, peer);
+            }
+            if !same_lan(config, ip, local) {
                 return Some(denied());
             }
-            let Some(value) = vpn_access(access.as_ref(), ip) else {
-                return Some(denied());
-            };
-            request.remote = true;
-            return check_access(config, request, value, peer);
         }
     }
     // A proxy can be a LAN peer even with no forwarding headers. Apply
@@ -423,6 +497,9 @@ fn require_login(
             "panel.css",
             "text/css; charset=utf-8",
         )),
+        ("GET", "/api/update") => {
+            error(401, "Войдите в панель").header("X-R2O-Panel", "login-required")
+        }
         _ => error(401, "Войдите в панель"),
     })
 }
@@ -497,7 +574,7 @@ fn lan_mask(_: IpAddr, _: IpAddr) -> Option<u128> {
     None
 }
 
-fn same_lan(config: &Config, ip: IpAddr, local: IpAddr, access: Option<&Value>) -> bool {
+fn same_lan(config: &Config, ip: IpAddr, local: IpAddr) -> bool {
     if !private_ip(local) || !private_ip(ip) || local.is_ipv4() != ip.is_ipv4() {
         return false;
     }
@@ -510,9 +587,7 @@ fn same_lan(config: &Config, ip: IpAddr, local: IpAddr, access: Option<&Value>) 
         return true;
     }
     // A VPN client never gains local management rights, even without a key.
-    if lan_mask(local, ip).is_some_and(|mask| (bits(local) ^ bits(ip)) & mask == 0)
-        && vpn_access(access, ip).is_none()
-    {
+    if lan_mask(local, ip).is_some_and(|mask| (bits(local) ^ bits(ip)) & mask == 0) {
         sessions.lan = Some((local, ip, now + Duration::from_secs(5)));
         return true;
     }
@@ -658,19 +733,16 @@ fn settings(
                 Err(_) => denied(),
             };
         }
-        return match record(&access_path(config)) {
-            Ok(data) => private(json_response(
-                200,
-                &json!({
-                    "enabled": data.is_some(),
-                    "any_network": data.as_ref().is_some_and(|v|v["any_network"] == true),
-                    "without_key": data.as_ref().is_some_and(|v|v["without_key"] == true),
-                    "networks": data.as_ref().and_then(|v|v["networks"].as_str()),
-                    "keenetic": config.keenetic,
-                }),
-            )),
-            Err(_) => error(500, "Не удалось прочитать параметры доступа"),
-        };
+        return private(json_response(
+            200,
+            &json!({
+                "enabled": expected.is_some(),
+                "any_network": expected.is_some_and(|v|v["any_network"] == true),
+                "without_key": expected.is_some_and(|v|v["without_key"] == true),
+                "networks": expected.and_then(|v|v["networks"].as_str()),
+                "keenetic": config.keenetic,
+            }),
+        ));
     }
     if request.method != "POST" || !same_origin(request) {
         return denied();
@@ -724,7 +796,7 @@ fn settings(
         None if input.len() == 2 => false,
         _ => return denied(),
     };
-    let Ok(current) = record(&access_path(config)) else {
+    let Ok(current) = panel_record(config) else {
         return denied();
     };
     if change_login {
@@ -741,7 +813,7 @@ fn settings(
     } else if current.is_some() {
         return error(409, "Сначала выключите действующий режим доступа");
     }
-    let mut stored = if any {
+    let stored = if any {
         json!({"any_network":true})
     } else {
         let Some(networks) = input
@@ -763,28 +835,80 @@ fn settings(
         "enabled": true, "any_network": any, "networks": stored["networks"],
         "without_key": without_key,
     });
-    if without_key {
-        stored["without_key"] = Value::Bool(true);
-    } else {
-        let Ok(bytes) = random::<24>() else {
-            return error(500, "Не удалось создать ключ");
-        };
-        let key = hex::encode(bytes);
-        stored["digest"] = Value::String(hex::encode(Sha256::digest(key.as_bytes())));
-        reply["key"] = Value::String(key);
+    match save_access(config, stored, without_key) {
+        Ok(Some(key)) => reply["key"] = Value::String(key),
+        Ok(None) => {}
+        Err(_) => return error(500, "Не удалось сохранить доступ"),
     }
-    if r2o_write_config_atomically(
+    *sessions = Sessions::default();
+    private(json_response(200, &reply))
+}
+
+fn save_access(
+    config: &Config,
+    mut stored: Value,
+    without_key: bool,
+) -> io::Result<Option<String>> {
+    let key = if without_key {
+        stored["without_key"] = Value::Bool(true);
+        None
+    } else {
+        let key = hex::encode(random::<24>()?);
+        stored["digest"] = Value::String(hex::encode(Sha256::digest(key.as_bytes())));
+        Some(key)
+    };
+    r2o_write_config_atomically(
         &access_path(config),
         stored.to_string().as_bytes(),
         None,
         "access",
-    )
-    .is_err()
-    {
-        return error(500, "Не удалось сохранить доступ");
+    )?;
+    Ok(key)
+}
+
+pub(crate) fn access_status(config: &Config) -> io::Result<()> {
+    println!("{}", access_path(config).display());
+    let Some(value) = panel_record(config)? else {
+        println!("Режимы доступа по IP и из любых сетей выключены");
+        return Ok(());
+    };
+    if let Some(networks) = value["networks"].as_str() {
+        if allowed(networks).is_none() {
+            return Err(io::Error::other("неверный список IP и подсетей VPN"));
+        }
+        println!("Вход по списку IP и подсетей VPN");
+    } else {
+        println!("Вход из любых сетей");
     }
-    *sessions = Sessions::default();
-    private(json_response(200, &reply))
+    println!(
+        "{}",
+        if value["without_key"] == true {
+            "Ключ отключён"
+        } else {
+            "Требуется ключ R2O"
+        }
+    );
+    Ok(())
+}
+
+// Local CLI only. Never use an unsafe file as the source for recovery.
+pub(crate) fn recover_access(config: &Config) -> io::Result<String> {
+    let path = access_path(config);
+    #[cfg(unix)]
+    if !trusted_state(&path) {
+        return Err(io::Error::other(
+            "проверьте владельца и права каталога state",
+        ));
+    }
+    match path.symlink_metadata() {
+        Ok(meta) if !meta.is_file() => {
+            return Err(io::Error::other("ожидается обычный файл доступа"));
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    save_access(config, json!({"any_network":true}), false)?
+        .ok_or_else(|| io::Error::other("не удалось создать ключ"))
 }
 
 pub(super) fn json_input(request: &Request<'_>) -> Option<Map<String, Value>> {
@@ -976,7 +1100,7 @@ fn vpn_key_and_cookie_are_scoped_to_the_allowed_peer() {
     std::fs::create_dir_all(config.manager_root.join("state")).unwrap();
     let peer = "10.2.0.1".parse().unwrap();
     let other = "10.2.0.2".parse().unwrap();
-    let saved = || record(&access_path(&config)).unwrap();
+    let saved = || panel_record(&config).unwrap();
     assert!(vpn_access(saved().as_ref(), peer).is_none());
     let set=Request::parse(b"POST /api/panel/access HTTP/1.1\r\nHost: router\r\nOrigin: http://router\r\nContent-Type: application/json\r\n\r\n{\"networks\":\"10.2.0.0/24\\nfd42::1\",\"accept_risk\":true}").unwrap();
     assert_eq!(settings(&config, &set, Some(peer), None).status, 400);

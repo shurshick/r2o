@@ -1265,8 +1265,13 @@
     var ctrl = typeof AbortController === "function" ? new AbortController() : null;
     var timer = this.win.setTimeout(function () { if (ctrl) ctrl.abort(); }, 5000);
     var url = "/api/status" + (this.catalogRevision ? "?catalog_revision=" + encodeURIComponent(this.catalogRevision) : "");
+    var denied = 0;
     this.win.fetch(url, { cache: "no-store", signal: ctrl ? ctrl.signal : undefined })
-      .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+      .then(function (r) {
+        if (r.status === 401 || r.status === 403) denied = r.status;
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
       .then(function (data) {
         if (data.catalog_unchanged === true) {
           if (!self.status || !self.status.knowledge || !data.knowledge ||
@@ -1280,11 +1285,13 @@
         self.status = data;
         self.received = Date.now();
         self.lastOk = self.received;
+        self.accessDenied = 0;
         self.failed = false;
         self.render();
       })
       .catch(function () {
         self.catalogRevision = null;
+        self.accessDenied = denied;
         self.failed = true;
         self.renderEngineStatus(self.m);
         if (self.m) self.renderNow(self.m);
@@ -3028,8 +3035,18 @@
     var parts = null, tone = null;
     var now = Date.now();
     var stale = this.lastOk && now - this.lastOk > STALE_MS;
-    doc.body.setAttribute("data-stale", String(!!(this.failed && (stale || !this.lastOk))));
-    if (this.failed && !this.lastOk) {
+    doc.body.setAttribute("data-stale", String(!!(this.failed && (this.accessDenied || stale || !this.lastOk))));
+    if (this.failed && this.accessDenied) {
+      // Keep the original tab and its drafts. A new login restores polling on return.
+      var login = this.accessDenied === 401;
+      var link = el(doc, "a", "btn", login ? "Войти снова" : "Проверить доступ");
+      link.href = "/";
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      tone = "bad";
+      parts = [el(doc, "b", "", login ? "Для мониторинга нужно снова войти в панель." :
+        "Доступ из этой сети закрыт. Проверьте настройки удалённого доступа."), link];
+    } else if (this.failed && !this.lastOk) {
       tone = "bad"; parts = [el(doc, "b", "", "Панель не получает состояние."), " Повторяем запрос каждые две секунды."];
     } else if (this.failed && stale) {
       tone = "bad";

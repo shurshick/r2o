@@ -2277,6 +2277,84 @@ fn remote_any_network_requires_explicit_consent_key_and_matching_origin() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn remote_copied_access_is_repaired_only_for_trusted_files() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    let temp = TempDir::new();
+    let dir = temp.file("state");
+    fs::create_dir(&dir).unwrap();
+    let chmod = |path: &std::path::Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+    };
+    chmod(&dir, 0o700);
+    let mut config = Config::default();
+    config.manager_root = temp.0.clone();
+    config.keenetic = true;
+    config.panel_listen = "192.168.1.1:8090".into();
+    let file = dir.join("panel-access.json");
+    let status = |header: &str| {
+        let req = format!("GET /api/status HTTP/1.1\r\nHost: 192.168.1.1:8090\r\n{header}\r\n");
+        handle_request(&config, req.as_bytes()).status
+    };
+    let proxy = "X-Real-IP: 192.0.2.7\r\n";
+    let keyless = r#"{"any_network":true,"without_key":true}"#;
+    let put = |body: &str, mode| {
+        fs::write(&file, body).unwrap();
+        chmod(&file, mode);
+    };
+    let mode = || fs::metadata(&file).unwrap().mode() & 0o777;
+    for permissions in [0o640, 0o644] {
+        let copy = format!("\u{feff}{keyless}\r\n");
+        put(&copy, permissions);
+        assert_eq!(status(proxy), 200);
+        assert_eq!(mode(), 0o600);
+        assert_eq!(status(""), 200);
+        assert_eq!(fs::read_to_string(&file).unwrap(), copy);
+    }
+    put(
+        r#"{"enabled":true,"keenetic":true,"any_network":true,"networks":null,"without_key":true}"#,
+        0o600,
+    );
+    assert_eq!(status(proxy), 200);
+    let keyed =
+        json!({"enabled":true,"any_network":true,"without_key":false,"digest":"12".repeat(32)});
+    put(&keyed.to_string(), 0o644);
+    assert_eq!(status(proxy), 401);
+    assert_eq!(mode(), 0o600);
+    for invalid in [
+        "{",
+        r#"{"any_network":true,"without_key":false}"#,
+        r#"{"enabled":false,"any_network":true,"without_key":true}"#,
+        r#"{"networks":"0.0.0.0/0","without_key":true}"#,
+        r#"{"any_network":true,"networks":"10.8.0.2","without_key":true}"#,
+        r#"{"any_network":true,"without_key":true,"digest":""}"#,
+        r#"{"any_network":true,"without_key":true,"unexpected":true}"#,
+    ] {
+        put(invalid, 0o644);
+        assert_eq!(status(proxy), 403);
+        assert_eq!(status(""), 403);
+        assert_eq!(mode(), 0o644);
+    }
+    for permissions in [0o666, 0o664, 0o777] {
+        put(keyless, permissions);
+        assert_eq!(status(proxy), 403);
+        assert_eq!(status(""), 403);
+        assert_eq!(mode(), permissions);
+    }
+    put(keyless, 0o644);
+    chmod(&dir, 0o777);
+    assert_eq!(status(proxy), 403);
+    chmod(&dir, 0o700);
+    let link = dir.join("other");
+    fs::hard_link(&file, &link).unwrap();
+    assert_eq!(status(proxy), 403);
+    fs::remove_file(&file).unwrap();
+    symlink(&link, &file).unwrap();
+    assert_eq!(status(proxy), 403);
+    assert_eq!(mode(), 0o644);
+}
+
 #[test]
 fn remote_change_login_keeps_proxy_access_until_explicit_disable() {
     let dir = TempDir::new();

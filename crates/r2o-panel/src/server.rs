@@ -40,6 +40,7 @@ mod policies;
 mod process_memory;
 #[path = "remote_access.rs"]
 mod remote_access;
+pub(crate) use remote_access::{access_status, recover_access};
 #[path = "telegram_proxy.rs"]
 mod telegram_proxy;
 #[path = "warp.rs"]
@@ -3277,12 +3278,16 @@ fn read_regular_file_with_metadata(
     path: &Path,
     limit: usize,
 ) -> std::io::Result<(Vec<u8>, fs::Metadata)> {
+    read_open_file(path, limit).map(|(bytes, metadata, _)| (bytes, metadata))
+}
+
+fn read_open_file(path: &Path, limit: usize) -> std::io::Result<(Vec<u8>, fs::Metadata, File)> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     }
     let file = options.open(path)?;
     let metadata = file.metadata()?;
@@ -3293,14 +3298,14 @@ fn read_regular_file_with_metadata(
         ));
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+    (&file).take((limit + 1) as u64).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "file too large",
         ));
     }
-    Ok((bytes, metadata))
+    Ok((bytes, metadata, file))
 }
 
 fn catalog_revision(raw: &[u8]) -> Option<String> {

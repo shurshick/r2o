@@ -75,6 +75,37 @@ fn stop(child: &mut Child) {
     panic!("r2o-panel did not exit after SIGTERM");
 }
 
+#[cfg(unix)]
+#[test]
+fn access_check_hides_credentials_and_recovery_requires_a_terminal() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempDir::new();
+    fs::create_dir(root.file("state")).unwrap();
+    let file = root.file("state/panel-access.json");
+    let digest = "ab".repeat(32);
+    let contents = serde_json::json!({"any_network":true,"digest":digest}).to_string();
+    fs::write(&file, &contents).unwrap();
+    let run = |cmd: &str| {
+        Command::new(env!("CARGO_BIN_EXE_r2o-panel"))
+            .args([cmd, "--manager-root"])
+            .arg(&root.0)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let result = run("access-check");
+    assert!(result.status.success());
+    let text = String::from_utf8_lossy(&result.stdout);
+    assert!(text.contains("Требуется ключ") && !text.contains(&digest));
+    assert!(!run("access-recover").status.success());
+    assert_eq!(fs::read_to_string(&file).unwrap(), contents);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o777)).unwrap();
+    let result = run("access-check");
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("права"));
+}
+
 #[test]
 fn cli_starts_http_panel_writes_health_and_stops_cleanly() {
     let temp = TempDir::new();

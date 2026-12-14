@@ -69,6 +69,36 @@ fn run() -> Result<(), Box<dyn Error>> {
         println!("r2o-panel self-check=ok release={RELEASE} wire={PROTOCOL_VERSION}");
         return Ok(());
     }
+    if args
+        .first()
+        .is_some_and(|cmd| cmd == "access-check" || cmd == "access-recover")
+    {
+        use std::io::{self, IsTerminal};
+        let mut config = build_config();
+        match &args[1..] {
+            [] => {}
+            [option, root] if option == "--manager-root" => config.manager_root = root.into(),
+            _ => return Err("ожидается только --manager-root DIR".into()),
+        }
+        if args[0] == "access-check" {
+            return Ok(r2o_panel::server::access_status(&config)?);
+        }
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() || !io::stderr().is_terminal()
+        {
+            return Err("восстановление требует интерактивного терминала".into());
+        }
+        eprintln!(
+            "Вход из любых сетей по новому ключу заменит прежний режим и список VPN. Проверьте защиту прокси и порт WAN. Для подтверждения введите ПОДТВЕРЖДАЮ"
+        );
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        if answer.trim() != "ПОДТВЕРЖДАЮ" {
+            return Err("восстановление отменено".into());
+        }
+        let key = r2o_panel::server::recover_access(&config)?;
+        println!("Новый ключ R2O — {key}");
+        return Ok(());
+    }
     if args.first().is_none_or(|arg| arg != "serve") {
         usage();
         return Err("используйте `r2o-panel serve`".into());
@@ -206,7 +236,7 @@ fn redirect_logs(path: &std::path::Path) -> std::io::Result<()> {
 
 fn usage() {
     println!(
-        "r2o-panel --version | --release-id | --self-check | serve [--config FILE] [--live FILE] [--live-extra FILE] [--assets DIR] [--listen HOST:PORT] [--state-dir DIR] [--mode MODE] [--queue N] [--service FILE] [--manager FILE] [--manager-root DIR] [--engine-pid FILE] [--engine-pid-fallback FILE] [--controller-pid FILE] [--controller-pid-fallback FILE] [--telegram-stats PATH] [--log FILE]"
+        "r2o-panel --version | --release-id | --self-check | access-check [--manager-root DIR] | access-recover [--manager-root DIR] | serve [--config FILE] [--live FILE] [--live-extra FILE] [--assets DIR] [--listen HOST:PORT] [--state-dir DIR] [--mode MODE] [--queue N] [--service FILE] [--manager FILE] [--manager-root DIR] [--engine-pid FILE] [--engine-pid-fallback FILE] [--controller-pid FILE] [--controller-pid-fallback FILE] [--telegram-stats PATH] [--log FILE]"
     );
 }
 
