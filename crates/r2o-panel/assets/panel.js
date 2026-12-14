@@ -711,7 +711,7 @@
   /* Поворот экрана восстанавливает раскладку без копий ссылок и переключателя темы. */
   App.prototype.initLayout = function () {
     var self = this, win = this.win, mobile = win.matchMedia("(max-width: 760px)");
-    var memory = this.$("overview-memory"), theme = this.$("theme-toggle");
+    var memory = this.$("overview-memory"), cpu = this.$("overview-cpu"), theme = this.$("theme-toggle");
     var more = this.$("nav-more"), tools = this.$("nav-tools"), restore = this.$("nav-restore");
     var prefs = {};
     function saved(key, fallback) {
@@ -738,13 +738,44 @@
       else self.$("rail-version").before(search);
       fold(compact && saved("menuFolded", false));
       memory.open = mobile.matches ? saved("memoryMobile", false) : saved("memory", true);
+      cpu.open = saved(mobile.matches ? "cpuMobile" : "cpu", true);
     }
     layout();
     mobile.addEventListener("change", layout);
-    memory.addEventListener("toggle", function () {
-      var key = mobile.matches ? "memoryMobile" : "memory";
-      if (memory.open !== saved(key, !mobile.matches)) save(key, memory.open);
-      if (self.m) self.renderOverviewMemory(self.m);
+    [memory, cpu].forEach(function (card) {
+      var summary = card.querySelector("summary"), tween = null, opening;
+      function update() {
+        var key = (card === memory ? "memory" : "cpu") + (mobile.matches ? "Mobile" : "");
+        if (card.open !== saved(key, card === cpu || !mobile.matches)) save(key, card.open);
+        if (!self.m) return;
+        if (card === memory) self.renderOverviewMemory(self.m);
+        else if (card.open) self.renderCpuHistory(self.currentCpu);
+      }
+      card.addEventListener("toggle", update);
+      summary.addEventListener("click", function (event) {
+        if (!Motion.on() || event.defaultPrevented) return;
+        event.preventDefault();
+        var start = card.getBoundingClientRect().height;
+        opening = tween ? !opening : !card.open;
+        if (tween) tween.kill();
+        card.style.removeProperty("height");
+        card.removeAttribute("data-folding");
+        card.open = opening;
+        if (opening && card === memory && self.m) self.renderOverviewMemory(self.m);
+        var end = card.getBoundingClientRect().height;
+        card.open = true;
+        card.setAttribute("data-folding", "");
+        // Соседние строки движутся вместе с границей карточки. Размеры читаем только при нажатии.
+        tween = Motion.track(Motion.g.fromTo(card, { height: start }, {
+          height: end, duration: .32, ease: "power2.inOut",
+          onComplete: function () {
+            card.open = opening;
+            card.removeAttribute("data-folding");
+            card.style.removeProperty("height");
+            tween = null;
+          }
+        }));
+      });
     });
     this.$("nav-fold").addEventListener("click", function () {
       tools.hidePopover();
@@ -1669,13 +1700,11 @@
     if (!target || !stack) return;
     var report = m && m.snap.memory, components = list(report && report.components);
     var total = this.failed ? null : num(report && report.total_rss_bytes);
-    if (!this.$("overview-memory").open) {
-      var brief = this.$("memory-brief");
-      var label = total === null ? "—" : memoryBytes(total);
-      if (total !== null && !report.complete) label = "≈ " + label;
-      if (brief.textContent !== label) brief.textContent = label;
-      return;
-    }
+    var brief = this.$("memory-brief");
+    var label = total === null ? "—" : memoryBytes(total);
+    if (total !== null && !report.complete) label = "≈ " + label;
+    if (brief.textContent !== label) brief.textContent = label;
+    if (!this.$("overview-memory").open) return;
     var key = JSON.stringify([this.failed, report]);
     if (this.memoryKey === key) return;
     this.memoryKey = key;
@@ -2354,14 +2383,14 @@
       b.addEventListener("click", function () { self.act("lists-refresh"); });
     }
     var r = this.pending === "lists-refresh"
-      || (s.control_state === "running" && this.lastAction === "Обновление базы IP");
+      || (s.control_state === "running" && this.lastAction === "Обновление базы IP РФ");
     b.disabled = !on || !!this.pending || s.control_state === "running";
     var p = this.$("lists-refresh-spinner");
     if (p) p.hidden = !r;
     var sync = this.$("lists-refresh-sync");
     if (sync) sync.hidden = !r;
     var state = this.$("lists-refresh-state");
-    if (state) state.textContent = r ? "Обновление базы IP…" : "";
+    if (state) state.textContent = r ? "Обновление базы IP РФ…" : "";
     var card = b.closest(".overview-lists");
     if (card) card.setAttribute("aria-busy", r ? "true" : "false");
   };
@@ -2401,6 +2430,15 @@
       return;
     }
     var title = this.$("ask-title"), text = this.$("ask-text");
+    var scope = this.$("exclusion-scope");
+    if (scope) {
+      scope.hidden = !what.scope;
+      if (what.scope) {
+        this.$("exclude-by-name").textContent = what.scope.host;
+        this.$("exclude-by-ip").textContent = what.scope.ip;
+        scope.querySelector("[value=host]").checked = true;
+      }
+    }
     if (title) title.textContent = what.title;
     if (text) text.textContent = what.text;
     var yes = dlg.querySelector('[data-ask="yes"]');
@@ -2415,7 +2453,7 @@
       if (yes) yes.removeEventListener("click", accept);
       if (no) no.removeEventListener("click", close);
       dlg.removeEventListener("close", onClose);
-      if (agreed) done();
+      if (agreed) done(what.scope && scope && scope.querySelector("[value=ip]").checked);
     }
     if (yes) yes.addEventListener("click", accept);
     if (no) no.addEventListener("click", close);
@@ -3387,7 +3425,9 @@
       return num(value) !== null && value >= 0 && value <= 100 ? Math.round(value) : null;
     }
     var used = percent(meas.cpu_usage_pct), busiest = percent(meas.busiest_core_usage_pct);
-    this.renderCpuHistory(used);
+    this.currentCpu = used;
+    var cpu = this.$("overview-cpu");
+    if (!cpu || cpu.open) this.renderCpuHistory(used);
     var reserve = percent(meas.scheduler_cpu_reserve_pct ?? meas.free_pct);
     var queued = num(meas.discovery_queued) ?? (m ? m.queued.length : null);
     var finishing = num(meas.worker_threads_finishing);
@@ -3469,7 +3509,9 @@
         var node = doc.getElementById(reading[0]);
         var valueText = reading[1] === null ? "—" : reading[1] + "%";
         if (node.textContent !== valueText) node.textContent = valueText;
-        if (reading[0] !== "discovery-cpu-value") {
+        if (reading[0] === "discovery-cpu-value") {
+          if (cpu) doc.getElementById("cpu-brief").textContent = valueText;
+        } else {
           node.parentElement.style.setProperty("--load", (reading[1] ?? 0) / 100);
         }
       });
@@ -4650,27 +4692,116 @@
       list(box.plans).some(function (p) { return self.matches(p.id); });
   };
 
+  // В конфигурации и в SNI используем одно и то же ASCII-имя.
+  function exclusionNames(text) {
+    return text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n").map(function (line, i) {
+      var item = line.split("#", 1)[0].trim();
+      if (!/[^\x00-\x7F]/.test(item)) return line;
+      var name = item.replace(/^\*?\./, "");
+      try {
+        if (/[\s\\/:@?%[\]]/.test(name)) throw new Error();
+        var host = new URL("https://" + name).hostname;
+        if (!/[a-z]/i.test(host)) throw new Error();
+        return line.replace(item, host);
+      } catch (_) { throw new Error("Проверьте домен в строке " + (i + 1) + "."); }
+    }).join("\n");
+  }
+
+  function mergeExclusions(current, files) {
+    var seen = new Set(), added = 0, repeated = 0, lines = [];
+    function key(line) {
+      var item = line.split("#", 1)[0].trim().toLowerCase();
+      if (!/[a-z]/.test(item) || /[/:]/.test(item)) return item;
+      return item.replace(/^\*?\./, "").replace(/\.$/, "");
+    }
+    current = exclusionNames(current);
+    current.split("\n").forEach(function (line) { seen.add(key(line)); });
+    files.forEach(function (text) {
+      exclusionNames(text).split("\n").forEach(function (line) {
+        var item = key(line);
+        if (!line.trim()) return;
+        if (item && seen.has(item)) { repeated++; return; }
+        if (item) { seen.add(item); added++; }
+        lines.push(line);
+      });
+    });
+    if (added) current += (current && !current.endsWith("\n") ? "\n" : "") + lines.join("\n") + "\n";
+    return { list: current, added: added, repeated: repeated };
+  }
+
   App.prototype.initExclusions = function () {
     var self = this, card = this.$("user-exclusions"), field = this.$("exclusion-text");
     if (!card) return;
     var message = this.$("exclusion-message"), save = this.$("exclusion-save");
+    var file = this.$("exclusion-file"), add = this.$("exclusion-import"), download = this.$("exclusion-export");
+    function controls(busy) {
+      field.disabled = busy || self.exclusionText == null;
+      download.disabled = field.disabled;
+      save.disabled = add.disabled = field.disabled || !self.m || !self.m.snap.controls_enabled;
+      field.readOnly = save.disabled;
+      self.$("exclusion-reload").disabled = busy;
+    }
+    this.exclusionControls = controls;
+    add.onclick = function () { file.click(); };
+    file.onchange = async function () {
+      var files = Array.from(file.files);
+      file.value = "";
+      if (!files.length || add.disabled || self.pending || self.exclusionLoading) return;
+      self.exclusionLoading = true;
+      controls(true);
+      message.textContent = "Проверяем файлы…";
+      try {
+        if (files.reduce(function (n, f) { return n + f.size; }, 0) > 65536)
+          throw new Error("Выберите файлы общим размером до 64 КиБ.");
+        var texts = [];
+        for (var f of files) {
+          var bytes = await f.arrayBuffer();
+          try { texts.push(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+          catch (_) { throw new Error("Сохраните файл «" + f.name + "» в UTF-8."); }
+        }
+        var merged = mergeExclusions(field.value, texts);
+        if (!merged.added) {
+          message.textContent = "В файлах нет новых записей.";
+          return;
+        }
+        var reply = await self.win.fetch("/api/exclusions", {
+          method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ preview: true, list: merged.list, previous: self.exclusionText })
+        });
+        var body = await reply.json();
+        if (!reply.ok || !body.valid) throw new Error(body.message || "Не удалось проверить список.");
+        field.value = merged.list;
+        message.textContent = "Добавлено записей — " + merged.added + ", пропущено повторов — " + merged.repeated + ". Проверьте список и нажмите «Сохранить».";
+      } catch (error) {
+        message.textContent = "Импорт отменён. " + error.message;
+      } finally {
+        self.exclusionLoading = false;
+        controls(false);
+      }
+    };
+    download.onclick = function () {
+      var link = self.doc.createElement("a");
+      link.href = URL.createObjectURL(new Blob([field.value], { type: "text/plain;charset=utf-8" }));
+      link.download = "r2o-exclusions.txt";
+      link.click();
+      self.win.setTimeout(function () { URL.revokeObjectURL(link.href); }, 1000);
+    };
     function load() {
       if (self.exclusionLoading || self.pending) return;
       self.exclusionLoading = true;
-      save.disabled = field.disabled = true;
+      controls(true);
       message.textContent = "Загружаем список…";
       self.win.fetch("/api/exclusions", { cache: "no-store" }).then(function (reply) {
         return reply.json().then(function (body) {
           if (!reply.ok || typeof body.list !== "string") throw new Error(body.message || "Не удалось получить список");
           self.exclusionText = body.list;
           field.value = body.list;
-          field.disabled = false;
-          save.disabled = !self.m || !self.m.snap.controls_enabled;
+          controls(false);
           message.textContent = save.disabled ? "Доступен только просмотр." : "";
         });
       }).catch(function (error) {
         message.textContent = error.message || "Не удалось получить список.";
-      }).finally(function () { self.exclusionLoading = false; });
+      }).finally(function () { self.exclusionLoading = false; controls(false); });
     }
     card.addEventListener("toggle", function () {
       if (card.open && self.exclusionText == null) load();
@@ -4681,9 +4812,12 @@
       } else load();
     };
     save.onclick = function () {
+      var list;
+      try { list = exclusionNames(field.value); }
+      catch (error) { message.textContent = error.message; return; }
       self.ask({ title: "Применить исключения?",
-        text: "Движок перезапустится, если он включён. R2O удалит привязки для всех адресов в списке. После удаления исключения подбор для этого IP начнётся заново.",
-        yes: "Применить" }, function () { self.saveExclusions({ list: field.value, previous: self.exclusionText }); });
+        text: "R2O удалит привязки к исключённым доменам и адресам. Если движок работает, он перезапустится.",
+        yes: "Применить" }, function () { self.saveExclusions({ list: list, previous: self.exclusionText }); });
     };
   };
 
@@ -4695,7 +4829,7 @@
     var field = this.$("exclusion-text"), message = this.$("exclusion-message");
     if (this.pending || this.exclusionLoading || !this.m.snap.controls_enabled) return;
     this.pending = "exclusions";
-    field.disabled = this.$("exclusion-save").disabled = true;
+    this.exclusionControls(true);
     try {
       var reply = await this.win.fetch("/api/exclusions", {
         method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify(edit)
@@ -4712,7 +4846,7 @@
     } finally {
       message.textContent = this.flash.text;
       this.pending = null;
-      field.disabled = this.$("exclusion-save").disabled = this.exclusionText == null;
+      this.exclusionControls(false);
       this.renderNotice();
       this.poll();
     }
@@ -4721,12 +4855,14 @@
   App.prototype.exclusionButton = function (cell, binding) {
     var self = this, endpoint = str(binding.endpoint || (binding.kind !== "name" && binding.target) || "");
     var ip = endpoint.replace(/^\[([^\]]+)\]:\d+$/, "$1").replace(/^([\d.]+):\d+$/, "$1");
-    if (!/^([\d.]+|[a-fA-F\d.]*:[a-fA-F\d:.]+)$/.test(ip)) return;
+    if (!/^([\d.]+|[a-fA-F\d.]*:[a-fA-F\d:.]+)$/.test(ip)) ip = "";
+    var host = binding.kind === "name" && /^[a-z\d-]+(?:\.[a-z\d-]+)*\.[a-z][a-z\d-]*\.?$/i.test(binding.target) ? binding.target : "";
+    if (!ip && !host) return;
     var button = el(this.doc, "button", "btn exclude-ip", "Не трогать");
     button.type = "button";
-    button.setAttribute("aria-label", "Не трогать " + ip);
+    button.setAttribute("aria-label", "Не трогать " + (host || ip));
     button.disabled = !this.m.snap.controls_enabled;
-    if (ip !== binding.target) cell.appendChild(el(this.doc, "small", "", ip));
+    if (ip && ip !== binding.target) cell.appendChild(el(this.doc, "small", "", ip));
     button.onclick = function () {
       if (self.unsavedExclusions()) {
         var card = self.$("user-exclusions");
@@ -4735,9 +4871,13 @@
         self.$("exclusion-text").focus();
         return;
       }
-      self.ask({ title: "Не трогать " + ip + "?",
-        text: "R2O пропустит все соединения с этим IP на любых портах и удалит его привязки, включая другие домены. Движок перезапустится, если он включён.",
-        yes: "Не трогать" }, function () { self.saveExclusions({ endpoint: endpoint }); });
+      self.ask({ title: "Не трогать " + (host || ip) + "?",
+        text: (host ? (ip ? "" : "Правило охватит домен и его поддомены. ") : "Правило охватит все сайты на этом IP. ") +
+          "R2O удалит соответствующие привязки и перезапустит работающий движок.",
+        scope: host && ip ? { host: host, ip: ip } : null,
+        yes: "Не трогать" }, function (byIp) {
+          self.saveExclusions(host && !byIp ? { domain: host } : { endpoint: endpoint });
+        });
     };
     cell.appendChild(button);
   };

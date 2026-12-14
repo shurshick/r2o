@@ -189,17 +189,19 @@
         </section>
 
         <div class="resource-grid">
-          <section class="card discovery-instrument" aria-labelledby="discovery-cpu-label">
-            <div class="resource-heading">
+          <details class="card discovery-instrument" id="overview-cpu" open>
+            <summary class="resource-heading cpu-head">
               <h2 id="discovery-cpu-label"><svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-cpu"/></svg>Общая нагрузка CPU</h2>
+              <strong id="cpu-brief" title="Текущая нагрузка">—</strong>
+              <svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chevron"/></svg>
+            </summary>
+            <div class="discovery-cpu" id="discovery-cpu">
+              <span id="discovery-cpu-value" class="discovery-cpu-value">—</span>
+              <span class="discovery-gauge" aria-hidden="true"><span id="discovery-cpu-fill"></span></span>
               <div id="cpu-ranges" role="group" aria-label="Интервал графика CPU">
                 <button type="button" data-seconds="60" aria-pressed="true">1 мин</button>
                 <button type="button" data-seconds="300" aria-pressed="false">5 мин</button>
               </div>
-            </div>
-            <div class="discovery-cpu" id="discovery-cpu">
-              <span id="discovery-cpu-value" class="discovery-cpu-value">—</span>
-              <span class="discovery-gauge" aria-hidden="true"><span id="discovery-cpu-fill"></span></span>
             </div>
             <figure class="cpu-history" aria-label="История нагрузки CPU роутера">
               <div class="cpu-plot" id="cpu-plot" role="slider" aria-label="Замеры нагрузки CPU" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" aria-valuetext="Нет замеров CPU" tabindex="-1">
@@ -223,7 +225,7 @@
               <div class="discovery-slots" id="discovery-slots" role="img" aria-label="Загрузка слотов неизвестна"></div>
             </figure>
             <p class="discovery-capacity-note" id="discovery-limit-note" hidden></p>
-          </section>
+          </details>
 
           <details class="card overview-memory" id="overview-memory" open>
             <summary class="resource-heading memory-head">
@@ -286,12 +288,12 @@
             <div class="service-stack" id="overview-services" role="group" aria-label="Сервисы R2O"></div>
             <section class="card overview-lists" aria-labelledby="overview-lists-title">
               <header class="card-head">
-                <h2 id="overview-lists-title"><svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-dns"/></svg>База IP</h2>
-                <button type="button" class="btn" id="lists-refresh" disabled>Обновить базу IP<span class="meta-loader" id="lists-refresh-spinner" hidden aria-hidden="true"></span></button>
+                <h2 id="overview-lists-title"><svg class="meter-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-dns"/></svg>База IP РФ</h2>
+                <button type="button" class="btn" id="lists-refresh" disabled>Обновить базу IP РФ<span class="meta-loader" id="lists-refresh-spinner" hidden aria-hidden="true"></span></button>
               </header>
               <div class="lists-sync" id="lists-refresh-sync" hidden>
-                <span id="lists-refresh-state" role="status">Обновление базы IP…</span>
-                <div class="lists-sync-track" role="progressbar" aria-label="Обновление базы IP" aria-valuetext="Выполняется"><span></span></div>
+                <span id="lists-refresh-state" role="status">Обновление базы IP РФ…</span>
+                <div class="lists-sync-track" role="progressbar" aria-label="Обновление базы IP РФ" aria-valuetext="Выполняется"><span></span></div>
               </div>
             </section>
           </aside>
@@ -399,11 +401,16 @@
           <p class="filter-count" id="filter-count" role="status"></p>
         </div>
         <details class="card catalog-section" id="user-exclusions">
-          <summary>Исключения по IP и подсетям</summary>
-          <label for="exclusion-text">IPv4, IPv6 или CIDR по одному на строку. После # можно добавить комментарий.</label>
-          <textarea id="exclusion-text" rows="5" spellcheck="false" autocapitalize="off" disabled
-                    placeholder="192.0.2.7 # Мой VPN&#10;2001:db8:1::/48"></textarea>
-          <p>Чтобы убрать исключение, удалите строку. Список действует на всех портах независимо от базы российских сетей.</p>
+          <summary>Исключения по доменам и IP</summary>
+          <div class="exclusion-tools">
+            <label for="exclusion-text">Домен, IP или подсеть CIDR на каждой строке</label>
+            <input id="exclusion-file" type="file" accept=".txt,text/plain" multiple hidden>
+            <button type="button" class="btn" id="exclusion-import" disabled>Импорт TXT</button>
+            <button type="button" class="btn" id="exclusion-export" disabled>Скачать TXT</button>
+          </div>
+          <textarea id="exclusion-text" rows="6" spellcheck="false" autocapitalize="off" disabled aria-describedby="exclusion-hint"
+                    placeholder="example.org # Сайт и поддомены&#10;192.0.2.7 # VPN&#10;2001:db8:1::/48"></textarea>
+          <p id="exclusion-hint">Домен включает поддомены. IP действует на всех портах. Для комментария используйте #. Импорт добавляет строки в этот список. До 64 КиБ, UTF-8.</p>
           <div class="exclusion-actions">
             <button type="button" class="btn" data-variant="primary" id="exclusion-save" disabled>Сохранить</button>
             <button type="button" class="btn" id="exclusion-reload">Перечитать</button>
@@ -925,6 +932,11 @@
   <span class="ask-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg></span>
   <h2 id="ask-title"></h2>
   <p id="ask-text"></p>
+  <fieldset id="exclusion-scope" hidden>
+    <legend>Что исключить</legend>
+    <label><input type="radio" name="exclude-by" value="host"><span><strong id="exclude-by-name"></strong>Этот домен и его поддомены при смене IP</span></label>
+    <label><input type="radio" name="exclude-by" value="ip"><span><strong id="exclude-by-ip"></strong>Все сайты на этом IP, на любых портах</span></label>
+  </fieldset>
   <div class="ask-actions">
     <button type="button" class="btn" data-ask="no">Отмена</button>
     <button type="button" class="btn" data-variant="confirm" data-ask="yes"></button>

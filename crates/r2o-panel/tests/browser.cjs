@@ -455,6 +455,10 @@ async function main() {
       verified_by: 3,
     }],
   });
+  liveState.boxes[0].bindings.push({
+    ...liveState.boxes[0].bindings[0], target: "office.example", endpoint: "192.0.2.17:443",
+    transport: 6, shape: 1, family: 4, confirmed: new Date(Date.now() - 60000).toISOString(),
+  });
   fs.writeFileSync(livePath, JSON.stringify(liveState));
   fs.writeFileSync(servicePath, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${serviceLog}'
 if [ "$1" = meta-protection-product ]; then
@@ -717,6 +721,14 @@ esac
     return !memory.open && memory.offsetHeight <= 68 && /[КМГ]иБ/.test(memory.querySelector("#memory-brief").textContent)
       && !memory.querySelector(".memory-body").checkVisibility();
   })()`), "по умолчанию видна только сводка RSS");
+  await evaluate("document.querySelector('.cpu-head').click()");
+  await waitFor(() => evaluate(`!document.querySelector('#overview-cpu').open
+    && document.querySelector('#overview-cpu').offsetHeight <= 68
+    && localStorage.getItem('r2o.ui.cpuMobile') === '0'`), "компактная сводка CPU на телефоне");
+  await evaluate("document.querySelector('.cpu-head').click()");
+  await waitFor(() => evaluate(`document.querySelector('#overview-cpu').open
+    && !document.querySelector('.resource-grid [data-folding]') && !document.querySelector('#overview-memory').open
+    && localStorage.getItem('r2o.ui.cpuMobile') === '1'`), "график открывается отдельно от памяти");
   await call("Emulation.setSafeAreaInsetsOverride", { insets: { bottom: 34, bottomMax: 34 } });
   assert.equal(await evaluate("innerHeight - document.querySelector('.rail').getBoundingClientRect().bottom"), 34,
     "нижнее меню учитывает системный отступ один раз");
@@ -835,6 +847,34 @@ esac
   await evaluate("document.querySelector('#exclusion-text').value = '192.0.2.0/24 # VPN'; document.querySelector('#exclusion-save').click()");
   await evaluate("document.querySelector('#ask [data-ask=yes]').click()");
   await waitFor(() => fs.readFileSync(userList, "utf8") === "192.0.2.0/24 # VPN", "замена строки и комментарий");
+  const importTxt = async texts => {
+    await waitFor(() => evaluate("!document.querySelector('#exclusion-import').disabled"), "доступен импорт TXT");
+    await evaluate(`(() => {
+      const dt = new DataTransfer(), input = document.querySelector('#exclusion-file');
+      ${JSON.stringify(texts)}.forEach((text, i) => dt.items.add(new File([text], i + '.txt', { type: 'text/plain' })));
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change'));
+    })()`);
+    await waitFor(() => evaluate("!document.querySelector('#exclusion-import').disabled"), "файлы проверены");
+  };
+  const draft = "document.querySelector('#exclusion-text').value";
+  await importTxt(["\uFEFFexample.org # офис\r\n", "*.EXAMPLE.org.\nпример.рф\n192.0.2.0/24"]);
+  const merged = "192.0.2.0/24 # VPN\nexample.org # офис\nxn--e1afmkfd.xn--p1ai\n";
+  assert.equal(await evaluate(draft), merged, "объединение TXT без дублей");
+  await importTxt(["other.test\nbad..name"]);
+  assert.match(await evaluate("document.querySelector('#exclusion-message').textContent"), /Импорт отменён/);
+  assert.equal(await evaluate(draft), merged, "ошибка не меняет черновик");
+  assert.equal(fs.readFileSync(userList, "utf8"), "192.0.2.0/24 # VPN", "импорт не применяет настройки");
+  await evaluate("document.querySelector('#exclusion-save').click(); document.querySelector('#ask [data-ask=yes]').click()");
+  await waitFor(() => fs.readFileSync(userList, "utf8").includes("#@r2o-host example.org # офис"), "применён импорт");
+  await waitFor(() => evaluate("!document.querySelector('#exclusion-save').disabled"), "список применён");
+  await evaluate(`document.querySelector('#boxes-body [aria-label="Не трогать office.example"]').click()`);
+  await waitFor(() => evaluate(`document.querySelector('#ask').open && !document.querySelector('#exclusion-scope').hidden
+    && document.querySelector('#exclusion-scope [value=host]').checked
+    && document.querySelector('#exclude-by-ip').textContent === '192.0.2.17'`), "по умолчанию выбран домен, а не весь IP");
+  await evaluate("document.querySelector('#ask [data-ask=yes]').click()");
+  await waitFor(() => fs.readFileSync(userList, "utf8").includes("#@r2o-host office.example"), "добавлено имя с привязки");
+  assert.ok(!fs.readFileSync(userList, "utf8").includes("192.0.2.17"));
   await evaluate("document.querySelector('#user-exclusions').open = false");
   assert.equal(await evaluate("document.querySelector('#discovery-recipes').open"), false);
   await evaluate(`document.querySelector('a[href="#recipes-heading"]').click()`);
@@ -886,6 +926,24 @@ esac
   await updateActiveSlots(measurements.active, measurements.limit, { cpu_usage_pct: 71 });
   await waitFor(() => evaluate("document.querySelector('#discovery-cpu-value').textContent === '71%' && document.querySelector('#discovery-cpu-fill').style.transform === 'scaleX(0.71)'"), "процент и длина шкалы CPU совпадают");
   await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
+  const gridTop = "document.querySelector('.overview-grid').offsetTop";
+  const expandedTop = await evaluate(gridTop);
+  const toggleCards = "document.querySelector('.cpu-head').click(); document.querySelector('.memory-head').click()";
+  await evaluate(toggleCards);
+  await waitFor(() => evaluate(`!document.querySelector('#overview-cpu').open
+    && !document.querySelector('#overview-memory').open
+    && localStorage.getItem('r2o.ui.cpu') === '0'
+    && localStorage.getItem('r2o.ui.memory') === '0'`), "обе карточки свёрнуты");
+  assert.equal(await evaluate("document.querySelector('#cpu-brief').textContent"), "71%");
+  assert.ok(expandedTop - await evaluate(gridTop) > 160, "сводка заняла освободившееся место");
+  if (captureDir) {
+    const shot = await call("Page.captureScreenshot", { format: "png" });
+    fs.writeFileSync(path.join(captureDir, "resources-folded.png"), Buffer.from(shot.data, "base64"));
+  }
+  await evaluate(toggleCards);
+  await waitFor(() => evaluate(`!document.querySelector('.resource-grid [data-folding]')
+    && document.querySelector('#overview-cpu').open && document.querySelector('#overview-memory').open`),
+    "графики восстановлены");
   await evaluate(`window.initialDiscoverySlot = ${nextSlot}`);
   await updateActiveSlots(2);
   await waitFor(() => evaluate(`${slotAnimating} && ${nextSlot}.style.getPropertyValue('--slot-fill') === '1'`), "новый слот плавно заполняется");

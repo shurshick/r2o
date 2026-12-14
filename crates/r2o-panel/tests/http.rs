@@ -1845,8 +1845,12 @@ fn exclusions_validate_before_replacing_and_never_edit_ru_list() {
         .0,
         403
     );
+    let preview = json!({"preview":true,"previous":"","list":"*.Example.org"});
+    assert_eq!(proxy_post(&config, route, &preview.to_string()).status, 200);
     for invalid in [
         json!({"endpoint":"example.org:443"}),
+        json!({"domain":"host.com\n1.2.3.4"}),
+        json!({"domain":"a.b","endpoint":"1.2.3.4"}),
         json!({"previous":"","list":"1.2.3.4\n::1/129"}),
     ] {
         assert_eq!(proxy_post(&config, route, &invalid.to_string()).status, 400);
@@ -1889,6 +1893,15 @@ fn exclusions_validate_before_replacing_and_never_edit_ru_list() {
         "GET /api/exclusions HTTP/1.1\r\nHost: router.local\r\n\r\n",
     );
     assert_eq!(serde_json::from_str::<Value>(&res.2).unwrap()["list"], list);
+    post(r#"{"domain":"Test.EXAMPLE.org."}"#);
+    post(r#"{"domain":"cdn.test.example.org"}"#);
+    let list = format!("{list}test.example.org\n");
+    assert_eq!(r2o_core::cidr::Cidrs::read_text(&temp.0).unwrap(), list);
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .ends_with("#@r2o-host test.example.org\n")
+    );
     post(&json!({"previous":list,"list":""}).to_string());
     assert_eq!(fs::read_to_string(&path).unwrap(), "");
     assert!(!ru.exists());

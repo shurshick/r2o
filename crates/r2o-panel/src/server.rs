@@ -2288,7 +2288,7 @@ fn api_control_path(config: &Config, request: &Request<'_>, path: &str) -> Respo
         (
             "/api/control/lists-refresh",
             "lists-refresh",
-            "Обновление базы IP",
+            "Обновление базы IP РФ",
         ),
         (
             "/api/control/update-check",
@@ -4635,6 +4635,7 @@ pub fn parse_config(
         "TG_DEFAULT_DOMAINS",
         "R2O_PPE_DEOFFLOAD",
         "R2O_EARLY_TCP_PREFLIGHT",
+        "R2O_EXCLUDE_RU",
         "R2O_IPV4_PREFERENCE",
         "R2O_SOFTWARE_PATH_ENDPOINTS",
         "D2K_PPE_DEOFFLOAD",
@@ -4673,6 +4674,7 @@ pub fn parse_config(
         "TG_CF_PROXY_MODE",
         "TG_DEFAULT_DOMAINS",
         "R2O_EARLY_TCP_PREFLIGHT",
+        "R2O_EXCLUDE_RU",
         "R2O_SOFTWARE_PATH_ENDPOINTS",
         "D2K_PPE_DEOFFLOAD",
     ];
