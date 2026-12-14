@@ -1617,9 +1617,10 @@ fn merge_live_recipes(primary: &mut Value, extra: &Value) {
         .unwrap_or_default();
     if let Some(incoming) = extra_recipes.get("rows").and_then(Value::as_array) {
         for row in incoming {
+            let key = recipe_row_key(row);
             if let Some(existing) = rows
                 .iter_mut()
-                .find(|current| recipe_row_key(current) == recipe_row_key(row))
+                .find(|current| recipe_row_key(current) == key)
             {
                 let current_at = existing["confirmed_at"].as_u64().unwrap_or(0);
                 let next_at = row["confirmed_at"].as_u64().unwrap_or(0);
@@ -1644,9 +1645,10 @@ fn merge_live_recipes(primary: &mut Value, extra: &Value) {
         .unwrap_or_default();
     if let Some(incoming) = extra_recipes.get("history").and_then(Value::as_array) {
         for row in incoming {
+            let key = history_row_key(row);
             if let Some(existing) = history_rows
                 .iter_mut()
-                .find(|current| history_row_key(current) == history_row_key(row))
+                .find(|current| history_row_key(current) == key)
             {
                 let current_at = existing["confirmed_at"].as_u64().unwrap_or(0);
                 let next_at = row["confirmed_at"].as_u64().unwrap_or(0);
@@ -1839,9 +1841,9 @@ fn history_row_key(row: &Value) -> String {
     let scope_value = |field: &str| {
         scope
             .and_then(|scope| scope.get(field))
-            .map(|value| match value {
-                Value::String(text) => text.clone(),
-                other => other.to_string(),
+            .and_then(|value| match value {
+                Value::String(text) => Some(text.clone()),
+                other => serde_json::to_string(other).ok(),
             })
             .unwrap_or_default()
     };
@@ -1864,12 +1866,17 @@ fn recipe_panel_state(value: &Value) -> &str {
         .unwrap_or_default()
 }
 
-fn recipe_row_key(row: &Value) -> String {
+// Compare the original JSON fields without allocating a formatted key for each pair.
+fn recipe_row_key(row: &Value) -> [&Value; 6] {
     let scope = &row["scope"];
-    format!(
-        "{}:{}:{}:{}:{}:{}",
-        row["id"], scope["family"], scope["port"], scope["shape"], scope["profile"], scope["route"]
-    )
+    [
+        &row["id"],
+        &scope["family"],
+        &scope["port"],
+        &scope["shape"],
+        &scope["profile"],
+        &scope["route"],
+    ]
 }
 
 fn merge_live_recipe_diagnostics(
@@ -4090,6 +4097,26 @@ mod http_tests {
             "slow client must hit the absolute deadline"
         );
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn recipe_keys_keep_scope_and_history_field_types_compatible() {
+        let row =
+            json!({"id":"a","scope":{"family":4,"port":443,"shape":1,"profile":2,"route":"a:b"}});
+        for field in ["family", "port", "shape", "profile", "route"] {
+            let mut other = row.clone();
+            other["scope"][field] = json!("different");
+            assert_ne!(recipe_row_key(&row), recipe_row_key(&other));
+        }
+        let mut other = row.clone();
+        other["scope"]["port"] = json!("443");
+        assert_ne!(recipe_row_key(&row), recipe_row_key(&other));
+        assert_eq!(history_row_key(&row), history_row_key(&other));
+        other["scope"]["port"] = json!(443);
+        other["state"] = json!("confirmed");
+        assert_eq!(recipe_row_key(&row), recipe_row_key(&other));
+        other["id"] = json!("b");
+        assert_ne!(recipe_row_key(&row), recipe_row_key(&other));
     }
 
     #[test]

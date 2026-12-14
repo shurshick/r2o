@@ -333,7 +333,7 @@ fn restrict(
                     .header("X-R2O-Origin")
                     .is_some_and(|origin| origin.starts_with("https://")));
     if !any && (proxied || config.keenetic && dns_host.is_some()) {
-        let legacy = if config.keenetic {
+        let legacy = if cfg!(feature = "keenetic") && config.keenetic {
             match Access::load(config) {
                 Ok(access) => access,
                 Err(_) => return Some(error(503, "Настройки доступа KeenDNS недоступны")),
@@ -720,7 +720,7 @@ fn settings(
     expected: Option<&Value>,
 ) -> Response {
     let legacy = request.path == SETTINGS;
-    if legacy && !config.keenetic {
+    if legacy && (!cfg!(feature = "keenetic") || !config.keenetic) {
         return text_response(404, "not found\n");
     }
     if request.method == "GET" {
@@ -756,9 +756,7 @@ fn settings(
             Access::load(config).and_then(|access| match access {
                 Some(a) => r2o_write_config_atomically(
                     &Access::path(config),
-                    json!({"host":a.host,"password":null})
-                        .to_string()
-                        .as_bytes(),
+                    &serde_json::to_vec(&json!({"host":a.host,"password":null}))?,
                     None,
                     "disable",
                 ),
@@ -859,7 +857,7 @@ fn save_access(
     };
     r2o_write_config_atomically(
         &access_path(config),
-        stored.to_string().as_bytes(),
+        &serde_json::to_vec(&stored)?,
         None,
         "access",
     )?;

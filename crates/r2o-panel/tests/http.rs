@@ -2028,6 +2028,25 @@ fn rci_token_is_local_write_only_and_replaceable() {
     assert_eq!(fs::read_to_string(other).unwrap(), "unchanged");
 }
 
+#[cfg(not(feature = "keenetic"))]
+#[test]
+fn remote_openwrt_ignores_legacy_keendns_settings() {
+    let temp = TempDir::new();
+    let mut config = Config::default();
+    config.manager_root = temp.0.clone();
+    config.panel_listen = "router.local".into();
+    config.control_enabled = true;
+    config.keenetic = true;
+    fs::create_dir(temp.file("state")).unwrap();
+    let legacy = temp.file("state/panel-keendns.json");
+    fs::write(&legacy, "invalid").unwrap();
+    let post = proxy_post(&config, "/api/panel/keendns", r#"{"disable":true}"#);
+    assert_eq!(post.status, 404);
+    assert_eq!(fs::read_to_string(&legacy).unwrap(), "invalid");
+    let proxied = b"GET /api/status HTTP/1.1\r\nHost: router.local\r\nX-Real-IP: 192.0.2.1\r\n\r\n";
+    assert_eq!(handle_request(&config, proxied).status, 403);
+}
+
 #[test]
 fn remote_access_requires_explicit_consent_and_private_ranges() {
     let temp = TempDir::new();
