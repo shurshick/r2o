@@ -995,16 +995,22 @@ esac
   await updateActiveSlots(measurements.active, measurements.limit, { cpu_usage_pct: 71 });
   await waitFor(() => evaluate("document.querySelector('#discovery-cpu-value').textContent === '71%' && document.querySelector('#discovery-cpu-fill').style.transform === 'scaleX(0.71)'"), "процент и длина шкалы CPU совпадают");
   await call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
-  const gridTop = "document.querySelector('.overview-grid').offsetTop";
-  const expandedTop = await evaluate(gridTop);
+  // The screen's entrance transform temporarily changes offsetParent. Measure
+  // both rows in the same frame so scrolling and screen motion cancel out.
+  const rowDistance = () => evaluate(`document.querySelector('.overview-grid').getBoundingClientRect().top
+    - document.querySelector('.resource-grid').getBoundingClientRect().top`);
+  const expandedDistance = await rowDistance();
   const toggleCards = "document.querySelector('.cpu-head').click(); document.querySelector('.memory-head').click()";
   await evaluate(toggleCards);
   await waitFor(() => evaluate(`!document.querySelector('#overview-cpu').open
+    && !document.querySelector('.resource-grid [data-folding]')
     && !document.querySelector('#overview-memory').open
     && localStorage.getItem('r2o.ui.cpu') === '0'
     && localStorage.getItem('r2o.ui.memory') === '0'`), "обе карточки свёрнуты");
   assert.equal(await evaluate("document.querySelector('#cpu-brief').textContent"), "71%");
-  assert.ok(expandedTop - await evaluate(gridTop) > 160, "сводка заняла освободившееся место");
+  const foldedDistance = await rowDistance();
+  assert.ok(expandedDistance - foldedDistance > 160,
+    `сводка заняла освободившееся место (расстояние между рядами ${expandedDistance} → ${foldedDistance} px)`);
   if (captureDir) {
     const shot = await call("Page.captureScreenshot", { format: "png" });
     fs.writeFileSync(path.join(captureDir, "resources-folded.png"), Buffer.from(shot.data, "base64"));
