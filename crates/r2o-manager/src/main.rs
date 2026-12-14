@@ -245,7 +245,7 @@ fn root_only(
 }
 
 fn ping_panel(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn Error>> {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufReader, Write};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
     use std::time::Duration;
     let mut addr: SocketAddr = args
@@ -272,12 +272,41 @@ fn ping_panel(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), 
         tcp,
         "GET /api/update HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
     )?;
+    panel_probe_response(BufReader::new(tcp.take(1024)))
+}
+
+fn panel_probe_response(mut response: impl std::io::BufRead) -> Result<(), Box<dyn Error>> {
     let mut line = String::new();
-    BufReader::new(tcp.take(512)).read_line(&mut line)?;
-    if line.split_ascii_whitespace().nth(1) != Some("200") {
-        return Err("HTTP API панели не готов".into());
+    response.read_line(&mut line)?;
+    match line.split_ascii_whitespace().nth(1) {
+        Some("200") => return Ok(()),
+        // Only a challenge issued by the protected R2O update endpoint is
+        // healthy. A generic 401, a disabled network or a broken file isn't.
+        Some("401") => loop {
+            line.clear();
+            if response.read_line(&mut line)? == 0 || line == "\r\n" {
+                break;
+            }
+            if line == "X-R2O-Panel: login-required\r\n" {
+                return Ok(());
+            }
+        },
+        _ => {}
     }
-    Ok(())
+    Err("HTTP API панели не готов".into())
+}
+
+#[test]
+fn panel_probe_only_accepts_the_panel_challenge_in_headers() {
+    let check = |reply: &str| panel_probe_response(reply.as_bytes()).is_ok();
+    assert!(check("HTTP/1.1 200 OK\r\n\r\n"));
+    let marker = "X-R2O-Panel: login-required\r\n";
+    assert!(check(&format!("HTTP/1.1 401 Unauthorized\r\n{marker}\r\n")));
+    assert!(!check("HTTP/1.1 401 Unauthorized\r\n\r\n"));
+    assert!(!check(&format!(
+        "HTTP/1.1 401 Unauthorized\r\n\r\n{marker}"
+    )));
+    assert!(!check(&format!("HTTP/1.1 403 Forbidden\r\n{marker}\r\n")));
 }
 
 fn update_auto_command(

@@ -55,7 +55,7 @@ def wait_for(action, matches, timeout=12):
     raise AssertionError("Стенд не достиг ожидаемого состояния")
 
 
-def run(work, manager, panel, public):
+def run(work, manager, panel, public, *, keyed=False):
     root = work / "root"
     bundle = work / "bundle"
     builds = bundle / "builds"
@@ -104,12 +104,14 @@ def run(work, manager, panel, public):
             "--state-dir", state, "--manager", root / "r2o-manager", "--manager-root", root,
             "--service", adapter]
 
+    client = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+
     def request(path, method="GET", body=None):
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(origin + path, method=method, data=data,
                                      headers={"Origin": origin, "Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=1) as reply:
+            with client.open(req, timeout=1) as reply:
                 return reply.status, json.load(reply)
         except urllib.error.HTTPError as reply:
             return reply.code, json.load(reply)
@@ -127,10 +129,21 @@ def run(work, manager, panel, public):
     try:
         wait_for(lambda: request("/api/status"), lambda reply: reply[0] == 200)
         access_path = state / "panel-access.json"
-        code, access = request("/api/panel/access", "POST", {"networks": "10.8.0.2", "accept_risk": True})
+        params = ({"any_network": True, "confirm": "ПОДТВЕРЖДАЮ"} if keyed else {"networks": "10.8.0.2"})
+        code, access = request("/api/panel/access", "POST", {**params, "accept_risk": True})
         assert code == 200 and access["enabled"]
         saved_access = access_path.read_bytes()
         assert access["key"].encode() not in saved_access
+
+        def check_panel_login():
+            # S99r2o runs this probe without browser credentials during activation.
+            ping = [manager, "update-ping-panel", authority]
+            subprocess.run(ping, check=True, timeout=5)
+            if keyed:
+                assert request("/api/update")[0] == 401
+                assert request("/api/panel/login", "POST", {"password": access["key"]})[0] == 200
+
+        check_panel_login()
         assert request(f"/api/control/{action}", "POST")[0] == 202
         updating = True
         manager_pid = wait_for(lambda: int((work / "at-stop").read_text()), bool, 40)
@@ -138,6 +151,8 @@ def run(work, manager, panel, public):
         first.kill()
         assert first.wait(timeout=5) == -9
         second = start("panel-restarted.log")
+        wait_for(lambda: request("/api/status"), lambda reply: reply[0] == (401 if keyed else 200))
+        check_panel_login()
         visible = wait_for(update, lambda value: value.get("phase") == "activate")
         assert visible["busy"] == "activating", visible
         assert request("/api/status")[0] == 200
@@ -151,12 +166,18 @@ def run(work, manager, panel, public):
         assert config.read_bytes() == settings
         assert access_path.read_bytes() == saved_access
         code_access, active = request("/api/panel/access")
-        assert code_access == 200 and active["enabled"] and active["networks"] == "10.8.0.2"
+        assert code_access == 200 and active["enabled"] and active["any_network"] == keyed
+        assert active["networks"] == (None if keyed else "10.8.0.2")
         assert "key" not in active and "digest" not in active
         assert catalog.read_bytes() == b'{"schema":1,"boxes":[],"note":"panel-restart-fixture"}\n'
         assert code == 409, (code, reply)
         assert len((work / "launches").read_text().splitlines()) == 1
-        print(f"Панель пережила SIGKILL, HTTP {code} на повторный запуск, активен {expected}")
+        if keyed:
+            access_path.write_text('{"any_network":true,"without_key":false}')
+            assert request("/api/update")[0] == 403
+            assert subprocess.run([manager, "update-ping-panel", authority], timeout=5,
+                                  stderr=subprocess.PIPE).returncode == 1
+        print(f"Панель пережила SIGKILL, HTTP {code} на повторный запуск, активен {expected}, any_network={keyed}")
     finally:
         (work / "continue").touch()
         if updating:
@@ -175,3 +196,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="r2o-panel-restart-") as directory:
         run(Path(directory), args.manager.resolve(), args.panel.resolve(), args.public_release)
+    if not args.public_release:
+        with tempfile.TemporaryDirectory(prefix="r2o-panel-key-restart-") as directory:
+            run(Path(directory), args.manager.resolve(), args.panel.resolve(), None, keyed=True)
