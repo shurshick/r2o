@@ -60,7 +60,9 @@ fn target_from_http_key(key: &[u8; KEY_LEN], host_bytes: &[u8]) -> Option<(Strin
     }
     let host = std::str::from_utf8(host_bytes).ok()?;
     let host = crate::domain::normalize(host).ok()?;
-    if r2o_core::control::encode_set_https(&host, 1).is_err() {
+    if crate::discovery::excluded_host(&host)
+        || r2o_core::control::encode_set_https(&host, 1).is_err()
+    {
         return None;
     }
     let low_port = u16::from_be_bytes([key[33], key[34]]);
@@ -78,6 +80,9 @@ fn target_from_http_key(key: &[u8; KEY_LEN], host_bytes: &[u8]) -> Option<(Strin
         6 => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(address).ok()?)),
         _ => return None,
     };
+    if crate::discovery::excluded(ip) {
+        return None;
+    }
     Some((host, SocketAddr::new(ip, 443)))
 }
 

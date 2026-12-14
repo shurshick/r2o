@@ -28,7 +28,8 @@ impl Target {
             control::r2o_link_shape_tcp_base(target.shape),
             target.tcp_profile(),
         );
-        if probe.host != target.endpoint
+        if target.is_excluded()
+            || probe.host != target.endpoint
             || endpoint.port() != 443
             || !super::r2o_public_resource_ip(endpoint.ip())
             || !control::is_tcp_context_shape(shape)

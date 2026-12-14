@@ -104,6 +104,12 @@ case "$R2O_IPV4_PREFERENCE" in
     *) die "R2O_IPV4_PREFERENCE должен быть 0 или 1" ;;
 esac
 export R2O_IPV4_PREFERENCE
+R2O_EXCLUDE_RU=${R2O_EXCLUDE_RU:-1}
+case "$R2O_EXCLUDE_RU" in
+    0|1) ;;
+    *) die "R2O_EXCLUDE_RU должен быть 0 или 1" ;;
+esac
+export R2O_EXCLUDE_RU
 export R2O_EARLY_TCP_DEBUG
 export R2O_GITHUB_MIRRORS
 FIREWALL=${R2O_FIREWALL:-$SCRIPT_DIR/r2o-firewall.sh}

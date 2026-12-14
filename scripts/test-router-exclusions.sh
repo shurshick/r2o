@@ -33,6 +33,10 @@ cat > "$state/catalog.json" <<'EOF'
   {"kind":"name","target":"shared.example","endpoint":"192.0.2.9:443","family":4},
   {"kind":"name","target":"shared.example","endpoint":"198.51.100.1:443","family":4},
   {"kind":"addr","target":"192.0.2.10","family":4},
+  {"kind":"name","target":"static.host.test","endpoint":"198.51.100.1:443","family":4},
+  {"kind":"name","target":"host.test","endpoint":"[2001:db9::a]:443","family":6},
+  {"kind":"name","target":"notHost.test","endpoint":"[2001:db9::a]:443","family":6},
+  {"kind":"name","target":"site.ru","endpoint":"[2001:db9::a]:443","family":6},
   {"kind":"name","target":"proxy.example","endpoint":"[2001:db8::8]:5222","family":6}
 ]}]}
 EOF
@@ -42,12 +46,19 @@ printf '192.0.2.0/33\n' > "$state/user-cidr.txt"
 if apply >/dev/null 2>&1; then exit 1; fi
 [ ! -e "$R2O_DIR/events" ]
 cmp "$TEMP/before" "$state/catalog.json"
-printf '192.0.2.20/24 # VPN\n2001:db8::8\n' > "$state/user-cidr.txt"
+printf '192.0.2.20/24 # VPN\n2001:db8::8\n#@r2o-host HOST.test.\n' > "$state/user-cidr.txt"
 cp "$state/user-cidr.txt" "$TEMP/list"
 printf '198.51.100.0/24\n' > "$state/lists/ru-cidr.txt"
-apply
+printf 'd2k-http-plans 1\nstatic.host.test 4 split 1700000000\n' > "$state/http-plans.txt"
+R2O_EXCLUDE_RU=0 apply
+if grep -Fq 'static.host.test' "$state/http-plans.txt"; then exit 1; fi
+if grep -Fq 'host.test' "$state/catalog.json"; then exit 1; fi
+grep -qF 'site.ru' "$state/catalog.json"
 grep -qF '198.51.100.1:443' "$state/catalog.json"
 if grep -Eq '192\.0\.2\.|2001:db8|proxy\.example' "$state/catalog.json"; then exit 1; fi
+apply
+if grep -Eq 'site\.ru|198\.51\.100\.1:' "$state/catalog.json"; then exit 1; fi
+grep -iqF 'nothost.test' "$state/catalog.json"
 cp "$state/catalog.json" "$TEMP/after"
 apply
 cmp "$TEMP/after" "$state/catalog.json"

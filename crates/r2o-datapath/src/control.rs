@@ -103,6 +103,7 @@ pub struct NamePlans {
     addr_plans: HashMap<AddrPlanKey, InstalledPlan>,
     suffix_plans: HashMap<SuffixPlanKey, InstalledPlan>,
     domain_bypasses: HashSet<DomainBypassKey>,
+    domain_exclusions: r2o_core::cidr::Domains,
     initial_https_direct: HashMap<(IpAddr, u8), Vec<DirectHttpsName>>,
     probes: HashMap<NameProbeKey, ProbePlan>,
     voice_addr_plans: HashMap<Ipv4Addr, InstalledPlan>,
@@ -239,6 +240,14 @@ impl Default for NamePlans {
 }
 
 impl NamePlans {
+    pub fn set_domain_exclusions(&mut self, domains: r2o_core::cidr::Domains) {
+        self.domain_exclusions = domains;
+    }
+
+    fn excluded_name(&self, name: &[u8]) -> bool {
+        std::str::from_utf8(name).is_ok_and(|host| self.domain_exclusions.excludes(host))
+    }
+
     pub fn epoch(&self) -> [u8; 16] {
         self.epoch
     }
@@ -258,6 +267,7 @@ impl NamePlans {
             addr_plans: HashMap::new(),
             suffix_plans: HashMap::new(),
             domain_bypasses: HashSet::new(),
+            domain_exclusions: Default::default(),
             initial_https_direct: HashMap::new(),
             probes: HashMap::new(),
             voice_addr_plans: HashMap::new(),
@@ -792,6 +802,9 @@ impl NamePlans {
     ) -> Option<&Plan> {
         let view = PacketView::parse(packet)?;
         if view.protocol == 17 {
+            if quic_host.is_some_and(|host| self.excluded_name(host)) {
+                return None;
+            }
             if let Some(probe) = self.addr_probe_binding_at_hook(packet, hook) {
                 return Some(&probe.plan);
             }
@@ -867,6 +880,12 @@ impl NamePlans {
                 .is_none()
                 .then(|| r2o_core::quic::initial_client_hello_sni(payload))
                 .flatten();
+            if derived_quic_host
+                .as_deref()
+                .is_some_and(|host| self.excluded_name(host))
+            {
+                return None;
+            }
             let quic_host = quic_host.or(derived_quic_host.as_deref());
             return if let Some(quic_host) = quic_host {
                 let plan = self
@@ -907,6 +926,9 @@ impl NamePlans {
         let tcp = view.tcp_segment(packet)?;
         let payload = packet.get(tcp.payload)?;
         if let Some(host_range) = r2o_core::httpup::request_host_range(payload) {
+            if self.excluded_name(payload.get(host_range.clone())?) {
+                return None;
+            }
             if tcp.destination_port == 80
                 && let Some(probe) = self.probes.get(&NameProbeKey {
                     name: NamePlanKey {
@@ -927,6 +949,10 @@ impl NamePlans {
             .sni_range
             .filter(|range| range.end <= payload.len())
             .and_then(|range| payload.get(range));
+        // Приоритет выше именного, семейного и адресного планов, в том числе пробы до SNI.
+        if sni.is_some_and(|host| self.excluded_name(host)) {
+            return None;
+        }
         let probe_port = if controller_probe { tcp.source_port } else { 0 };
         // Та же форма, что C сохраняет в `fl->client_shape` и отдаёт в
         // журнале отказа: считается одним методом с выбором плана.
@@ -1151,6 +1177,9 @@ impl NamePlans {
     }
 
     pub fn has_verified_https(&self, host: &[u8], now: Instant) -> bool {
+        if self.excluded_name(host) {
+            return false;
+        }
         let Some(host) = canonical_https_name(host) else {
             return false;
         };
@@ -1255,6 +1284,9 @@ impl NamePlans {
         source_port: u16,
         destination_port: u16,
     ) -> bool {
+        if name.is_some_and(|host| self.excluded_name(host)) {
+            return false;
+        }
         if address.family() != family || !matches!(family, 4 | 6) || destination_port == 0 {
             return false;
         }
@@ -1363,6 +1395,9 @@ impl NamePlans {
         source_port: u16,
         destination_port: u16,
     ) -> bool {
+        if name.is_some_and(|host| self.excluded_name(host)) {
+            return false;
+        }
         let host = name.and_then(canonical_name);
         let scoped = self.has_tcp_order
             && address.zip(name).is_some_and(|(address, name)| {
@@ -7711,6 +7746,13 @@ mod tests {
         corrupted[600] ^= 1;
         assert!(plans.select(&udp_packet(&corrupted, 443)).is_none());
         assert!(plans.select(&udp_packet(initial, 8443)).is_none());
+        plans.set_domain_exclusions(r2o_core::cidr::Cidrs::user("example.com").unwrap().domains);
+        assert!(plans.select(&packet).is_none());
+        assert!(
+            plans
+                .select_with_quic_host(&packet, Some(b"example.com"))
+                .is_none()
+        );
     }
 
     #[test]
@@ -10853,6 +10895,25 @@ mod tests {
             body,
         });
         assert!(ack.ok, "SET_NAME shape {shape} reason {}", ack.reason);
+    }
+
+    #[test]
+    fn domain_exclusions_override_installed_tls_plan() {
+        let mut plans = NamePlans::with_capacity(64);
+        r2o_set_name(&mut plans, "example.com", SHAPE_MODERN, [0x11; 16]);
+        let packet = r2o_hello_packet(&r2o_truncated_tls13_hello(true));
+        plans.set_domain_exclusions(
+            r2o_core::cidr::Cidrs::user("notexample.com")
+                .unwrap()
+                .domains,
+        );
+        assert!(plans.select(&packet).is_some());
+        plans.set_domain_exclusions(
+            r2o_core::cidr::Cidrs::user("*.Example.com.")
+                .unwrap()
+                .domains,
+        );
+        assert!(plans.select(&packet).is_none());
     }
 
     #[test]

@@ -1897,6 +1897,13 @@ mod app {
             .map(|path| ControlServer::open(path, u16::MAX as u32))
             .transpose()?;
         let mut name_plans = NamePlans::with_capacity(options.flow_capacity.slots());
+        if let Some(state) =
+            std::env::var_os("STATE_DIR").or_else(|| std::env::var_os("R2O_META_STATE_DIR"))
+        {
+            name_plans.set_domain_exclusions(
+                r2o_core::cidr::Cidrs::load(std::path::Path::new(&state))?.domains,
+            );
+        }
         name_plans.r2o_set_send_maxlen(effective_send_maxlen);
         let early_tcp_enabled = std::env::var("R2O_EARLY_TCP_PREFLIGHT").as_deref() == Ok("1")
             && options.mode == RuntimeMode::Apply

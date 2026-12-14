@@ -646,9 +646,17 @@ impl Catalog {
     /// Убираем привязки всех портов и протоколов к серверу. У имени
     /// могут остаться другие адреса с тем же планом и профилем.
     pub fn remove_excluded(&mut self, list: &r2o_core::cidr::Cidrs) -> Result<usize, CatalogError> {
-        if list.is_empty() {
-            return Ok(0);
-        }
+        self.remove_excluded_with_ru(list, None)
+    }
+
+    pub(crate) fn remove_excluded_with_ru(
+        &mut self,
+        list: &r2o_core::cidr::Cidrs,
+        ru: Option<&r2o_core::cidr::Cidrs>,
+    ) -> Result<usize, CatalogError> {
+        let address = |value: &str| {
+            list.contains_endpoint(value) || ru.is_some_and(|net| net.contains_endpoint(value))
+        };
         let mut removed = 0;
         let mut names = HashSet::new();
         let scope = |b: &Binding| {
@@ -662,7 +670,8 @@ impl Catalog {
         };
         for record in &mut self.boxes {
             record.bindings.retain(|b| {
-                if !list.contains_endpoint(&b.endpoint) && !list.contains_endpoint(&b.target) {
+                if !address(&b.endpoint) && !address(&b.target) && !list.domains.excludes(&b.target)
+                {
                     return true;
                 }
                 removed += 1;
@@ -672,30 +681,39 @@ impl Catalog {
                 false
             });
         }
+        if let Some(state) = &mut self.domain_state {
+            if !names.is_empty() {
+                for b in self
+                    .boxes
+                    .iter()
+                    .flat_map(|r| &r.bindings)
+                    .filter(|b| b.kind == "name")
+                {
+                    names.remove(&scope(b));
+                }
+            }
+            // Отрицательные и семейные наблюдения могут существовать без привязки.
+            let before = state.observations.len();
+            state.observations.retain(|o| {
+                !list.domains.excludes(&o.name)
+                    && (names.is_empty()
+                        || !names.contains(&(
+                            o.name.clone(),
+                            o.plan_id.clone(),
+                            o.key.family,
+                            o.key.transport,
+                            o.key.shape,
+                        )))
+            });
+            if state.observations.len() != before {
+                if removed == 0 {
+                    removed = before - state.observations.len();
+                }
+                state.restore()?;
+            }
+        }
         if removed == 0 {
             return Ok(0);
-        }
-        if !names.is_empty()
-            && let Some(state) = &mut self.domain_state
-        {
-            for b in self
-                .boxes
-                .iter()
-                .flat_map(|r| &r.bindings)
-                .filter(|b| b.kind == "name")
-            {
-                names.remove(&scope(b));
-            }
-            state.observations.retain(|o| {
-                !names.contains(&(
-                    o.name.clone(),
-                    o.plan_id.clone(),
-                    o.key.family,
-                    o.key.transport,
-                    o.key.shape,
-                ))
-            });
-            state.restore()?;
         }
         self.prune_empty_boxes();
         self.prune_unavailable_domain_groups();
@@ -2454,4 +2472,29 @@ fn excluded_server_does_not_remove_other_addresses_or_names() {
     assert_eq!(b[1].target, "legacy.example.org");
     assert_eq!(b[2].target, "2001:db8::6");
     assert_eq!(catalog.domain_state.unwrap().observations.len(), 1);
+}
+
+#[test]
+fn excluded_domain_clears_observations_without_bindings() {
+    let list = r2o_core::cidr::Cidrs::user("example.org").unwrap();
+    let mut catalog = Catalog::default();
+    let state = catalog.domain_state.get_or_insert_with(Default::default);
+    for name in ["x.example.org", "notexample.org"] {
+        state.observations.push(DomainObservation {
+            name: name.into(),
+            key: GroupKey {
+                family: 4,
+                shape: 1,
+                transport: 6,
+                ..Default::default()
+            },
+            plan_id: "shared".into(),
+            evidence: 1,
+            ..Default::default()
+        });
+    }
+    assert_eq!(catalog.remove_excluded(&list).unwrap(), 1);
+    let observations = catalog.domain_state.unwrap().observations;
+    assert_eq!(observations.len(), 1);
+    assert_eq!(observations[0].name, "notexample.org");
 }

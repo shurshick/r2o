@@ -19,12 +19,113 @@ use crate::catalog::{
     Binding, BoxRecord, Catalog, DomainObservation, DomainState, Fingerprint, GroupKey, Plan,
 };
 
+use r2o_core::cidr::Cidrs;
+use std::time::{Duration, SystemTime};
+
+pub struct R2oCidrCache {
+    path: std::path::PathBuf,
+    modified: Option<SystemTime>,
+    checked: std::time::Instant,
+    revision: u64,
+    cidrs: Cidrs,
+}
+
+impl R2oCidrCache {
+    pub fn load(path: std::path::PathBuf) -> Self {
+        let modified = std::fs::metadata(&path)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok());
+        let cidrs = r2o_load_ipv4_cidrs(&path);
+        Self {
+            path,
+            modified,
+            checked: std::time::Instant::now(),
+            revision: 0,
+            cidrs,
+        }
+    }
+
+    /// Список обновляется отдельно от контроллера. Перечитываем его не
+    /// чаще раза в 30 секунд, чтобы кнопка в панели применялась без
+    /// перезапуска R2O и без лишних обращений к файлу на каждом SYN.
+    fn refresh_if_changed(&mut self) {
+        if self.checked.elapsed() < Duration::from_secs(30) {
+            return;
+        }
+        self.checked = std::time::Instant::now();
+        let modified = match std::fs::metadata(&self.path).and_then(|meta| meta.modified()) {
+            Ok(time) => Some(time),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return,
+        };
+        if modified == self.modified {
+            return;
+        }
+        let cidrs = if modified.is_some() {
+            let Ok(text) = std::fs::read_to_string(&self.path) else {
+                return; // При ошибке чтения оставляем предыдущий снимок и повторяем позже.
+            };
+            Cidrs::provider_v4(&text)
+        } else {
+            Cidrs::default()
+        };
+        self.modified = modified;
+        self.cidrs = cidrs;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn contains(&mut self, ip: std::net::IpAddr) -> bool {
+        self.refresh_if_changed();
+        self.cidrs.contains(ip)
+    }
+}
+
+static R2O_RU_CIDRS: std::sync::OnceLock<std::sync::Mutex<R2oCidrCache>> =
+    std::sync::OnceLock::new();
+
+pub fn r2o_load_ipv4_cidrs(path: &std::path::Path) -> Cidrs {
+    std::fs::read_to_string(path)
+        .map(|text| Cidrs::provider_v4(&text))
+        .unwrap_or_default()
+}
+
+pub fn r2o_ru_ip(ip: IpAddr) -> bool {
+    ip.is_ipv4()
+        && R2O_RU_CIDRS.get().is_some_and(|cache| {
+            cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cidrs
+                .contains(ip)
+        })
+}
+
+/// Обновляем только в цикле контроллера. Изменение требует сверки каталога
+/// и установленных планов, даже если новых результатов Discovery нет.
+pub fn refresh_ru(seen: &mut u64) -> bool {
+    R2O_RU_CIDRS.get().is_some_and(|cache| {
+        let mut cache = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.refresh_if_changed();
+        // Один снимок на процесс, но каждый из двух контроллеров сверяет свой каталог.
+        let changed = *seen != cache.revision;
+        *seen = cache.revision;
+        changed
+    })
+}
+
 // Один неизменяемый снимок на поколение контроллеров IPv4/IPv6.
 // Смена пользовательской политики останавливает старые задания до очистки каталога.
 static USER_CIDRS: std::sync::OnceLock<r2o_core::cidr::Cidrs> = std::sync::OnceLock::new();
 
 pub fn load_exclusions(catalog: &std::path::Path) -> std::io::Result<()> {
     let list = r2o_core::cidr::Cidrs::load(catalog.parent().unwrap_or(std::path::Path::new(".")))?;
+    R2O_RU_CIDRS.get_or_init(|| {
+        std::sync::Mutex::new(R2oCidrCache::load(
+            catalog.with_file_name("lists/ru-cidr.txt"),
+        ))
+    });
     if let Err(other) = USER_CIDRS.set(list)
         && USER_CIDRS.get() != Some(&other)
     {
@@ -36,19 +137,30 @@ pub fn load_exclusions(catalog: &std::path::Path) -> std::io::Result<()> {
 }
 
 pub fn excluded(ip: IpAddr) -> bool {
-    USER_CIDRS.get().is_some_and(|list| list.contains(ip))
+    USER_CIDRS
+        .get()
+        .is_some_and(|list| list.contains(ip) || list.domains.skip_ru && r2o_ru_ip(ip))
+}
+
+pub fn excluded_host(host: &str) -> bool {
+    USER_CIDRS
+        .get()
+        .is_some_and(|list| list.domains.excludes(host))
 }
 
 pub fn excluded_endpoint(value: &str) -> bool {
-    USER_CIDRS
-        .get()
-        .is_some_and(|list| list.contains_endpoint(value))
+    r2o_core::cidr::endpoint_ip(value).is_some_and(excluded)
 }
 
 pub fn prune_excluded(catalog: &mut Catalog) -> Result<usize, crate::catalog::CatalogError> {
-    USER_CIDRS
+    let Some(list) = USER_CIDRS.get() else {
+        return Ok(0);
+    };
+    let cache = R2O_RU_CIDRS
         .get()
-        .map_or(Ok(0), |list| catalog.remove_excluded(list))
+        .filter(|_| list.domains.skip_ru)
+        .map(|c| c.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    catalog.remove_excluded_with_ru(list, cache.as_ref().map(|cache| &cache.cidrs))
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -977,6 +1089,9 @@ pub fn resolve_unspecified_endpoint_with<F>(
 where
     F: FnMut(&str, u16, u8) -> Result<Vec<IpAddr>, String>,
 {
+    if excluded_host(&target.host) || excluded_endpoint(&target.host) {
+        return Err("Цель исключена из Discovery".into());
+    }
     let Ok(address) = target.endpoint.parse::<std::net::SocketAddr>() else {
         // Цель без разбираемого endpoint — не наша забота: её отвергнет
         // классификатор с собственной причиной.
@@ -1080,14 +1195,26 @@ impl DiscoveryTarget {
         }
     }
 
-    /// Выбирать распознанный TLS; полный ClientHello без SNI даёт IP-цель.
-    pub fn from_event(event: &HelloEvent) -> Option<Self> {
+    pub fn is_excluded(&self) -> bool {
+        excluded_host(&self.host)
+            || excluded_endpoint(&self.endpoint)
+            || excluded_endpoint(&self.host)
+    }
+
+    /// Кэш SYN должен помнить и исключённые имена, чтобы для того же
+    /// адреса не использовать предыдущий сайт на общем CDN.
+    pub fn syn_hint(event: &HelloEvent) -> Option<Self> {
         Self::from_hello(event, event.shape?, false)
+    }
+
+    pub fn from_event(event: &HelloEvent) -> Option<Self> {
+        Self::syn_hint(event).filter(|target| !target.is_excluded())
     }
 
     /// В v22 HELLO подтверждает наблюдение, а форма передаётся в SUSPECT.
     pub fn from_legacy_suspect(event: &HelloEvent, shape: u8) -> Option<Self> {
         Self::from_hello(event, r2o_link_shape_tcp_base(shape), true)
+            .filter(|target| !target.is_excluded())
     }
 
     fn from_hello(event: &HelloEvent, shape: u8, legacy: bool) -> Option<Self> {
@@ -1181,6 +1308,9 @@ impl DiscoveryTarget {
             }
             _ => return None,
         };
+        if excluded_host(&host) || excluded_endpoint(&endpoint) {
+            return None;
+        }
         Some(Self {
             host,
             endpoint,
@@ -1225,6 +1355,9 @@ impl DiscoveryTarget {
             }
             _ => return None,
         };
+        if excluded_host(&host) || excluded_endpoint(&endpoint) {
+            return None;
+        }
         Some(Self {
             host,
             endpoint,
@@ -1845,7 +1978,7 @@ pub fn bind_confirmed(
     endpoint: &str,
     fingerprint: Option<&Fingerprint>,
 ) -> Result<(), String> {
-    if excluded_endpoint(endpoint) || excluded_endpoint(target) {
+    if excluded_host(target) || excluded_endpoint(endpoint) || excluded_endpoint(target) {
         return Err("Адрес исключён из каталога".into());
     }
     if box_id.is_empty() || box_id.len() >= 40 {
@@ -2102,7 +2235,7 @@ fn add_measured_binding_with_fingerprint_in_box_learn(
     preferred_box_id: Option<&str>,
     learn_group: bool,
 ) -> Result<String, String> {
-    if excluded_endpoint(&target.endpoint) {
+    if target.is_excluded() {
         return Err("Адрес исключён из Discovery".into());
     }
     if !matches!(target.family, 4 | 6)
@@ -2396,6 +2529,7 @@ pub fn add_confirmed_quic_address_binding(
         family,
         0,
         "",
+        "",
         source_text,
         now,
     )
@@ -2419,6 +2553,7 @@ pub fn add_confirmed_quic_endpoint_binding(
         &endpoint.ip().to_string(),
         family,
         endpoint.port(),
+        "",
         "",
         source_text,
         now,
@@ -2613,7 +2748,7 @@ pub fn add_confirmed_dns_endpoint(
 pub fn add_confirmed_quic_name_binding(
     catalog: &mut Catalog,
     host: &str,
-    family: u8,
+    server: std::net::SocketAddr,
     probe_path: &str,
     source_text: &str,
     now: i64,
@@ -2622,7 +2757,9 @@ pub fn add_confirmed_quic_name_binding(
         .map_err(|error| format!("имя QUIC-привязки недопустимо: {error}"))?;
     if host.parse::<std::net::IpAddr>().is_ok()
         || crate::domain::registrable_domain(&host).is_none()
-        || !matches!(family, 4 | 6)
+        || server.ip().is_unspecified()
+        || server.ip().is_multicast()
+        || server.port() == 0
         || (!probe_path.is_empty() && !crate::r2o_resource::r2o_resource_path_ok(probe_path))
         || now < 0
     {
@@ -2632,8 +2769,9 @@ pub fn add_confirmed_quic_name_binding(
         catalog,
         "name",
         &host,
-        family,
+        if server.is_ipv4() { 4 } else { 6 },
         0,
+        &server.to_string(),
         probe_path,
         source_text,
         now,
@@ -2646,10 +2784,14 @@ fn add_confirmed_quic_binding(
     target: &str,
     family: u8,
     port: u16,
+    endpoint: &str,
     probe_path: &str,
     source_text: &str,
     now: i64,
 ) -> Result<String, String> {
+    if excluded_host(target) || excluded_endpoint(target) || excluded_endpoint(endpoint) {
+        return Err("Цель исключена из каталога".into());
+    }
     let canonical = canonical_plan_text(source_text)?;
     let plan_id = stable_plan_id(family, SHAPE_QUIC, &canonical);
     let plan_text = text_with_id(&canonical, &plan_id)?;
@@ -2679,7 +2821,7 @@ fn add_confirmed_quic_binding(
     let box_id = catalog.boxes[box_index].id.clone();
     bind_confirmed(
         catalog, &box_id, &plan_id, &plan_text, "quic", target, kind, 17, family, SHAPE_QUIC, 0, 6,
-        1, now, port, "", None,
+        1, now, port, endpoint, None,
     )?;
     // C `verify_confirm` (`sched.c:9475-9489`) переносит измеренный путь в
     // подтверждённую привязку уже после `bind_confirmed`; пустой путь
@@ -5303,7 +5445,7 @@ mod tests {
         let plan_id = super::add_confirmed_quic_name_binding(
             &mut catalog,
             "media.example.net",
-            4,
+            "198.51.100.24:443".parse().unwrap(),
             "/static/app.css",
             "r2o-plan 1 10\nid 00000000000000000000000000000000\nproto udp quic\nquicsplit 1\n",
             125,
@@ -5312,6 +5454,7 @@ mod tests {
 
         let binding = &catalog.boxes[0].bindings[0];
         assert_eq!(binding.kind, "name");
+        assert_eq!(binding.endpoint, "198.51.100.24:443");
         assert_eq!(binding.target, "media.example.net");
         assert_eq!(binding.transport, 17);
         assert_eq!(binding.shape, r2o_core::control::SHAPE_QUIC);

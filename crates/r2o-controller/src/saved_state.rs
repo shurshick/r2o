@@ -55,7 +55,9 @@ pub(super) fn prune_excluded(catalog: &Path) -> Result<(), Box<dyn Error>> {
     if regular_file_exists(catalog)? {
         let mut current = Catalog::load(catalog)?;
         if super::prune_excluded(&mut current)? != 0 {
-            current.save_atomic(catalog, super::r2o_wall_now_unix().unwrap_or(1))?;
+            let now = super::r2o_wall_now_unix().unwrap_or(1);
+            current.save_atomic(catalog, now)?;
+            super::r2o_write_http_plans(catalog, &current, now);
         }
     }
     Ok(())

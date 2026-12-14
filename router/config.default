@@ -8,8 +8,10 @@ R2O_EARLY_TCP_PREFLIGHT=1
 R2O_IPV4_PREFERENCE=0
 # RAW TCP включён по умолчанию; R2O_RAW_DISCOVERY=0 отключает его.
 STATE_DIR=/opt/r2o/state
-# Исключения для всех портов задаются в $STATE_DIR/user-cidr.txt (IPv4, IPv6 или CIDR по строкам).
-# Пример строки файла: 192.0.2.7 # Мой VPN
+# 1 — исключать российские домены и IPv4 из базы РФ. 0 — прежняя проверка прямого HTTPS.
+R2O_EXCLUDE_RU=1
+# Свои исключения в $STATE_DIR/user-cidr.txt действуют в обоих режимах.
+# На строке укажите IPv4, IPv6, CIDR или домен с поддоменами, например example.org.
 # После правки выполните /opt/etc/init.d/S99r2o exclusions-apply.
 QUEUE_NUM=2000
 QUEUE_NUM6=2001

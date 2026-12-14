@@ -11,6 +11,96 @@ pub const MAX_BYTES: usize = 64 * 1024;
 pub struct Cidrs {
     v4: Vec<(u32, u32)>,
     v6: Vec<(u128, u128)>,
+    pub domains: Domains,
+}
+
+// При откате старый IP-парсер пропустит имена, сохранённые панелью.
+const HOST_LINE: &str = "#@r2o-host ";
+
+#[derive(Default, Debug, Eq, PartialEq)]
+pub struct Domains {
+    names: Vec<Box<str>>,
+    pub skip_ru: bool,
+}
+
+pub fn domain(item: &str) -> Option<&str> {
+    let name = item
+        .strip_prefix("*.")
+        .or_else(|| item.strip_prefix('.'))
+        .unwrap_or(item);
+    let name = name.strip_suffix('.').unwrap_or(name);
+    (name.len() <= 253
+        && name.contains('.')
+        && name
+            .rsplit('.')
+            .next()?
+            .bytes()
+            .any(|b| b.is_ascii_alphabetic())
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }))
+    .then_some(name)
+}
+
+fn labels(host: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(host.trim_end_matches('.')), |name| {
+        name.split_once('.').map(|(_, tail)| tail)
+    })
+}
+
+// Зоны и известные сервисы из прежней проверки прямого HTTPS.
+pub fn is_ru_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    let mut parts = host.rsplitn(3, '.');
+    let tld = parts.next().unwrap_or_default();
+    if tld.eq_ignore_ascii_case("ru")
+        || tld.eq_ignore_ascii_case("xn--p1ai")
+        || matches!(tld, "рф" | "РФ" | "Рф" | "рФ")
+    {
+        return true;
+    }
+    let Some(label) = parts.next() else {
+        return false;
+    };
+    let base = &host[host.len() - tld.len() - label.len() - 1..];
+    [
+        "yandex.net",
+        "yandex.com",
+        "yastatic.net",
+        "yandexcloud.net",
+        "vk.com",
+        "userapi.com",
+        "vk-cdn.net",
+        "mycdn.me",
+    ]
+    .iter()
+    .any(|suffix| base.eq_ignore_ascii_case(suffix))
+}
+
+impl Domains {
+    pub fn contains(&self, host: &str) -> bool {
+        if self.names.is_empty() || host.len() > 254 {
+            return false;
+        }
+        // Имена на проводе обычно уже в нижнем регистре. Сравнение без аллокаций.
+        labels(host).any(|suffix| {
+            self.names
+                .binary_search_by(|name| {
+                    name.bytes()
+                        .cmp(suffix.bytes().map(|b| b.to_ascii_lowercase()))
+                })
+                .is_ok()
+        })
+    }
+
+    pub fn excludes(&self, host: &str) -> bool {
+        self.skip_ru && is_ru_host(host) || self.contains(host)
+    }
 }
 
 fn normalize<T: Ord + Copy>(ranges: &mut Vec<(T, T)>) {
@@ -71,16 +161,50 @@ impl Cidrs {
         std::fs::File::open(path)?
             .take(MAX_BYTES as u64 + 1)
             .read_to_string(&mut text)?;
+        if text.contains(HOST_LINE) {
+            text = text
+                .split_inclusive('\n')
+                .map(|line| line.strip_prefix(HOST_LINE).unwrap_or(line))
+                .collect();
+        }
         Ok(text)
     }
 
+    pub fn for_storage(text: &str) -> io::Result<String> {
+        let text = text.trim_start_matches('\u{feff}');
+        Self::user(text)?;
+        let mut out = String::new();
+        for line in text.split_inclusive('\n') {
+            let item = line.split('#').next().unwrap_or_default().trim();
+            if line.starts_with(HOST_LINE) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Служебную метку домена указывать не нужно",
+                ));
+            }
+            if domain(item).is_some() && item.parse::<IpAddr>().is_err() {
+                out.push_str(HOST_LINE);
+            }
+            out.push_str(line);
+        }
+        if out.len() > MAX_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Список с разметкой доменов превышает 64 КиБ",
+            ));
+        }
+        Ok(out)
+    }
+
     pub fn load(state: &Path) -> io::Result<Self> {
-        Self::user(&Self::read_text(state)?)
+        let mut list = Self::user(&Self::read_text(state)?)?;
+        list.domains.skip_ru = std::env::var("R2O_EXCLUDE_RU").as_deref() != Ok("0");
+        Ok(list)
     }
 
     fn parse(text: &str, strict: bool) -> io::Result<Self> {
         let mut nets = Self::default();
-        for (i, line) in text.lines().enumerate() {
+        for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
             let item = line.split('#').next().unwrap_or_default().trim();
             if item.is_empty() {
                 continue;
@@ -103,20 +227,31 @@ impl Cidrs {
                     let ip = u128::from(ip);
                     nets.v6.push((ip & !host, ip | host));
                 }
+                _ if strict && let Some(host) = domain(item) => {
+                    nets.domains
+                        .names
+                        .push(host.to_ascii_lowercase().into_boxed_str());
+                }
                 _ if strict => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!("Строка {} содержит неверный IP или CIDR", i + 1),
+                        format!(
+                            "Строка {} содержит неверный IP, CIDR или домен (для IDN нужен Punycode)",
+                            i + 1
+                        ),
                     ));
                 }
                 _ => {}
             }
         }
+        nets.domains.names.sort_unstable();
+        nets.domains.names.dedup();
         normalize(&mut nets.v4);
         normalize(&mut nets.v6);
         Ok(nets)
     }
 
+    /// Есть ли адресные сети для firewall, независимо от доменов.
     pub fn is_empty(&self) -> bool {
         self.v4.is_empty() && self.v6.is_empty()
     }
@@ -171,6 +306,47 @@ mod tests {
             assert!(!c.contains_endpoint(ep));
         }
     }
+    #[test]
+    fn host_rules_are_label_scoped_and_never_become_firewall_entries() {
+        let text = "# note\n*.EXample.org. # CDN\r\nexample.org\n192.0.2.3\nxn--e1afmkfd.xn--p1ai";
+        let mut c = Cidrs::user(text).unwrap();
+        c.domains.skip_ru = true;
+        assert_eq!(c.domains.names.len(), 2);
+        for name in [
+            "example.org",
+            "A.b.Example.ORG.",
+            "cdn.VK.com",
+            "test.RU.",
+            "пример.РФ",
+            "x.xn--p1ai",
+        ] {
+            assert!(c.domains.excludes(name), "{name}");
+        }
+        for name in [
+            "notexample.org",
+            "example.org.uk",
+            "ru.test.com",
+            "notvk.com",
+            "foo.rus",
+        ] {
+            assert!(!c.domains.excludes(name), "{name}");
+        }
+        assert_eq!(c.networks(4).collect::<Vec<_>>(), ["192.0.2.3/32"]);
+        let stored = Cidrs::for_storage(text).unwrap();
+        assert!(stored.contains("#@r2o-host *.EXample.org. # CDN"));
+        for item in [
+            "https://a.com",
+            "a..com",
+            "*.*.ru",
+            "-a.com",
+            "999.0.0.1",
+            "1.1.1.1/99",
+            "site.ru:443",
+        ] {
+            assert!(Cidrs::user(item).is_err(), "{item}");
+        }
+    }
+
     #[test]
     fn strict_user_and_tolerant_provider() {
         for invalid in [
