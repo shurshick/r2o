@@ -35,9 +35,52 @@ pub fn r2o_read_voice_targets(r2o_path: Option<&Path>) -> Vec<R2oVoiceTarget> {
     r2o_targets
 }
 
+/// Полный просмотр conntrack без ограничения восемью самыми нагруженными
+/// целями: для выбора предварительного плана важно увидеть даже молодой
+/// голосовой поток на 50000–50099.
+pub fn r2o_client_has_voice_flow_except(
+    r2o_path: Option<&Path>,
+    client: Ipv4Addr,
+    server_ip: Ipv4Addr,
+    server_port: u16,
+) -> bool {
+    let mut found = false;
+    if let Ok(r2o_reader) = r2o_open_voice_targets(r2o_path) {
+        let _ = r2o_scan_voice_targets(r2o_reader, |r2o_target| {
+            if r2o_target.client_ip == client
+                && (r2o_target.server_ip, r2o_target.server_port) != (server_ip, server_port)
+                && (50_000..=50_099).contains(&r2o_target.server_port)
+            {
+                found = true;
+                return Err(io::Error::new(io::ErrorKind::Other, "voice flow found"));
+            }
+            Ok(())
+        });
+    }
+    found
+}
+
 fn r2o_open_voice_targets(r2o_path: Option<&Path>) -> io::Result<BufReader<std::fs::File>> {
     let r2o_path = r2o_path.unwrap_or_else(|| Path::new("/proc/net/nf_conntrack"));
     std::fs::File::open(r2o_path).map(BufReader::new)
+}
+
+/// Клиенты с живым голосовым потоком на 50000–50099. Стримовые потоки
+/// 19294–19344 и старые полуоткрытые записи голосовыми не считаются:
+/// предварительный план нужен только при реальном голосовом соединении.
+pub fn r2o_clients_with_voice_flow(r2o_path: Option<&Path>) -> Vec<Ipv4Addr> {
+    let mut clients = Vec::new();
+    if let Ok(r2o_reader) = r2o_open_voice_targets(r2o_path) {
+        let _ = r2o_scan_voice_targets(r2o_reader, |r2o_target| {
+            if (50_000..=50_099).contains(&r2o_target.server_port)
+                && !clients.contains(&r2o_target.client_ip)
+            {
+                clients.push(r2o_target.client_ip);
+            }
+            Ok(())
+        });
+    }
+    clients
 }
 
 fn r2o_scan_voice_targets(

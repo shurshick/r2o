@@ -967,13 +967,13 @@ impl NamePlans {
             SHAPE_ECH_TS => Some(SHAPE_MODERN_TS),
             _ => None,
         };
-        // На дополнительных портах форма ANY относится только к
-        // распознанному RTC ClientHello с предложением ECH.
+        // На дополнительных портах форма ANY относится только к полному
+        // ClientHello распознанного RTC-узла `*.discord.media`: обычный TLS 1.3
+        // там тоже блокируется, не только ECH-приветствие.
         let allow_syn_probe = controller_probe
             || tcp.destination_port == 443
             || !r2o_core::tls::is_discord_rtc_websocket_port(tcp.destination_port)
-            || tls.ech_offer
-                && !tls.extensions_truncated
+            || !tls.extensions_truncated
                 && sni.is_some_and(|host| {
                     r2o_core::tls::is_discord_rtc_websocket(host, tcp.destination_port)
                 });
@@ -1288,6 +1288,16 @@ impl NamePlans {
             return false;
         }
         if address.family() != family || !matches!(family, 4 | 6) || destination_port == 0 {
+            return false;
+        }
+        // RTC-узлы `*.discord.media` сначала проходят SYN endpoint-пробу:
+        // ранний TCP-preflight не должен удерживать их SYN и отменять
+        // controller-пробу с подтверждённым медиапланом.
+        if let Some(host) = name.filter(|host| !host.is_empty())
+            && std::str::from_utf8(host).is_ok_and(|host| {
+                r2o_core::tls::is_discord_rtc_websocket(host.as_bytes(), destination_port)
+            })
+        {
             return false;
         }
         if self.has_tls_probe_at_endpoint(family, source_port, address, destination_port)
@@ -1696,6 +1706,28 @@ impl NamePlans {
             && r2o_source_port != 0
             && (!r2o_probe.plan.r2o_is_discord_discovery_only()
                 || r2o_core::stun::is_discord_ip_discovery_request(r2o_payload))
+        {
+            return Some((
+                &r2o_probe.plan,
+                r2o_probe.trial_id,
+                r2o_probe.generation,
+                true,
+            ));
+        }
+        // Дикая стримовая привязка клиента: первый Discord IP Discovery на
+        // 19294–19344 получает discovery-only план до ответа сервера, поэтому
+        // ТСПУ не успевает пометить новый 5-tuple как непланируемый. Голосовые
+        // endpoint'ы 50000–50099 сюда не входят.
+        if r2o_source_port != 0
+            && (19_294..=19_344).contains(&r2o_destination_port)
+            && r2o_core::stun::is_discord_ip_discovery_request(r2o_payload)
+            && let Some(r2o_probe) = self.voice_addr_probes.get(&VoiceProbeKey {
+                client: r2o_source,
+                server: Ipv4Addr::UNSPECIFIED,
+                server_port: 0,
+            })
+            && r2o_probe.expires > r2o_now
+            && r2o_probe.plan.r2o_is_discord_discovery_only()
         {
             return Some((
                 &r2o_probe.plan,
@@ -2495,11 +2527,13 @@ impl NamePlans {
                 .try_into()
                 .expect("срок голосового опыта занимает четыре байта"),
         );
+        let r2o_stream_wildcard = r2o_key.server.is_unspecified() && r2o_key.server_port == 0;
         if r2o_key.client.is_unspecified()
             || r2o_key.client.is_multicast()
-            || r2o_key.server.is_unspecified()
-            || r2o_key.server.is_multicast()
-            || r2o_key.server_port == 0
+            || ((r2o_key.server.is_unspecified()
+                || r2o_key.server.is_multicast()
+                || r2o_key.server_port == 0)
+                && !r2o_stream_wildcard)
             || r2o_lease_ms == 0
             || r2o_lease_ms > control::VOICE_ADDR_PROBE_LEASE_MAX_MS
         {
@@ -2520,6 +2554,7 @@ impl NamePlans {
         if r2o_plan.transport != 17
             || r2o_plan.proto != PROTO_VOICE
             || !self.r2o_plan_valid(&r2o_plan)
+            || r2o_stream_wildcard && !r2o_plan.r2o_is_discord_discovery_only()
         {
             return (false, control::ACK_BAD_PLAN);
         }
@@ -7524,6 +7559,78 @@ mod tests {
     }
 
     #[test]
+    fn дикий_stream_план_применяется_только_к_discovery_на_стримовых_портах() {
+        use std::net::{Ipv4Addr, SocketAddrV4};
+
+        let client = Ipv4Addr::new(192, 0, 2, 1);
+        let wildcard = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
+        let prefix = r2o_core::stun::binding_request([44; 12]);
+        let id = Plan::r2o_discord_discovery_plan_id(&prefix);
+        let trial_id = [0x74; 16];
+        let mut records = plan_header(1, 3);
+        records.extend_from_slice(&[0x00, 0x01, 0x00, 0x10]);
+        records.extend_from_slice(&id);
+        records.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 17, r2o_core::plan::PROTO_VOICE]);
+        records.extend_from_slice(&[0x00, 0x10, 0x00, 0x16, 0x00, 0x01]);
+        records.extend_from_slice(&prefix);
+
+        let mut plans = NamePlans::default();
+        let command =
+            encode_set_voice_addr_probe(client, wildcard, 30_000, &records, trial_id).unwrap();
+        let frame = control::read_frame(&mut std::io::Cursor::new(command)).unwrap();
+        assert!(plans.handle(&frame).ok);
+
+        let mut discovery = [0; 74];
+        discovery[..4].copy_from_slice(&[0, 1, 0, 70]);
+        discovery[4..8].copy_from_slice(&[1, 2, 3, 4]);
+        let stream = udp_packet(&discovery, 19_337);
+        let applied = plans.applied_event_for_packet(&stream, 9).unwrap();
+        assert_eq!(applied.plan_id, id);
+        assert_eq!(applied.trial_id, trial_id);
+        assert_eq!(applied.binding.shape, SHAPE_VOICE);
+        assert!(applied.binding.temporary);
+
+        // Голосовой endpoint 50000–50099 и обычный STUN не получают дикий план.
+        assert!(plans.select(&udp_packet(&discovery, 50_000)).is_none());
+        let stun = udp_packet(&prefix, 19_337);
+        assert!(plans.select(&stun).is_none());
+        let mut other_client = stream.clone();
+        other_client[12..16].copy_from_slice(&[192, 0, 2, 99]);
+        assert!(plans.select(&other_client).is_none());
+
+        let remove = control::encode_delete_voice_addr_probe(client, wildcard, trial_id).unwrap();
+        let frame = control::read_frame(&mut std::io::Cursor::new(remove)).unwrap();
+        assert!(plans.handle(&frame).ok);
+        assert!(plans.select(&stream).is_none());
+
+        // Дикой может быть только discovery-only привязка.
+        let mut ordinary = plan_header(1, 2);
+        ordinary.extend_from_slice(&[0x00, 0x01, 0x00, 0x10]);
+        ordinary.extend_from_slice(&[0x75; 16]);
+        ordinary.extend_from_slice(&[0x00, 0x02, 0x00, 0x02, 17, r2o_core::plan::PROTO_VOICE]);
+        assert!(
+            encode_set_voice_addr_probe(client, wildcard, 30_000, &ordinary, trial_id).is_err()
+        );
+    }
+
+    #[test]
+    fn rtc_discovery_узел_не_удерживается_ранним_tcp_preflight() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let mut plans = NamePlans::default();
+        let frame = set_name("weu.discord.media");
+        assert!(plans.handle(&frame).ok);
+        let address = r2o_core::addr::Address::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)));
+        assert!(!plans.has_early_tcp_candidate(
+            Some(b"c-ams20-0396c18c.discord.media"),
+            address,
+            4,
+            50_000,
+            443,
+        ));
+    }
+
+    #[test]
     fn постоянный_voice_план_ограничен_адресом_сервера() {
         use std::net::Ipv4Addr;
 
@@ -8893,7 +9000,7 @@ mod tests {
     }
 
     #[test]
-    fn alternate_syn_probe_requires_rtc_ech_and_yields_to_a_named_plan() {
+    fn alternate_syn_probe_requires_discord_rtc_and_yields_to_a_named_plan() {
         let mut plans = NamePlans::default();
         let source_port = 50_000;
         let port = 2083_u16;
@@ -8955,13 +9062,16 @@ mod tests {
             plans.select(&assembled).map(|plan| plan.id),
             Some(candidate)
         );
-        assert!(
+        assert_eq!(
             plans
                 .select(&packet("test-voice.discord.media", false))
-                .is_none()
+                .map(|plan| plan.id),
+            Some(candidate)
         );
         assert!(plans.select(&packet("example.test", true)).is_none());
+        assert!(plans.select(&packet("example.test", false)).is_none());
         assert!(plans.select(&packet("", true)).is_none());
+        assert!(plans.select(&packet("", false)).is_none());
         assert!(
             plans
                 .handle(&set_name_shape(

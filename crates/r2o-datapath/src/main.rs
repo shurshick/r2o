@@ -3852,17 +3852,23 @@ mod app {
                         // отметки текущего приветствия: именованный Initial,
                         // впервые названный этим пакетом, в C ещё не взвёл
                         // `saw_hello` в момент проверки.
-                        let quic_plan_skip_note =
-                            if quic_deny_skip || address_stun_replan || owned_dns_probe {
-                                None
-                            } else {
-                                quic_second_hello_skip.or_else(|| {
-                                    udp_sessions.r2o_plan_applied_skip_note(
-                                        bytes,
-                                        selected.is_some() || global_plan_present,
-                                    )
-                                })
-                            };
+                        let voice_discovery_replan = selected_plan.transport == 17
+                            && selected_plan.proto == r2o_core::plan::PROTO_VOICE
+                            && selected_plan.r2o_is_discord_discovery_only();
+                        let quic_plan_skip_note = if quic_deny_skip
+                            || address_stun_replan
+                            || owned_dns_probe
+                            || voice_discovery_replan
+                        {
+                            None
+                        } else {
+                            quic_second_hello_skip.or_else(|| {
+                                udp_sessions.r2o_plan_applied_skip_note(
+                                    bytes,
+                                    selected.is_some() || global_plan_present,
+                                )
+                            })
+                        };
                         let mut first_named_hello = false;
                         if let Some(hello) = quic_hello.as_ref() {
                             let named = !hello.host.is_empty();
@@ -4038,7 +4044,9 @@ mod app {
                                             bytes,
                                             controller_probe,
                                             quic_plan_skip_note,
-                                            address_stun_replan || owned_dns_probe,
+                                            address_stun_replan
+                                                || owned_dns_probe
+                                                || voice_discovery_replan,
                                             || {
                                                 let decision = if owned_dns_probe {
                                                     if selected_plan.transport == 6 {
