@@ -8,6 +8,22 @@ const XOR_MAPPED_ADDRESS: u16 = 0x0020;
 const HEADER_LEN: usize = 20;
 const TXID_LEN: usize = 12;
 const DISCORD_MEDIA_PORTS: std::ops::RangeInclusive<u16> = 50_000..=50_099;
+const DISCORD_STREAM_PORTS: std::ops::RangeInclusive<u16> = 19_294..=19_344;
+
+/// Порты голосового медиа-трафика Discord.
+pub fn is_discord_voice_media_port(port: u16) -> bool {
+    DISCORD_MEDIA_PORTS.contains(&port)
+}
+
+/// Порты демонстрации экрана Discord.
+pub fn is_discord_stream_media_port(port: u16) -> bool {
+    DISCORD_STREAM_PORTS.contains(&port)
+}
+
+/// Порты RTC-медиа Discord: голосовые 50000–50099 и стримовые 19294–19344.
+pub fn is_discord_rtc_media_port(port: u16) -> bool {
+    is_discord_voice_media_port(port) || is_discord_stream_media_port(port)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MappedAddress {
@@ -229,6 +245,20 @@ fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, &'static str> {
 #[cfg(test)]
 mod tests {
     use crate::random::fill_exact;
+
+    #[test]
+    fn discord_rtc_media_ports_include_voice_and_stream_ranges() {
+        for port in [19_294, 19_344, 50_000, 50_099] {
+            assert!(super::is_discord_rtc_media_port(port), "{port}");
+        }
+        for port in [19_293, 19_345, 49_999, 50_100, 0] {
+            assert!(!super::is_discord_rtc_media_port(port), "{port}");
+        }
+        assert!(super::is_discord_voice_media_port(50_000));
+        assert!(!super::is_discord_voice_media_port(19_337));
+        assert!(super::is_discord_stream_media_port(19_337));
+        assert!(!super::is_discord_stream_media_port(50_000));
+    }
 
     /// C/Rust differential `d2k_stun_request` + `d2k_t13_random`
     /// (`scripts/r2o-stun-request-differential.sh`).

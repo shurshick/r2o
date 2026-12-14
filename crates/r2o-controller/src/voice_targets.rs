@@ -67,7 +67,7 @@ fn r2o_open_voice_targets(r2o_path: Option<&Path>) -> io::Result<BufReader<std::
 
 /// Клиенты с живым голосовым потоком на 50000–50099. Стримовые потоки
 /// 19294–19344 и старые полуоткрытые записи голосовыми не считаются:
-/// предварительный план нужен только при реальном голосовом соединении.
+/// по голосовому потоку продлевается только реальное голосовое соединение.
 pub fn r2o_clients_with_voice_flow(r2o_path: Option<&Path>) -> Vec<Ipv4Addr> {
     let mut clients = Vec::new();
     if let Ok(r2o_reader) = r2o_open_voice_targets(r2o_path) {

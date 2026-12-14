@@ -1714,12 +1714,12 @@ impl NamePlans {
                 true,
             ));
         }
-        // Дикая стримовая привязка клиента: первый Discord IP Discovery на
-        // 19294–19344 получает discovery-only план до ответа сервера, поэтому
-        // ТСПУ не успевает пометить новый 5-tuple как непланируемый. Голосовые
-        // endpoint'ы 50000–50099 сюда не входят.
+        // Дикая RTC-привязка клиента: первый Discord IP Discovery на голосовых
+        // 50000–50099 или стримовых 19294–19344 портах получает discovery-only
+        // план до ответа сервера, поэтому ТСПУ не успевает пометить новый
+        // 5-tuple как непланируемый. Обычные STUN и RTP сюда не входят.
         if r2o_source_port != 0
-            && (19_294..=19_344).contains(&r2o_destination_port)
+            && r2o_core::stun::is_discord_rtc_media_port(r2o_destination_port)
             && r2o_core::stun::is_discord_ip_discovery_request(r2o_payload)
             && let Some(r2o_probe) = self.voice_addr_probes.get(&VoiceProbeKey {
                 client: r2o_source,
@@ -2527,13 +2527,13 @@ impl NamePlans {
                 .try_into()
                 .expect("срок голосового опыта занимает четыре байта"),
         );
-        let r2o_stream_wildcard = r2o_key.server.is_unspecified() && r2o_key.server_port == 0;
+        let r2o_discovery_wildcard = r2o_key.server.is_unspecified() && r2o_key.server_port == 0;
         if r2o_key.client.is_unspecified()
             || r2o_key.client.is_multicast()
             || ((r2o_key.server.is_unspecified()
                 || r2o_key.server.is_multicast()
                 || r2o_key.server_port == 0)
-                && !r2o_stream_wildcard)
+                && !r2o_discovery_wildcard)
             || r2o_lease_ms == 0
             || r2o_lease_ms > control::VOICE_ADDR_PROBE_LEASE_MAX_MS
         {
@@ -2554,7 +2554,7 @@ impl NamePlans {
         if r2o_plan.transport != 17
             || r2o_plan.proto != PROTO_VOICE
             || !self.r2o_plan_valid(&r2o_plan)
-            || r2o_stream_wildcard && !r2o_plan.r2o_is_discord_discovery_only()
+            || r2o_discovery_wildcard && !r2o_plan.r2o_is_discord_discovery_only()
         {
             return (false, control::ACK_BAD_PLAN);
         }
@@ -7559,7 +7559,7 @@ mod tests {
     }
 
     #[test]
-    fn дикий_stream_план_применяется_только_к_discovery_на_стримовых_портах() {
+    fn дикий_rtc_план_применяется_только_к_discovery_на_голосовых_и_стримовых_портах() {
         use std::net::{Ipv4Addr, SocketAddrV4};
 
         let client = Ipv4Addr::new(192, 0, 2, 1);
@@ -7584,16 +7584,27 @@ mod tests {
         discovery[..4].copy_from_slice(&[0, 1, 0, 70]);
         discovery[4..8].copy_from_slice(&[1, 2, 3, 4]);
         let stream = udp_packet(&discovery, 19_337);
-        let applied = plans.applied_event_for_packet(&stream, 9).unwrap();
-        assert_eq!(applied.plan_id, id);
-        assert_eq!(applied.trial_id, trial_id);
-        assert_eq!(applied.binding.shape, SHAPE_VOICE);
-        assert!(applied.binding.temporary);
+        for packet in [
+            &stream,
+            &udp_packet(&discovery, 50_000),
+            &udp_packet(&discovery, 50_099),
+        ] {
+            let applied = plans.applied_event_for_packet(packet, 9).unwrap();
+            assert_eq!(applied.plan_id, id);
+            assert_eq!(applied.trial_id, trial_id);
+            assert_eq!(applied.binding.shape, SHAPE_VOICE);
+            assert!(applied.binding.temporary);
+        }
 
-        // Голосовой endpoint 50000–50099 и обычный STUN не получают дикий план.
-        assert!(plans.select(&udp_packet(&discovery, 50_000)).is_none());
-        let stun = udp_packet(&prefix, 19_337);
+        // Обычный STUN, голосовые пакеты вне discovery и чужие порты не
+        // получают дикий план.
+        let stun = udp_packet(&prefix, 50_000);
         assert!(plans.select(&stun).is_none());
+        let mut rtp = [0x80, 0x60, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 4];
+        rtp[4..8].copy_from_slice(&[0, 0, 0, 0]);
+        assert!(plans.select(&udp_packet(&rtp, 50_000)).is_none());
+        assert!(plans.select(&udp_packet(&discovery, 49_999)).is_none());
+        assert!(plans.select(&udp_packet(&discovery, 19_345)).is_none());
         let mut other_client = stream.clone();
         other_client[12..16].copy_from_slice(&[192, 0, 2, 99]);
         assert!(plans.select(&other_client).is_none());
@@ -7602,6 +7613,7 @@ mod tests {
         let frame = control::read_frame(&mut std::io::Cursor::new(remove)).unwrap();
         assert!(plans.handle(&frame).ok);
         assert!(plans.select(&stream).is_none());
+        assert!(plans.select(&udp_packet(&discovery, 50_000)).is_none());
 
         // Дикой может быть только discovery-only привязка.
         let mut ordinary = plan_header(1, 2);

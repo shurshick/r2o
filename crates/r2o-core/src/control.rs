@@ -2186,16 +2186,17 @@ pub fn encode_set_voice_addr_probe(
     trial_id: [u8; 16],
 ) -> Result<Vec<u8>, &'static str> {
     // Нулевой сервер (`0.0.0.0:0`) — дикая карта только для первого
-    // Discord IP Discovery на стримовых портах 19294–19344: до ответа
-    // сервера контроллер ещё не знает конкретный endpoint. Голосовые
-    // endpoint'ы 50000–50099 под эту привязку не попадают.
-    let stream_wildcard = server.ip().is_unspecified()
+    // Discord IP Discovery на голосовых портах 50000–50099 и стримовых
+    // 19294–19344: до ответа сервера контроллер ещё не знает конкретный
+    // endpoint. План обязан быть discovery-only, поэтому RTP и обычные
+    // STUN-запросы под эту привязку не попадают.
+    let discovery_wildcard = server.ip().is_unspecified()
         && server.port() == 0
         && Plan::parse_wire(plan_records).is_ok_and(|plan| plan.r2o_is_discord_discovery_only());
     if client.is_unspecified()
         || client.is_multicast()
         || ((server.ip().is_unspecified() || server.ip().is_multicast() || server.port() == 0)
-            && !stream_wildcard)
+            && !discovery_wildcard)
         || lease_ms == 0
         || lease_ms > VOICE_ADDR_PROBE_LEASE_MAX_MS
         || trial_id.iter().all(|byte| *byte == 0)
@@ -2218,11 +2219,11 @@ pub fn encode_delete_voice_addr_probe(
     server: std::net::SocketAddrV4,
     trial_id: [u8; 16],
 ) -> Result<Vec<u8>, &'static str> {
-    let stream_wildcard = server.ip().is_unspecified() && server.port() == 0;
+    let discovery_wildcard = server.ip().is_unspecified() && server.port() == 0;
     if client.is_unspecified()
         || client.is_multicast()
         || ((server.ip().is_unspecified() || server.ip().is_multicast() || server.port() == 0)
-            && !stream_wildcard)
+            && !discovery_wildcard)
         || trial_id.iter().all(|byte| *byte == 0)
     {
         return Err("удаление временной голосовой привязки имеет недопустимые параметры");

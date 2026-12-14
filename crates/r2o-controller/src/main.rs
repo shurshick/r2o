@@ -22223,6 +22223,8 @@ const R2O_VOICE_DISCOVERY_SEEN_LIMIT: usize = 128;
 const R2O_VOICE_TRIAL_TASK_LIFETIME: std::time::Duration = std::time::Duration::from_secs(600);
 #[cfg(unix)]
 const R2O_VOICE_DISCOVERY_ONLY_LEASE_MS: u32 = 30_000;
+#[cfg(unix)]
+const R2O_RTC_HELLO_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[cfg(unix)]
 const R2O_VOICE_PENDING_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
@@ -22698,7 +22700,7 @@ impl R2oVoiceDiscoveryWorker {
     fn release_pending(&mut self, trials: &HashMap<[u8; 16], R2oVoiceTrialContext>) -> bool {
         let can_start = self.schedule.pending.as_ref().is_some_and(|job| {
             trials.values().all(|trial| {
-                (r2o_voice_target_is_stream_wildcard(&trial.target) || trial.response_confirmed)
+                (r2o_voice_target_is_wildcard(&trial.target) || trial.response_confirmed)
                     && trial.target != job.target
             })
         });
@@ -22840,7 +22842,7 @@ fn r2o_take_stale_pending_voice_trials(
     let stale_ids: Vec<_> = trials
         .iter()
         .filter(|(_, trial)| {
-            !r2o_voice_target_is_stream_wildcard(&trial.target)
+            !r2o_voice_target_is_wildcard(&trial.target)
                 && trial.expires_at > now
                 && now.saturating_duration_since(trial.started_at) >= R2O_VOICE_PENDING_GRACE
         })
@@ -22860,7 +22862,7 @@ fn r2o_take_due_voice_trial_renewals(
     let due_ids: Vec<_> = trials
         .iter()
         .filter(|(_, trial)| {
-            !r2o_voice_target_is_stream_wildcard(&trial.target)
+            !r2o_voice_target_is_wildcard(&trial.target)
                 && trial.renew_at <= now
                 && trial.expires_at > now
         })
@@ -22887,20 +22889,20 @@ fn r2o_voice_target_has_active_trial(
 }
 
 #[cfg(unix)]
-fn r2o_client_has_stream_wildcard_trial(
+fn r2o_client_has_wildcard_trial(
     trials: &HashMap<[u8; 16], R2oVoiceTrialContext>,
     client: std::net::Ipv4Addr,
 ) -> bool {
-    trials.values().any(|trial| {
-        r2o_voice_target_is_stream_wildcard(&trial.target) && trial.target.client == client
-    })
+    trials
+        .values()
+        .any(|trial| r2o_voice_target_is_wildcard(&trial.target) && trial.target.client == client)
 }
 
 #[cfg(unix)]
 fn r2o_voice_trial_can_start_search(trials: &HashMap<[u8; 16], R2oVoiceTrialContext>) -> bool {
     trials
         .values()
-        .all(|trial| r2o_voice_target_is_stream_wildcard(&trial.target) || trial.response_confirmed)
+        .all(|trial| r2o_voice_target_is_wildcard(&trial.target) || trial.response_confirmed)
 }
 
 #[cfg(unix)]
@@ -22919,8 +22921,8 @@ fn r2o_voice_applied_flow_matches(
     if plan.transport != 17 || plan.proto != PROTO_VOICE || event.plan_id != plan.id {
         return false;
     }
-    if r2o_voice_target_is_stream_wildcard(&trial.target) {
-        return r2o_voice_key_stream_server(key, trial.target.client).is_some();
+    if r2o_voice_target_is_wildcard(&trial.target) {
+        return r2o_voice_key_wildcard_server(key, trial.target.client).is_some();
     }
 
     let low_ip = std::net::Ipv4Addr::new(key[1], key[2], key[3], key[4]);
@@ -23047,14 +23049,36 @@ fn r2o_client_has_other_voice_flow(
 }
 
 #[cfg(unix)]
-fn r2o_voice_target_is_stream_wildcard(
-    target: &r2o_controller::voice_discovery::R2oVoiceTarget,
-) -> bool {
+fn r2o_voice_target_is_wildcard(target: &r2o_controller::voice_discovery::R2oVoiceTarget) -> bool {
     target.server.ip().is_unspecified() && target.server.port() == 0
 }
 
+/// Клиент и узел RTC WebSocket `*.discord.media` из ClientHello. По этому
+/// событию контроллер успевает поставить дикую discovery-only привязку до
+/// первого UDP Discovery, даже если голосового потока ещё нет в conntrack.
 #[cfg(unix)]
-fn r2o_voice_key_stream_server(
+fn r2o_rtc_websocket_peer(
+    hello: &r2o_core::control::HelloEvent,
+) -> Option<(std::net::Ipv4Addr, std::net::SocketAddrV4)> {
+    if hello.key[37] != 6 || hello.key[0] != 4 {
+        return None;
+    }
+    let host = std::str::from_utf8(hello.host.as_deref()?).ok()?;
+    let client_is_low = hello.tcp_client_is_low?;
+    let (client, server) = flow_socket_addresses(&hello.key, client_is_low);
+    let (std::net::SocketAddr::V4(client), std::net::SocketAddr::V4(server)) = (client, server)
+    else {
+        return None;
+    };
+    r2o_core::tls::is_discord_rtc_websocket(host.as_bytes(), server.port())
+        .then_some((*client.ip(), server))
+}
+
+/// Серверный endpoint из потока Discord IP Discovery для дикой
+/// RTC-привязки: принимаются голосовые порты 50000–50099 и стримовые
+/// 19294–19344.
+#[cfg(unix)]
+fn r2o_voice_key_wildcard_server(
     key: &[u8; r2o_core::control::KEY_LEN],
     client: std::net::Ipv4Addr,
 ) -> Option<std::net::SocketAddrV4> {
@@ -23068,22 +23092,23 @@ fn r2o_voice_key_stream_server(
     if low_port == 0 || high_port == 0 {
         return None;
     }
-    let (server_ip, server_port) = if low_ip == client && (19_294..=19_344).contains(&high_port) {
-        (high_ip, high_port)
-    } else if high_ip == client && (19_294..=19_344).contains(&low_port) {
-        (low_ip, low_port)
-    } else {
-        return None;
-    };
+    let (server_ip, server_port) =
+        if low_ip == client && r2o_core::stun::is_discord_rtc_media_port(high_port) {
+            (high_ip, high_port)
+        } else if high_ip == client && r2o_core::stun::is_discord_rtc_media_port(low_port) {
+            (low_ip, low_port)
+        } else {
+            return None;
+        };
     (server_ip != client).then_some(std::net::SocketAddrV4::new(server_ip, server_port))
 }
 
 #[cfg(unix)]
-fn r2o_voice_proof_stream_server(
+fn r2o_voice_proof_wildcard_server(
     proof: &r2o_core::control::R2oVoiceProofEvent,
     client: std::net::Ipv4Addr,
 ) -> Option<std::net::SocketAddrV4> {
-    r2o_voice_key_stream_server(&proof.key, client)
+    r2o_voice_key_wildcard_server(&proof.key, client)
 }
 
 #[cfg(unix)]
@@ -23091,8 +23116,8 @@ fn r2o_voice_proof_matches_target(
     proof: &r2o_core::control::R2oVoiceProofEvent,
     target: r2o_controller::voice_discovery::R2oVoiceTarget,
 ) -> bool {
-    if r2o_voice_target_is_stream_wildcard(&target) {
-        return r2o_voice_proof_stream_server(proof, target.client).is_some();
+    if r2o_voice_target_is_wildcard(&target) {
+        return r2o_voice_proof_wildcard_server(proof, target.client).is_some();
     }
     let key = &proof.key;
     if key[0] != 4 || key[37] != 17 {
@@ -32972,7 +32997,7 @@ impl ControlClient {
         Ok(R2oVoiceTrialInstallOutcome::Installed(trial))
     }
 
-    fn install_stream_wildcard_trial(
+    fn install_rtc_wildcard_trial(
         &mut self,
         client: std::net::Ipv4Addr,
         started_at: std::time::Instant,
@@ -32990,6 +33015,24 @@ impl ControlClient {
             R2oVoiceTrialInstallOutcome::Installed(trial) => Ok(Some(trial)),
             R2oVoiceTrialInstallOutcome::LocalRefusal
             | R2oVoiceTrialInstallOutcome::NotInstalled => Ok(None),
+        }
+    }
+
+    fn ensure_r2o_rtc_wildcard_trial(
+        &mut self,
+        trials: &mut HashMap<[u8; 16], R2oVoiceTrialContext>,
+        client: std::net::Ipv4Addr,
+        now: std::time::Instant,
+    ) -> Result<bool, Box<dyn Error>> {
+        if r2o_client_has_wildcard_trial(trials, client) {
+            return Ok(false);
+        }
+        match self.install_rtc_wildcard_trial(client, now)? {
+            Some(trial) => {
+                trials.insert(trial.trial_id, trial);
+                Ok(true)
+            }
+            None => Ok(false),
         }
     }
 
@@ -33100,10 +33143,11 @@ impl ControlClient {
         {
             return Err("голосовое подтверждение не совпало с временным опытом".into());
         }
-        let stream_wildcard = r2o_voice_target_is_stream_wildcard(&trial.target);
-        let server = if stream_wildcard {
-            r2o_voice_proof_stream_server(proof, trial.target.client)
-                .ok_or("ответ Discovery не относится к стримовому endpoint 19294–19344")?
+        let rtc_wildcard = r2o_voice_target_is_wildcard(&trial.target);
+        let server = if rtc_wildcard {
+            r2o_voice_proof_wildcard_server(proof, trial.target.client).ok_or(
+                "ответ Discovery не относится к голосовому или стримовому endpoint Discord",
+            )?
         } else {
             trial.target.server
         };
@@ -33193,7 +33237,7 @@ impl ControlClient {
             };
         }
         *catalog = updated;
-        if !stream_wildcard && let Err(error) = self.send_r2o_voice_trial_removal(&trial) {
+        if !rtc_wildcard && let Err(error) = self.send_r2o_voice_trial_removal(&trial) {
             eprintln!("временный voice-план доживёт до конца аренды: {error}");
         }
         let proof_name = match proof.proof {
@@ -33796,7 +33840,8 @@ impl ControlClient {
                 .ok()
         });
         let mut live_written_at = None;
-        let mut stream_wildcard_scan_at = std::time::Instant::now();
+        let mut rtc_wildcard_scan_at = std::time::Instant::now();
+        let mut rtc_media_clients = HashMap::<std::net::Ipv4Addr, std::time::Instant>::new();
         let mut pending_candidate_acks: HashMap<[u8; 16], PendingTcpCandidateAck> = HashMap::new();
         let mut pending_name_deletes: HashMap<[u8; 16], PendingNameProbeDeleteAck> = HashMap::new();
         let mut pending_addr_acks: HashMap<(u16, [u8; 16]), PendingAddrProbeAck> = HashMap::new();
@@ -34421,19 +34466,29 @@ impl ControlClient {
                     }
                 }
                 let r2o_now = std::time::Instant::now();
-                // Держим дикую discovery-only привязку для стримовых портов
-                // 19294–19344, пока у клиента есть голосовой поток 50000–50099.
-                // Она ставится до первого Discovery нового стримового endpoint,
-                // поэтому план применяется к самому первому пакету. Ведёт её
-                // только IPv4-контур: голосовые медиапотоки Discord идут по IPv4,
-                // а IPv6-контур не должен дублировать тот же trial.
-                if ipv6 != Some(true) && r2o_now >= stream_wildcard_scan_at {
-                    stream_wildcard_scan_at = r2o_now + std::time::Duration::from_secs(1);
-                    let clients = r2o_clients_with_voice_flow(None);
+                // Держим дикую discovery-only привязку для голосовых портов
+                // 50000–50099 и стримовых 19294–19344, пока у клиента есть
+                // голосовой поток или недавно открыт RTC WebSocket. Для голоса
+                // привязка ставится ещё на ClientHello `*.discord.media`, до
+                // первого Discovery, поэтому ТСПУ не успевает запомнить поток
+                // без плана. Ведёт её только IPv4-контур: голосовые медиапотоки
+                // Discord идут по IPv4, а IPv6-контур не должен дублировать trial.
+                if ipv6 != Some(true) && r2o_now >= rtc_wildcard_scan_at {
+                    rtc_wildcard_scan_at = r2o_now + std::time::Duration::from_secs(1);
+                    rtc_media_clients.retain(|_, seen| {
+                        r2o_now.saturating_duration_since(*seen) <= R2O_RTC_HELLO_GRACE
+                    });
+                    let voice_clients = r2o_clients_with_voice_flow(None);
+                    let mut clients = voice_clients.clone();
+                    for &client in rtc_media_clients.keys() {
+                        if !clients.contains(&client) {
+                            clients.push(client);
+                        }
+                    }
                     let stale_ids: Vec<[u8; 16]> = r2o_voice_trials
                         .iter()
                         .filter(|(_, trial)| {
-                            r2o_voice_target_is_stream_wildcard(&trial.target)
+                            r2o_voice_target_is_wildcard(&trial.target)
                                 && !clients.contains(&trial.target.client)
                         })
                         .map(|(trial_id, _)| *trial_id)
@@ -34443,7 +34498,7 @@ impl ControlClient {
                             && let Err(error) = self.retire_r2o_voice_trial(&trial)
                         {
                             eprintln!(
-                                "стримовый discovery-план {}: досрочное снятие не удалось: {error}",
+                                "RTC discovery-план {}: досрочное снятие не удалось: {error}",
                                 trial.target.client
                             );
                         }
@@ -34456,11 +34511,14 @@ impl ControlClient {
                         let existing = r2o_voice_trials
                             .iter()
                             .find(|(_, trial)| {
-                                r2o_voice_target_is_stream_wildcard(&trial.target)
+                                r2o_voice_target_is_wildcard(&trial.target)
                                     && trial.target.client == client
                             })
                             .map(|(trial_id, _)| *trial_id);
                         if let Some(trial_id) = existing {
+                            if !voice_clients.contains(&client) {
+                                continue;
+                            }
                             let renew_due = r2o_voice_trials
                                 .get(&trial_id)
                                 .is_some_and(|trial| trial.expires_at <= r2o_now + renew_before);
@@ -34468,7 +34526,7 @@ impl ControlClient {
                                 let trial = r2o_voice_trials
                                     .get(&trial_id)
                                     .cloned()
-                                    .expect("найденный стримовый trial");
+                                    .expect("найденный RTC trial");
                                 match self.renew_r2o_voice_trial(&trial) {
                                     Ok(_) => {
                                         if let Some(current) = r2o_voice_trials.get_mut(&trial_id) {
@@ -34477,23 +34535,24 @@ impl ControlClient {
                                         }
                                     }
                                     Err(error) => eprintln!(
-                                        "стримовый discovery-план {} не продлён: {error}",
+                                        "RTC discovery-план {} не продлён: {error}",
                                         client
                                     ),
                                 }
                             }
                         } else {
-                            match self.install_stream_wildcard_trial(client, r2o_now) {
-                                Ok(Some(trial)) => {
-                                    println!(
-                                        "предварительный Discord stream-план {} для портов 19294–19344 поставлен при активном voice-соединении; проверка по ответу клиента",
-                                        client
-                                    );
-                                    r2o_voice_trials.insert(trial.trial_id, trial);
-                                }
-                                Ok(None) => {}
+                            match self.ensure_r2o_rtc_wildcard_trial(
+                                &mut r2o_voice_trials,
+                                client,
+                                r2o_now,
+                            ) {
+                                Ok(true) => println!(
+                                    "предварительный Discord discovery-план {} для голосовых 50000–50099 и стримовых 19294–19344 портов поставлен при активном RTC-соединении; проверка по ответу клиента",
+                                    client
+                                ),
+                                Ok(false) => {}
                                 Err(error) => eprintln!(
-                                    "предварительный Discord stream-план {} не установлен: {error}",
+                                    "предварительный Discord discovery-план {} не установлен: {error}",
                                     client
                                 ),
                             }
@@ -36536,7 +36595,7 @@ impl ControlClient {
                         std::io::stdout().flush()?;
                         continue;
                     }
-                    let stream_wildcard = r2o_voice_target_is_stream_wildcard(&trial.target);
+                    let rtc_wildcard = r2o_voice_target_is_wildcard(&trial.target);
                     match proof.proof {
                         r2o_core::control::R2oVoiceProofKind::DiscordDiscovery { .. }
                         | r2o_core::control::R2oVoiceProofKind::StunBinding => {
@@ -36547,12 +36606,12 @@ impl ControlClient {
                                 std::io::stdout().flush()?;
                                 continue;
                             };
-                            if stream_wildcard {
+                            if rtc_wildcard {
                                 let Some(server) =
-                                    r2o_voice_proof_stream_server(&proof, trial.target.client)
+                                    r2o_voice_proof_wildcard_server(&proof, trial.target.client)
                                 else {
                                     println!(
-                                        "{proof_name}-ответ не относится к стримовому endpoint 19294–19344"
+                                        "{proof_name}-ответ не относится к голосовому или стримовому endpoint Discord"
                                     );
                                     std::io::stdout().flush()?;
                                     continue;
@@ -36561,7 +36620,7 @@ impl ControlClient {
                                     catalog,
                                     server.into(),
                                 ) {
-                                    // Этот стримовый endpoint уже подтверждён; дикая
+                                    // Этот RTC endpoint уже подтверждён; дикая
                                     // привязка остаётся для следующих потоков клиента.
                                     continue;
                                 }
@@ -36588,7 +36647,7 @@ impl ControlClient {
                                     // C `voice_confirm`: `s->confirms++` после
                                     // записи постоянной привязки.
                                     worker.record_confirmation();
-                                    if !stream_wildcard {
+                                    if !rtc_wildcard {
                                         r2o_finish_voice_trial_confirmation(
                                             &mut r2o_voice_trials,
                                             confirmed_trial.clone(),
@@ -36608,7 +36667,7 @@ impl ControlClient {
                                 }
                                 Err(error) => {
                                     eprintln!("voice-план не подтверждён: {error}");
-                                    if stream_wildcard {
+                                    if rtc_wildcard {
                                         "failed"
                                     } else {
                                         if let Err(retire_error) =
@@ -36626,7 +36685,7 @@ impl ControlClient {
                                     }
                                 }
                             };
-                            if !stream_wildcard {
+                            if !rtc_wildcard {
                                 r2o_record_voice_terminal_diagnostic(
                                     &mut diagnostics,
                                     &confirmed_trial.target,
@@ -36805,15 +36864,13 @@ impl ControlClient {
                         std::io::stdout().flush()?;
                         continue;
                     }
-                    // Ускоренный вход только для нового медиапотока при уже
-                    // установленном голосовом соединении: первый вход в канал
-                    // идёт обычным поиском и не получает предварительный план.
+                    // Первый discovery-план для голоса и стрима ставится ещё на
+                    // RTC WebSocket или дикой привязкой до первого пакета; здесь
+                    // остаётся точечный ускоренный вход нового стримового endpoint,
+                    // если дикой привязки почему-то ещё нет.
                     if let Some((_, catalog, _, _)) = &discovery
                         && !r2o_voice_target_has_active_trial(&r2o_voice_trials, &r2o_target)
-                        && !r2o_client_has_stream_wildcard_trial(
-                            &r2o_voice_trials,
-                            r2o_target.client,
-                        )
+                        && !r2o_client_has_wildcard_trial(&r2o_voice_trials, r2o_target.client)
                         && !r2o_voice_flow_has_server_replies(
                             &r2o_target,
                             r2o_flow.map(|flow| flow.client_port),
@@ -36842,7 +36899,7 @@ impl ControlClient {
                             ) {
                                 Ok(R2oVoiceTrialInstallOutcome::Installed(r2o_trial)) => {
                                     println!(
-                                        "предварительный Discord stream-план {} -> {}:{} поставлен при активном voice-соединении; проверка по ответу клиента",
+                                        "предварительный Discord discovery-план {} -> {}:{} поставлен при активном voice-соединении; проверка по ответу клиента",
                                         r2o_target.client,
                                         r2o_target.server.ip(),
                                         r2o_target.server.port()
@@ -36853,7 +36910,7 @@ impl ControlClient {
                                 }
                                 Ok(_) => {}
                                 Err(error) => eprintln!(
-                                    "предварительный Discord stream-план {} -> {}:{} не установлен: {error}",
+                                    "предварительный Discord discovery-план {} -> {}:{} не установлен: {error}",
                                     r2o_target.client,
                                     r2o_target.server.ip(),
                                     r2o_target.server.port()
@@ -38727,6 +38784,26 @@ impl ControlClient {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .note(&hello, now);
+                    if discovery.is_some()
+                        && ipv6 != Some(true)
+                        && let Some((client, server)) = r2o_rtc_websocket_peer(&hello)
+                    {
+                        rtc_media_clients.insert(client, now);
+                        match self.ensure_r2o_rtc_wildcard_trial(&mut r2o_voice_trials, client, now)
+                        {
+                            Ok(true) => println!(
+                                "предварительный Discord discovery-план {} поставлен по RTC WebSocket {}:{} до первого UDP Discovery; проверка по ответу клиента",
+                                client,
+                                server.ip(),
+                                server.port()
+                            ),
+                            Ok(false) => {}
+                            Err(error) => eprintln!(
+                                "предварительный Discord discovery-план {} по RTC WebSocket не установлен: {error}",
+                                client
+                            ),
+                        }
+                    }
                 }
                 if hello.key[37] == 17
                     && hello.shape == Some(SHAPE_QUIC)
@@ -81587,14 +81664,82 @@ group_block_proven: false,
             client: "192.0.2.10".parse().unwrap(),
             server: std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0),
         };
-        proof.key[35..37].copy_from_slice(&19_337_u16.to_be_bytes());
-        assert!(r2o_voice_proof_matches_target(&proof, wildcard));
-        assert_eq!(
-            super::r2o_voice_proof_stream_server(&proof, wildcard.client),
-            Some("198.51.100.20:19337".parse().unwrap())
-        );
-        proof.key[35..37].copy_from_slice(&50_004_u16.to_be_bytes());
+        for port in [19_337_u16, 50_004] {
+            proof.key[35..37].copy_from_slice(&port.to_be_bytes());
+            assert!(r2o_voice_proof_matches_target(&proof, wildcard));
+            assert_eq!(
+                super::r2o_voice_proof_wildcard_server(&proof, wildcard.client),
+                Some(std::net::SocketAddrV4::new(
+                    "198.51.100.20".parse().unwrap(),
+                    port
+                ))
+            );
+        }
+        proof.key[35..37].copy_from_slice(&8080_u16.to_be_bytes());
         assert!(!r2o_voice_proof_matches_target(&proof, wildcard));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rtc_websocket_hello_ставит_дикий_план_до_первого_discovery() {
+        use std::net::Ipv4Addr;
+
+        let mut key = [0; r2o_core::control::KEY_LEN];
+        key[0] = 4;
+        key[1..5].copy_from_slice(&[192, 0, 2, 10]);
+        key[17..21].copy_from_slice(&[198, 51, 100, 20]);
+        key[33..35].copy_from_slice(&51_234_u16.to_be_bytes());
+        key[35..37].copy_from_slice(&443_u16.to_be_bytes());
+        key[37] = 6;
+        let hello = |host: &[u8], client_is_low: Option<bool>, port: u16| {
+            let mut key = key;
+            key[35..37].copy_from_slice(&port.to_be_bytes());
+            r2o_core::control::HelloEvent {
+                key,
+                host: Some(host.to_vec()),
+                shape: Some(SHAPE_MODERN),
+                r2o_wire_len: None,
+                quic_snapshot: None,
+                tcp_has_timestamp: None,
+                tcp_client_is_low: client_is_low,
+            }
+        };
+        assert_eq!(
+            super::r2o_rtc_websocket_peer(&hello(b"weu.discord.media", Some(true), 443)),
+            Some((
+                Ipv4Addr::new(192, 0, 2, 10),
+                "198.51.100.20:443".parse().unwrap()
+            ))
+        );
+        assert_eq!(
+            super::r2o_rtc_websocket_peer(&hello(
+                b"c-ams08-b5ffdbb1.discord.media",
+                Some(true),
+                8443
+            )),
+            Some((
+                Ipv4Addr::new(192, 0, 2, 10),
+                "198.51.100.20:8443".parse().unwrap()
+            ))
+        );
+        assert!(super::r2o_rtc_websocket_peer(&hello(b"example.com", Some(true), 443)).is_none());
+        assert!(super::r2o_rtc_websocket_peer(&hello(b"weu.discord.media", None, 443)).is_none());
+        assert!(
+            super::r2o_rtc_websocket_peer(&hello(b"weu.discord.media", Some(true), 444)).is_none()
+        );
+        // Разворот направления: клиент занимает старший конец ключа.
+        let mut reversed = hello(b"weu.discord.media", Some(false), 443);
+        reversed.key[1..5].copy_from_slice(&[198, 51, 100, 20]);
+        reversed.key[17..21].copy_from_slice(&[192, 0, 2, 10]);
+        reversed.key[33..35].copy_from_slice(&443_u16.to_be_bytes());
+        reversed.key[35..37].copy_from_slice(&51_234_u16.to_be_bytes());
+        assert_eq!(
+            super::r2o_rtc_websocket_peer(&reversed),
+            Some((
+                Ipv4Addr::new(192, 0, 2, 10),
+                "198.51.100.20:443".parse().unwrap()
+            ))
+        );
     }
 
     #[cfg(unix)]
