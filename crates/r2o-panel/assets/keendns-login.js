@@ -3,7 +3,22 @@ const password = document.getElementById("keendns-login-password");
 const message = document.getElementById("keendns-login-message");
 const submit = form.querySelector("button");
 
-if (location.protocol === "https:" || location.hostname === "localhost" || location.hostname.startsWith("[") || /^[0-9.]+$/.test(location.hostname)) {
+async function enableLogin() {
+  if (location.protocol !== "https:") {
+    message.textContent = "HTTP не шифрует ключ. Используйте VPN или HTTPS.";
+    if (location.hostname !== "localhost" && !location.hostname.startsWith("[") && !/^[0-9.]+$/.test(location.hostname)) {
+      try {
+        const response = await fetch("/api/status", { cache: "no-store", redirect: "error" });
+        if (response.status !== 401 || response.headers.get("X-R2O-Panel") !== "key") {
+          message.textContent = "Для входа по паролю KeenDNS нужен HTTPS.";
+          return;
+        }
+      } catch {
+        message.textContent = "Не удалось проверить режим входа. Обновите страницу.";
+        return;
+      }
+    }
+  }
   submit.disabled = false;
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -26,6 +41,5 @@ if (location.protocol === "https:" || location.hostname === "localhost" || locat
       submit.disabled = false;
     }
   });
-} else {
-  message.textContent = "Откройте панель по HTTPS через защищённый прокси.";
 }
+enableLogin();

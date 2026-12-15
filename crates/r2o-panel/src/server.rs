@@ -497,10 +497,14 @@ fn route_request(config: &Config, request: Request<'_>, stream: Option<&TcpStrea
         return text_response(405, "method not allowed\n");
     }
     if request.path == "/api/status" {
-        return api_status(config, request.query);
+        return api_status(config, request.query, false);
     }
+    panel_asset(config, &request)
+}
+
+fn panel_asset(config: &Config, request: &Request<'_>) -> Response {
     if request.path == "/" {
-        return static_asset(config, &request, "index.html", "text/html; charset=utf-8");
+        return static_asset(config, request, "index.html", "text/html; charset=utf-8");
     }
     for (route, file, content_type) in [
         ("/assets/favicon.svg", "favicon.svg", "image/svg+xml"),
@@ -630,7 +634,7 @@ fn route_request(config: &Config, request: Request<'_>, stream: Option<&TcpStrea
         ),
     ] {
         if request.path == route {
-            return static_asset(config, &request, file, content_type);
+            return static_asset(config, request, file, content_type);
         }
     }
     text_response(404, "not found\n")
@@ -1139,7 +1143,7 @@ fn diagnostics_control(dir: &Path, action: &str) -> std::io::Result<()> {
     }
 }
 
-fn api_status(config: &Config, query: &str) -> Response {
+fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
     let live_bytes = read_regular_file(&config.live_path, LIVE_STATUS_MAX).ok();
     let mut live_revision = live_bytes.as_deref().and_then(catalog_revision);
     let mut live = live_bytes
@@ -1235,7 +1239,7 @@ fn api_status(config: &Config, query: &str) -> Response {
         && live_fresh
         && engine_pid.is_some()
         && controller_running;
-    let (knowledge, revision, unchanged) = match live {
+    let (mut knowledge, revision, unchanged) = match live {
         Some(mut value) => {
             let revision = live_revision;
             let unchanged = revision
@@ -1259,29 +1263,40 @@ fn api_status(config: &Config, query: &str) -> Response {
         }
         None => unavailable_knowledge(),
     };
-    let mut snapshot = snapshot(
-        config,
-        linked,
-        have_catalog,
-        live_fresh,
-        engine_pid.is_some(),
-        controller_running,
-    );
-    let meta_searches: Vec<_> = knowledge["searches"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|search| {
-            let product = r2o_core::meta::product(search["target"].as_str()?)?;
-            Some(json!({
-                "product":product,"host":search["target"],"phase":search["phase"],
-                "plan":search["plan"],"last_result":search["last_result"],
-                "application":search["application"],"transport":search["transport"],
-            }))
+    // Build the overview from counters, not a redacted copy of a live report.
+    // Unknown fields, host names, configuration and per-process IDs stay private.
+    let mut snapshot = if monitor {
+        json!({
+            "monitor_only":true, "controls_enabled":false, "mode":config.mode,
+            "engine_running":engine_pid.is_some(), "controller_running":controller_running,
+            "live_fresh":live_fresh
         })
-        .take(20)
-        .collect();
-    snapshot["meta_protection"]["searches"] = json!(meta_searches);
+    } else {
+        let mut snapshot = snapshot(
+            config,
+            linked,
+            have_catalog,
+            live_fresh,
+            engine_pid.is_some(),
+            controller_running,
+        );
+        let meta_searches: Vec<_> = knowledge["searches"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|search| {
+                let product = r2o_core::meta::product(search["target"].as_str()?)?;
+                Some(json!({
+                    "product":product,"host":search["target"],"phase":search["phase"],
+                    "plan":search["plan"],"last_result":search["last_result"],
+                    "application":search["application"],"transport":search["transport"],
+                }))
+            })
+            .take(20)
+            .collect();
+        snapshot["meta_protection"]["searches"] = json!(meta_searches);
+        snapshot
+    };
     snapshot["cpu_history"] = config
         .cpu_history
         .lock()
@@ -1292,10 +1307,50 @@ fn api_status(config: &Config, query: &str) -> Response {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .snapshot(config);
+    if monitor {
+        if let Some(rows) = snapshot["memory"]["components"].as_array_mut() {
+            for row in rows {
+                if let Some(fields) = row.as_object_mut() {
+                    fields.remove("identity");
+                }
+            }
+        }
+        let active = knowledge["searches"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| {
+                row["completed_at"].is_null()
+                    && row["phase"] != "подтверждено, смотрим живой трафик"
+            })
+            .count();
+        let mut counters = json!({"linked":linked,"active_searches":active,"measurements":{}});
+        for name in ["confirms", "probes_used", "client_unfit"] {
+            if knowledge[name].is_number() {
+                counters[name] = knowledge[name].clone();
+            }
+        }
+        for name in [
+            "limit",
+            "active",
+            "cpu_usage_pct",
+            "busiest_core_usage_pct",
+            "scheduler_cpu_reserve_pct",
+            "free_pct",
+            "discovery_queued",
+            "worker_threads_finishing",
+        ] {
+            let value = &knowledge["measurements"][name];
+            if value.is_number() {
+                counters["measurements"][name] = value.clone();
+            }
+        }
+        knowledge = counters;
+    }
     let mut result = serde_json::Map::new();
     result.insert("snapshot".into(), snapshot);
     result.insert("knowledge".into(), knowledge);
-    if let Some(revision) = revision {
+    if !monitor && let Some(revision) = revision {
         result.insert("catalog_revision".into(), Value::String(revision));
         result.insert("catalog_unchanged".into(), Value::Bool(unchanged));
     }
@@ -3817,12 +3872,24 @@ mod http_tests {
         let config = Config {
             keenetic: true,
             panel_listen: backend.clone(),
+            live_path: root.join("live"),
             mode: "off".into(),
             control_enabled: true,
             manager_root: root.clone(),
             state_dir: root.join("state"),
             ..Config::default()
         };
+        fs::write(
+            &config.live_path,
+            json!({
+                "groups": [{"name":"hidden.example"}], "boxes": [], "confirms":12,
+                "searches":[{"target":"hidden.example"},{"completed_at":12}],
+                "access_key":"hidden.example","client_unfit":"hidden.example",
+                "measurements":{"active":2,"cpu_usage_pct":{"data":"hidden.example"}}
+            })
+            .to_string(),
+        )
+        .unwrap();
         let access = |value: &str| {
             r2o_write_config_atomically(
                 &root.join("state/panel-access.json"),
@@ -3841,12 +3908,70 @@ mod http_tests {
         let page = "X-R2O-Origin: https://r2o.home.keenetic.pro\r\n";
         let post = "POST /api/control/start";
         let status = "GET /api/status";
-        assert_eq!(send(status, &backend, ip, "").status, 403);
+        let default_status = if cfg!(feature = "keenetic") { 200 } else { 403 };
+        assert_eq!(send(status, &backend, ip, "").status, default_status);
         assert_eq!(send("GET /api/update", &backend, "", "").status, 200);
         assert_eq!(
             send("GET /", &backend, "Sec-Fetch-Site: none\r\n", "").status,
-            403
+            default_status
         );
+        if cfg!(feature = "keenetic") {
+            for host in [public, &backend] {
+                for proxy in [ip, ""] {
+                    assert_eq!(send("GET /", host, proxy, "").status, 200);
+                    assert_eq!(send("GET /assets/panel.js", host, proxy, "").status, 200);
+                    let response = send("GET /api/status?catalog_revision=fake", host, proxy, "");
+                    assert_eq!(response.status, 200);
+                    assert!(
+                        response
+                            .headers
+                            .iter()
+                            .any(|(k, v)| k == "Cache-Control" && v == "no-store")
+                    );
+                    let data: Value = serde_json::from_slice(&response.body).unwrap();
+                    assert_eq!(data["snapshot"]["monitor_only"], true);
+                    assert_eq!(data["snapshot"]["controls_enabled"], false);
+                    assert_eq!(data["knowledge"]["confirms"], 12);
+                    assert_eq!(data["knowledge"]["active_searches"], 1);
+                    assert_eq!(data["knowledge"]["measurements"]["active"], 2);
+                    assert!(data.get("catalog_revision").is_none());
+                    assert!(data["snapshot"].get("memory").is_some());
+                    let raw = String::from_utf8_lossy(&response.body);
+                    for field in [
+                        "hidden.example",
+                        "identity",
+                        "access_key",
+                        "panel_listen",
+                        "boxes",
+                        "groups",
+                    ] {
+                        assert!(!raw.contains(&format!("\"{field}\"")), "{field}");
+                    }
+                    for path in [
+                        post,
+                        "POST /api/panel/login",
+                        "GET /api/diagnostics",
+                        "GET /api/panel/access",
+                        "GET /api/panel/rci-token",
+                        "GET /api/exclusions",
+                        "GET /api/telegram/history",
+                        "GET /tunnel/stats",
+                        "POST /api/status",
+                    ] {
+                        assert_eq!(
+                            send(path, host, &format!("{proxy}{page}"), "").status,
+                            403,
+                            "{path}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(send("GET /api/update", &backend, ip, "").status, 403);
+            access("{}");
+            assert_eq!(send(status, &backend, ip, "").status, 403);
+            access(r#"{"networks":"10.8.0.2","without_key":true}"#);
+            assert_eq!(send(status, &backend, ip, "").status, 403);
+        }
         access(r#"{"any_network":true,"without_key":true}"#);
         for host in [public, &backend] {
             for proxy in [
@@ -3915,9 +4040,13 @@ mod http_tests {
             cookie.split(';').next().unwrap()
         );
         assert_eq!(send(post, &backend, &headers, "").status, 409);
+        let plain_hop = headers.replace(ip, "");
+        assert_eq!(send(status, &backend, &plain_hop, "").status, 200);
+        assert_eq!(send(post, &backend, &plain_hop, "").status, 409);
         let renamed = headers.replace("__Host-r2o-panel=", "r2o-vpn=");
         assert_eq!(send(status, &backend, &renamed, "").status, 401);
         access("null");
+        assert_eq!(send(status, &backend, &headers, "").status, default_status);
         assert_eq!(send(post, &backend, &headers, "").status, 403);
         assert_eq!(send(post, &backend, page, "").status, 403);
         fs::remove_dir_all(root).unwrap();
@@ -3945,12 +4074,12 @@ mod http_tests {
         assert_eq!(handle_request(&config, setup).status, 200);
         assert_eq!(handle_request_at(&config, setup, Some(&proxy)).status, 403);
         let remote = b"GET / HTTP/1.1\r\nHost: r2o.home.keenetic.pro\r\n\r\n";
-        assert_eq!(handle_request_at(&config, remote, Some(&proxy)).status, 403);
+        assert_eq!(handle_request_at(&config, remote, Some(&proxy)).status, 200);
         let rewritten =
             b"GET / HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nX-Forwarded-Proto: https\r\n\r\n";
         assert_eq!(
             handle_request_at(&config, rewritten, Some(&proxy)).status,
-            403
+            200
         );
         let enable = b"POST /api/panel/keendns HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nOrigin: http://127.0.0.1:8090\r\nContent-Type: application/json\r\n\r\n{\"host\":\"r2o.home.keenetic.pro\",\"password\":\"long-password-129\"}";
         assert_eq!(handle_request(&config, enable).status, 403);

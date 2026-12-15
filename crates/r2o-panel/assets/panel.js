@@ -298,7 +298,7 @@
     var m = {
       snap: snap, k: k, linked: linked, engine: engine,
       fresh: snap.live_fresh !== false,
-      searches: searches, hunting: active.length,
+      searches: searches, hunting: snap.monitor_only ? num(k.active_searches) : active.length,
       running: searches.filter(function (s) { return s.phase !== DISCOVERY_QUEUED; }),
       queued: searches.filter(function (s) { return s.phase === DISCOVERY_QUEUED; }),
       groups: list(k.groups), boxes: list(k.boxes),
@@ -312,6 +312,7 @@
       m.lede = m.snap.mode === "off"
         ? "В конфигурации задан режим MODE=off. Трафик не читается и обходы не применяются."
         : "Трафик не читается, подбор не идёт, сохранённые обходы не применяются. Каталог ниже — последнее сохранённое состояние.";
+      if (snap.monitor_only) m.lede = "Движок остановлен. Обходы не применяются.";
     } else if (!linked) {
       m.tone = "bad"; m.lamp = "warn";
       m.headline = ["Данные о поисках ", "недоступны"];
@@ -735,7 +736,7 @@
       restore.hidden = !value;
     }
     function layout() {
-      var compact = mobile.matches && !!tools.showPopover;
+      var compact = !self.monitorOnly && mobile.matches && !!tools.showPopover;
       more.hidden = !compact;
       tools.toggleAttribute("popover", compact);
       self.$(compact ? "nav-options" : "mast").appendChild(theme);
@@ -1221,10 +1222,10 @@
         if (Motion.g) Motion.g.killTweensOf(self.$("update-state"));
         var state = self.$("update-state");
         if (state && state.style) { state.style.opacity = ""; state.style.transform = ""; }
-      } else { self.poll(); self.pollUpdates(); }
+      } else { self.poll(); if (self.status) self.pollUpdates(); }
     });
     doc.addEventListener("keydown", function (e) {
-      if (e.isComposing || e.defaultPrevented || doc.querySelector("dialog[open]")) return;
+      if (!self.status || self.monitorOnly || e.isComposing || e.defaultPrevented || doc.querySelector("dialog[open]")) return;
       if (e.key === "Escape" && self.armed) { self.armed = null; self.renderActions(); }
       if ((e.ctrlKey || e.metaKey) && (e.key === "k" || e.key === "K")) {
         e.preventDefault();
@@ -1237,16 +1238,26 @@
         input.focus();
       }
     });
-    this.initLayout();
-    this.initRouter();
-    if (this.$("warp-install")) this.warp = new WarpPackage(this);
-    this.initCommand();
+    // Resolve the role before following a deep link or polling private APIs.
+    this.initView = function () {
+      self.doc.body.toggleAttribute("data-monitor", self.monitorOnly);
+      self.initLayout();
+      if (self.monitorOnly) {
+        var summary = doc.querySelector(".memory-summary-link");
+        summary.removeAttribute("href");
+        summary.removeAttribute("title");
+        return;
+      }
+      self.initRouter();
+      if (self.$("warp-install")) self.warp = new WarpPackage(self);
+      self.initCommand();
+      self.initUpdates();
+      self.checkUpdates(false);
+    };
     this.drawMark();
     this.poll();
-    this.initUpdates();
-    this.checkUpdates(false);
     win.setInterval(function () { if (!doc.hidden) self.poll(true); }, POLL_MS);
-    win.setInterval(function () { if (!doc.hidden) self.pollUpdates(true); }, POLL_MS);
+    win.setInterval(function () { if (!doc.hidden && self.status) self.pollUpdates(true); }, POLL_MS);
     win.setInterval(function () { self.tick(); }, 1000);
   };
 
@@ -1282,6 +1293,10 @@
           data.knowledge.groups = self.status.knowledge.groups;
         }
         self.catalogRevision = typeof data.catalog_revision === "string" ? data.catalog_revision : null;
+        var monitor = !!(data.snapshot && data.snapshot.monitor_only);
+        if (self.status && monitor !== self.monitorOnly) return self.win.location.reload();
+        self.monitorOnly = monitor;
+        if (!self.status && self.initView) self.initView();
         self.status = data;
         self.received = Date.now();
         self.lastOk = self.received;
@@ -1397,7 +1412,7 @@
   App.prototype.pollUpdates = function (scheduled) {
     var self = this;
     var body = this.$("updates-body");
-    if (this.doc.hidden || this.updateInflight || !body) return Promise.resolve();
+    if (this.monitorOnly || this.doc.hidden || this.updateInflight || !body) return Promise.resolve();
     var controlState = this.m && this.m.snap.control_state;
     var showingInstall = body.dataset && body.dataset.install === "install";
     var idle = !this.updatePending && !this.updateFailed &&
@@ -1666,10 +1681,10 @@
     if (global.R2oPanelMotion) global.R2oPanelMotion.countTo(element, value, format, instant);
     else if (element.firstChild.data !== format(value)) element.firstChild.data = format(value);
   }
-  function memoryComponent(doc, id) {
+  function memoryComponent(doc, id, monitor) {
     var item = el(doc, "li", "memory-component");
     var link = el(doc, "a", "memory-component-link");
-    link.href = id === "warp" ? "#warp" : "#diagnostics";
+    if (!monitor) link.href = id === "warp" ? "#warp" : "#diagnostics";
     if (id !== "warp") link.dataset.memoryProcess = "r2o-" + id;
     var iconWrap = el(doc, "span", "memory-component-icon");
     var svg = svgEl(doc, "svg", { viewBox: "0 0 24 24", "aria-hidden": "true" });
@@ -1677,7 +1692,7 @@
     svg.appendChild(svgEl(doc, "use", { href: "#i-" + (known ? id : "memory") }));
     var label = known ? MEMORY_COMPONENT_NAMES[id] : id;
     var name = el(doc, "span", "memory-component-name", label);
-    link.title = id === "warp" ? "Открыть WARP" : "Открыть диагностику памяти · " + label;
+    if (!monitor) link.title = id === "warp" ? "Открыть WARP" : "Открыть диагностику памяти · " + label;
     var instances = el(doc, "small", "memory-instances", "×1");
     name.appendChild(instances);
     var value = el(doc, "span", "memory-component-value", "—");
@@ -1735,7 +1750,7 @@
       current.add(id);
       var view = views.get(id);
       if (!view) {
-        view = memoryComponent(doc, id);
+        view = memoryComponent(doc, id, m.snap.monitor_only);
         views.set(id, view);
       }
       if (target.children[index] !== view.item) target.insertBefore(view.item, target.children[index] || null);
@@ -1934,6 +1949,7 @@
     this.renderMast(m);
     this.renderNotice();
     this.renderNow(m);
+    if (this.monitorOnly) return this.renderOverviewMemory(m);
     this.renderRecipes(m);
     this.renderCatalog(false);
     this.renderTelegram(m);
@@ -1993,6 +2009,7 @@
     var box = this.$("engine-actions");
     if (!m) return;
     this.renderEngineStatus(m);
+    if (this.monitorOnly) return;
     var snap = m.snap;
     var busy = snap.control_state === "running" || !!this.pending;
     var key = JSON.stringify([snap.controls_enabled, m.engine, busy, this.pending, this.armed, snap.mode]);
@@ -3061,6 +3078,10 @@
     } else if (this.m && this.m.engine && !this.m.fresh) {
       tone = "warn"; parts = [el(doc, "span", "", "Цифры в обзоре показаны по последнему полученному снимку.")];
     }
+    if (!parts && this.monitorOnly) {
+      tone = "info";
+      parts = [el(doc, "b", "", "Только просмотр."), " Для управления включите «Доступ из любых сетей» в разделе «Система» из домашней сети."];
+    }
     if (!parts) {
       if (n.hidden || n.__closing) return;
       if (Motion.on()) {
@@ -3108,7 +3129,7 @@
     var current = unavailable || !m.engine || !m.linked ? null : m;
     this.renderDiscoveryMetrics(current);
 
-    this.renderSearches(m);
+    if (!this.monitorOnly) this.renderSearches(m);
   };
 
   function discoveryMotion(node) {
@@ -3447,7 +3468,7 @@
   };
 
   App.prototype.renderDiscoveryMetrics = function (m) {
-    var doc = this.doc, root = this.$("overview-metrics");
+    var doc = this.doc, root = this.$("overview-metrics"), monitor = this.monitorOnly;
     var meas = m && m.k.measurements || {};
     var limit = num(meas.limit), active = num(meas.active);
     function percent(value) {
@@ -3466,8 +3487,8 @@
     if (!root.children.length) {
       [["Поиски"], ["Замеры"], ["В очереди"], ["Подтверждения", "boxes"], ["Зонды", "diagnostics"], ["План не подошёл", "diagnostics"]]
         .forEach(function (item, index) {
-          var jump = index === 0 || index === 2;
-          var card = el(doc, jump ? "button" : item[1] ? "a" : "div", "metric-card");
+          var jump = !monitor && (index === 0 || index === 2);
+          var card = el(doc, jump ? "button" : !monitor && item[1] ? "a" : "div", "metric-card");
           if (jump) {
             card.type = "button";
             card.title = index === 2 ? "Перейти к очереди" : "Перейти к живым поискам";
@@ -3489,7 +3510,7 @@
               target.scrollIntoView({ block: "start", behavior: Motion.on() ? "smooth" : "auto" });
             });
           }
-          if (item[1]) card.href = "#" + item[1];
+          if (!monitor && item[1]) card.href = "#" + item[1];
           if (index === 3) card.title = "Подтверждённые привязки за время работы контроллера";
           if (index === 4) card.title = "Зонды за время работы контроллера";
           var value = el(doc, "span", "metric-value");
@@ -7254,8 +7275,8 @@
         (data.without_key ? "Вход без ключа · " : "Вход по ключу · ") + data.networks.split("\n").join(", ") :
         external.checked ? "Чтобы указать список IP, выключите доступ из любых сетей." : "Выключено";
       externalNote.textContent = external.checked ?
-        (data.without_key ? "Включено без ключа. Любой, кто откроет панель, сможет менять настройки." : "Вход по ключу R2O. Выключатель закроет доступ через прокси, включая KeenDNS. Чтобы убрать только запрос ключа, используйте кнопку ниже.") :
-        toggle.checked ? "Чтобы разрешить любой IP, выключите доступ по списку." : "Выключено";
+        (data.without_key ? "Включено без ключа. Любой, кто откроет панель, сможет менять настройки." : "Ключ R2O нужен во всех сетях, в том числе дома. Чтобы убрать запрос ключа и сохранить управление, нажмите «Отключить только ключ».") :
+        toggle.checked ? "Сначала выключите доступ по списку IP." : data.keenetic ? "Без других настроек через KeenDNS и VPN доступен только обзор." : "Выключено";
     }
     function bindAccess(prefix, button, popup, field, message) {
       var any = button === external;

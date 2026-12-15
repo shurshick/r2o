@@ -291,6 +291,20 @@ pub(super) fn route(
     if proxied { private(response) } else { response }
 }
 
+// A monitor has a separate allowlist: several other GET endpoints expose
+// configuration, per-client activity or downloadable reports.
+fn monitor(config: &Config, request: &Request<'_>) -> Response {
+    if request.method != "GET" || !request.unique_header("Host").is_some_and(valid_authority) {
+        return denied();
+    }
+    private(match request.path {
+        "/api/status" => super::api_status(config, "", true),
+        "/" => super::panel_asset(config, request),
+        path if path.starts_with("/assets/") => super::panel_asset(config, request),
+        _ => return denied(),
+    })
+}
+
 fn restrict(
     config: &Config,
     request: &mut Request<'_>,
@@ -323,8 +337,6 @@ fn restrict(
         Err(_) => return Some(denied()),
     };
     let any = access.as_ref().is_some_and(|v| v["any_network"] == true);
-    // A local KeenDNS upstream may receive only the router's own Host.
-    // Browser metadata can require stronger checks, never prove LAN access.
     let proxied = proxy_header
         || public_host && (stream.is_some() || any)
         || !any
@@ -332,7 +344,14 @@ fn restrict(
                 || request
                     .header("X-R2O-Origin")
                     .is_some_and(|origin| origin.starts_with("https://")));
-    if !any && (proxied || config.keenetic && dns_host.is_some()) {
+    // KeenDNS can also omit every proxy header. Never treat a request coming
+    // back from the router itself as a browser with LAN management rights.
+    let router_proxy = cfg!(feature = "keenetic") && config.keenetic && local_proxy;
+    if !any && (proxied || router_proxy || config.keenetic && dns_host.is_some()) {
+        // The manager's loopback readiness check needs no update data.
+        if router_proxy && !proxied && request.method == "GET" && request.path == "/api/update" {
+            return Some(private(json_response(200, &json!({}))));
+        }
         let legacy = if cfg!(feature = "keenetic") && config.keenetic {
             match Access::load(config) {
                 Ok(access) => access,
@@ -359,7 +378,11 @@ fn restrict(
                     .eq_ignore_ascii_case(&access.host)
             })
         });
-        if exact || proxied {
+        if router_proxy && access.is_none() && legacy.as_ref().is_none_or(|a| a.password.is_none())
+        {
+            return Some(monitor(config, request));
+        }
+        if exact || proxied || router_proxy {
             let Some(password) = legacy
                 .as_ref()
                 .filter(|_| exact && local_proxy && !setup)
@@ -384,7 +407,9 @@ fn restrict(
         return Some(denied());
     }
     let mut peer = None;
-    if !proxied && let Some(stream) = stream {
+    // Use the actual TCP peer consistently for keyed sessions, even when a
+    // proxy supplies forwarding headers only on some of the requests.
+    if let Some(stream) = stream {
         let (Ok(client), Ok(local)) = (stream.peer_addr(), stream.local_addr()) else {
             return Some(denied());
         };
@@ -401,6 +426,11 @@ fn restrict(
                 return check_access(config, request, value, peer);
             }
             if !same_lan(config, ip, local) {
+                if vpn_monitor(config, access.as_ref(), ip, local)
+                    && warp::panel_host(config, request, Some(stream))
+                {
+                    return Some(monitor(config, request));
+                }
                 return Some(denied());
             }
         }
@@ -497,11 +527,24 @@ fn require_login(
             "panel.css",
             "text/css; charset=utf-8",
         )),
+        ("GET", "/api/status") if request.any_network => {
+            error(401, "Войдите в панель").header("X-R2O-Panel", "key")
+        }
         ("GET", "/api/update") => {
             error(401, "Войдите в панель").header("X-R2O-Panel", "login-required")
         }
         _ => error(401, "Войдите в панель"),
     })
+}
+
+// Only after checking the configured VPN list and ruling out a LAN client.
+// Never infer a VPN address from any of the forwarded headers.
+fn vpn_monitor(config: &Config, access: Option<&Value>, peer: IpAddr, local: IpAddr) -> bool {
+    cfg!(feature = "keenetic")
+        && config.keenetic
+        && access.is_none()
+        && private_ip(peer)
+        && private_ip(local)
 }
 
 fn private_ip(ip: IpAddr) -> bool {
@@ -994,7 +1037,9 @@ fn login(
     // A proxy can rewrite Host and omit the external scheme. The browser
     // sends its own origin on login, even if subsequent GETs contain neither.
     let secure = if request.any_network
-        && let Some(origin) = request.unique_header("X-R2O-Origin")
+        && let Some(origin) = request
+            .unique_header("X-R2O-Origin")
+            .or_else(|| request.unique_header("Origin"))
     {
         origin.starts_with("https://")
     } else {
@@ -1088,6 +1133,36 @@ pub(super) fn legacy_fixture(config: &Config) {
         "fixture",
     )
     .unwrap();
+}
+
+#[cfg(feature = "keenetic")]
+#[test]
+fn vpn_monitor_is_private_and_never_relaxes_an_explicit_policy() {
+    let mut config = Config {
+        keenetic: true,
+        ..Config::default()
+    };
+    let policy = json!({"networks":"10.8.0.2","without_key":true});
+    for (peer, local) in [
+        ("10.8.0.3", "192.168.1.1"),
+        ("100.72.0.2", "172.20.0.1"),
+        ("fd42:abcd::2", "fd42::1"),
+    ] {
+        let (peer, local) = (peer.parse().unwrap(), local.parse().unwrap());
+        assert!(vpn_monitor(&config, None, peer, local));
+        assert!(!vpn_monitor(&config, Some(&policy), peer, local));
+    }
+    let lan = "192.168.1.1".parse().unwrap();
+    let wan = "198.51.100.1".parse().unwrap();
+    assert!(!vpn_monitor(&config, None, wan, lan));
+    assert!(!vpn_monitor(&config, None, lan, wan));
+    config.keenetic = false;
+    assert!(!vpn_monitor(
+        &config,
+        None,
+        "10.8.0.3".parse().unwrap(),
+        lan
+    ));
 }
 
 #[test]

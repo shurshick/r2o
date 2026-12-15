@@ -22,7 +22,7 @@
   <script src="/assets/diagnostics.js" defer></script>
   <script src="/assets/panel-motion.js" defer></script>
 </head>
-<body>
+<body data-monitor>
 <a class="skip" href="#app">К содержимому</a>
 
 <svg class="svg-defs" aria-hidden="true" focusable="false">
@@ -361,7 +361,7 @@
         </div>
       </section>
 
-      <section class="sheet" id="boxes" data-screen="boxes" data-title="Обходы" data-kicker="Каталог" aria-labelledby="boxes-title">
+      <section class="sheet" id="boxes" data-screen="boxes" data-title="Обходы" data-kicker="Каталог" aria-labelledby="boxes-title" hidden>
         <header class="screen-head">
           <div class="screen-head-copy">
             <span class="kicker">Каталог</span>
@@ -502,14 +502,14 @@
         </details>
       </section>
 
-      <section class="sheet" id="telegram" data-screen="telegram" data-title="Telegram-прокси" data-short-title="Telegram" data-kicker="Сервисы" aria-labelledby="telegram-title">
+      <section class="sheet" id="telegram" data-screen="telegram" data-title="Telegram-прокси" data-short-title="Telegram" data-kicker="Сервисы" aria-labelledby="telegram-title" hidden>
         <h2 class="visually-hidden" id="telegram-title">Telegram-прокси</h2>
         <div class="tg-proxy" id="telegram-body"><p class="empty" role="status">Ждём данные Telegram…</p></div>
       </section>
 
       <section class="sheet" id="warp" data-screen="warp" data-title="WARP" data-kicker="Сервисы" data-unavailable aria-labelledby="warp-title" hidden></section>
 
-      <section class="sheet" id="updates" data-screen="updates" data-title="Обновления" data-kicker="Сервисы" aria-labelledby="updates-title">
+      <section class="sheet" id="updates" data-screen="updates" data-title="Обновления" data-kicker="Сервисы" aria-labelledby="updates-title" hidden>
         <h2 class="visually-hidden" id="updates-title">Обновления</h2>
         <div id="updates-body" class="upd" data-mode="loading">
           <section class="release-hero">
@@ -584,7 +584,7 @@
         </div>
       </section>
 
-      <section class="sheet" id="diagnostics" data-screen="diagnostics" data-title="Система" data-kicker="Управление" aria-labelledby="diagnostics-title">
+      <section class="sheet" id="diagnostics" data-screen="diagnostics" data-title="Система" data-kicker="Управление" aria-labelledby="diagnostics-title" hidden>
         <h2 class="visually-hidden" id="diagnostics-title" tabindex="-1">Система</h2>
         <section class="diag-history" aria-labelledby="diagnostic-history-title">
           <header class="diag-collector">
@@ -848,7 +848,7 @@
             <div>
               <h3 id="access-title">Удалённый доступ</h3>
               <label for="access-switch">Доступ по списку IP и подсетей</label>
-              <p id="access-hint" class="diag-history-note">Для WireGuard, SSTP и OpenVPN. Укажите IP устройства в VPN или разрешите вход всем клиентам одной подсети.</p>
+              <p id="access-hint" class="diag-history-note">Разрешите управление только выбранным клиентам VPN. Укажите их IP или подсеть в SSTP, WireGuard или OpenVPN.</p>
             </div>
             <input id="access-switch" aria-describedby="access-hint access-state" class="tg-mode-switch" type="checkbox" role="switch" aria-haspopup="dialog" disabled>
             <p class="diag-history-note" id="access-state" role="status"></p>
@@ -858,7 +858,7 @@
             <div>
               <h3 id="external-title">Критически опасные настройки</h3>
               <label for="external-switch">Доступ из любых сетей</label>
-              <p id="external-hint" class="diag-history-note">Подходит для KeenDNS, Cloudflare Tunnel и прямого входа с любого IP. R2O не открывает порты в интернет.</p>
+              <p id="external-hint" class="diag-history-note">Управляйте R2O с любого IP по адресу или доменному имени панели. Можно подключиться напрямую, через VPN, KeenDNS, Cloudflare Tunnel или другой прокси. R2O не открывает порты на WAN.</p>
               <details class="access-guide">
                 <summary>Как подключить панель через прокси</summary>
                 <p><strong>KeenDNS.</strong> Добавьте веб-приложение в настройках KeenDNS. Выберите сам роутер, протокол HTTP и порт панели (обычно 8090). Разрешите вход нужным пользователям и откройте поддомен по HTTPS.</p>
@@ -928,7 +928,7 @@
 <dialog class="tg-worker-dialog sys-danger sys-critical" id="external-dialog" aria-labelledby="external-heading" aria-describedby="external-warning">
   <h2 id="external-heading">Разрешить вход из любых сетей?</h2>
   <form id="external-form" autocomplete="off">
-    <p id="external-warning" class="tg-worker-intro"><strong>Ограничений по IP не будет.</strong> Если панель доступна из интернета, подключиться к ней сможет любой. Защитите вход на стороне прокси и используйте HTTPS или VPN.</p>
+    <p id="external-warning" class="tg-worker-intro"><strong>Панель может стать доступной из интернета.</strong> Ограничений по IP и домену не будет. Посторонние смогут изменить настройки и нарушить работу роутера, если получат доступ. Защитите вход на стороне прокси и используйте HTTPS или VPN.</p>
     <label class="risk-check key-choice" for="external-without-key">
       <input type="checkbox" id="external-without-key" autocomplete="off" aria-describedby="external-key-note">Разрешить вход без ключа R2O
     </label>

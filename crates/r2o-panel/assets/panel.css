@@ -4294,3 +4294,8 @@ button.metric-card:hover::after { border-color: var(--acc); }
   .ask-actions { flex-wrap: wrap; gap: 8px; }
   .ask-actions .btn { flex: 1 1 auto; min-height: 48px; white-space: normal; }
 }
+
+/* До первого снимка и в режиме просмотра показываем только обзор. */
+[data-monitor] .shell { display: block; max-width: 1280px; margin: auto; padding-bottom: 0; }
+[data-monitor] :is(.rail, .overview-grid, .overview-protection, .mast-actions) { display: none; }
+@media (max-width: 760px) { [data-monitor] .theme-toggle { grid-row: 1; } }
