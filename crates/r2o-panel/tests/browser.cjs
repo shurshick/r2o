@@ -2541,7 +2541,7 @@ esac
   assert.equal(fs.readFileSync(path.join(managerRoot, "state/panel-access.json"), "utf8").includes(anyKey), false);
   async function loginWithKey(secret) {
     await evaluate("document.querySelector('#access-close').click()");
-    await waitFor(() => evaluate("document.querySelector('#keendns-login-password')?.offsetWidth").catch(() => false), "вход по ключу");
+    await waitFor(() => evaluate("document.querySelector('#keendns-login-form button:enabled')?.offsetWidth").catch(() => false), "вход по ключу");
     await evaluate(`document.querySelector('#keendns-login-password').value = ${JSON.stringify(secret)};
       document.querySelector('#keendns-login-form button').click()`);
     await waitFor(() => evaluate(`${anySwitch}?.checked && !${anySwitch}.disabled`).catch(() => false), "локальный вход с ключом");
@@ -2597,27 +2597,29 @@ esac
     await evaluate(`${id("switch")}.click()`);
     await waitFor(() => evaluate(`!${id("switch")}.checked && !${id("switch")}.disabled`), "отключение режима без ключа");
   }
-  // A local KeenDNS upstream can drop all forwarding headers. Opening a
-  // bookmarked system page must not start privileged polling in this case.
-  const monitorPort = await freePort();
-  const monitor = spawn(panelBinary, [
-    "serve", "--listen", `localhost:${monitorPort}`, "--mode", "off",
-    "--manager-root", managerRoot, "--config", configPath, "--live", livePath,
-    "--assets", path.join(work, "embedded-only"), "--state-dir", work
-  ], { env: { ...process.env, R2O_PANEL_PLATFORM: "keenetic" } });
-  try {
-    await once(monitor.stdout, "data");
-    await call("Emulation.setDeviceMetricsOverride", { width: 360, height: 800, deviceScaleFactor: 1, mobile: true });
-    await call("Page.navigate", { url: `http://localhost:${monitorPort}/#diagnostics` });
-    await waitFor(() => evaluate(`document.getElementById("notice")?.innerText.includes("Только просмотр")`), "обзор через KeenDNS");
-    assert.equal(await evaluate(`document.body.scrollWidth <= innerWidth && !document.querySelector(".rail").offsetWidth &&
-      document.querySelector("#diagnostics").hidden && !!document.querySelector("#overview-cpu").offsetWidth &&
-      !document.querySelector("#engine-actions button, #now a[href], #now .metric-card:is(button,a)")`), true);
-    assert.deepEqual(await evaluate(`[...new Set(performance.getEntriesByType("resource")
-      .map(r => new URL(r.name).pathname).filter(path => path.startsWith("/api/")))]`), ["/api/status"]);
-    assert.equal(await evaluate(`fetch("/api/control/start", {method:"POST", headers:{"X-R2O-Origin":location.origin}}).then(r => r.status)`), 403);
-  } finally {
-    monitor.kill();
+  // Router-local proxies may strip all forwarding headers. A bookmarked
+  // system page must only poll the reduced status on either platform.
+  for (const platform of ["keenetic", "openwrt"]) {
+    const monitorPort = await freePort();
+    const monitor = spawn(panelBinary, [
+      "serve", "--listen", `localhost:${monitorPort}`, "--mode", "off",
+      "--manager-root", managerRoot, "--config", configPath, "--live", livePath,
+      "--assets", path.join(work, "embedded-only"), "--state-dir", work
+    ], { env: { ...process.env, R2O_PANEL_PLATFORM: platform } });
+    try {
+      await once(monitor.stdout, "data");
+      await call("Emulation.setDeviceMetricsOverride", { width: 360, height: 800, deviceScaleFactor: 1, mobile: true });
+      await call("Page.navigate", { url: `http://localhost:${monitorPort}/#diagnostics` });
+      await waitFor(() => evaluate(`location.port === "${monitorPort}" && document.getElementById("notice")?.innerText.includes("Только просмотр")`), `обзор через прокси на ${platform}`);
+      assert.equal(await evaluate(`document.body.scrollWidth <= innerWidth && !document.querySelector(".rail").offsetWidth &&
+        document.querySelector("#diagnostics").hidden && !!document.querySelector("#overview-cpu").offsetWidth &&
+        !document.querySelector("#engine-actions button, #now a[href], #now .metric-card:is(button,a)")`), true);
+      assert.deepEqual(await evaluate(`[...new Set(performance.getEntriesByType("resource")
+        .map(r => new URL(r.name).pathname).filter(path => path.startsWith("/api/")))]`), ["/api/status"]);
+      assert.equal(await evaluate(`fetch("/api/control/start", {method:"POST", headers:{"X-R2O-Origin":location.origin}}).then(r => r.status)`), 403);
+    } finally {
+      monitor.kill();
+    }
   }
   assert.deepEqual(runtimeErrors, [], `ошибки JavaScript в браузере: ${runtimeErrors.join("; ")}`);
   console.log("Проверка Chrome-панели R2O: ПРОЙДЕНА");

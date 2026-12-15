@@ -7277,7 +7277,7 @@
         external.checked ? "Переход на список IP отключит полный доступ. Добавьте свой адрес в VPN, чтобы сохранить управление." : "Выключено";
       externalNote.textContent = external.checked ?
         (data.without_key ? "Без ключа. Любой, кто откроет панель, получит полное управление." : "Ключ R2O нужен во всех сетях, в том числе дома.") :
-        toggle.checked ? "Сначала выключите доступ по списку IP." : data.keenetic ? "Без других настроек через KeenDNS и VPN доступен только обзор." : "Выключено";
+        toggle.checked ? "Сначала выключите доступ по списку IP." : "Вне домашней сети доступен только обзор. Он виден всем, кто может подключиться к панели.";
     }
     function bindAccess(prefix, button, popup, field, message) {
       var any = button === external;

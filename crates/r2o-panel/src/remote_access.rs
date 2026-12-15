@@ -1,7 +1,7 @@
 use super::r2o_write_config_atomically;
 use super::{
-    Config, Request, Response, json_response, local_proxy_connection, read_open_file,
-    route_request, same_origin, static_asset, text_response, warp,
+    Config, Request, Response, json_response, read_open_file, route_request, same_origin,
+    static_asset, text_response, warp,
 };
 #[cfg(feature = "keendns")]
 use pbkdf2::pbkdf2_hmac_array;
@@ -265,7 +265,16 @@ pub(super) fn route(
     mut request: Request<'_>,
     stream: Option<&TcpStream>,
 ) -> Response {
-    if let Some(response) = restrict(config, &mut request, stream) {
+    let endpoints = if let Some(stream) = stream {
+        let (Ok(client), Ok(local)) = (stream.peer_addr(), stream.local_addr()) else {
+            return denied();
+        };
+        Some((client.ip().to_canonical(), local.ip().to_canonical()))
+    } else {
+        None
+    };
+    let panel_host = warp::panel_host(config, &request, stream);
+    if let Some(response) = restrict(config, &mut request, panel_host, endpoints) {
         if response.status == 403
             && request.method == "GET"
             && request.path == "/"
@@ -308,13 +317,16 @@ fn monitor(config: &Config, request: &Request<'_>) -> Response {
 fn restrict(
     config: &Config,
     request: &mut Request<'_>,
-    stream: Option<&TcpStream>,
+    panel_host: bool,
+    endpoints: Option<(IpAddr, IpAddr)>,
 ) -> Option<Response> {
     let host = request.unique_header("Host");
     if host.is_none() && request.header("Host").is_some() {
         return Some(error(400, "Дублированный Host"));
     }
-    let local_proxy = stream.is_some_and(local_proxy_connection);
+    let local_proxy = endpoints.is_some_and(|(peer, local)| peer.is_loopback() || peer == local);
+    // A reverse proxy on the router can strip all forwarding headers.
+    let router_proxy = local_proxy && (config.keenetic || config.openwrt);
     let dns_host = host
         .and_then(|host| host.split(':').next())
         .filter(|host| valid_host(host));
@@ -331,7 +343,7 @@ fn restrict(
     .iter()
     .any(|name| request.header(name).is_some());
     let setup = matches!(request.path, SETTINGS | KEY_SETTINGS | RCI_TOKEN);
-    let public_host = dns_host.is_some() && !warp::panel_host(config, request, stream);
+    let public_host = dns_host.is_some() && !panel_host;
     let access = match panel_record(config) {
         Ok(value) => value,
         Err(_) => return Some(denied()),
@@ -339,15 +351,12 @@ fn restrict(
     let full_access = access.as_ref().filter(|v| v["any_network"] == true);
     let any = full_access.is_some();
     let proxied = proxy_header
-        || public_host && (stream.is_some() || any)
+        || public_host && (endpoints.is_some() || any)
         || !any
-            && (config.keenetic && local_proxy && request.header("Sec-Fetch-Site").is_some()
+            && (router_proxy && request.header("Sec-Fetch-Site").is_some()
                 || request
                     .header("X-R2O-Origin")
                     .is_some_and(|origin| origin.starts_with("https://")));
-    // KeenDNS can also omit every proxy header. Never treat a request coming
-    // back from the router itself as a browser with LAN management rights.
-    let router_proxy = cfg!(feature = "keenetic") && config.keenetic && local_proxy;
     if !any && (proxied || router_proxy || config.keenetic && dns_host.is_some()) {
         // The manager's loopback readiness check needs no update data.
         if router_proxy && !proxied && request.method == "GET" && request.path == "/api/update" {
@@ -364,9 +373,7 @@ fn restrict(
         // The old password can only be used for its configured HTTPS name.
         // Accept a forwarded name only from the router's own proxy when it
         // rewrites Host to the actual panel listener.
-        let authority = if local_proxy
-            && warp::panel_host(config, request, stream)
-            && request.header("X-Forwarded-Host").is_some()
+        let authority = if local_proxy && panel_host && request.header("X-Forwarded-Host").is_some()
         {
             request.unique_header("X-Forwarded-Host")
         } else {
@@ -379,11 +386,10 @@ fn restrict(
                     .eq_ignore_ascii_case(&access.host)
             })
         });
-        if router_proxy && access.is_none() && legacy.as_ref().is_none_or(|a| a.password.is_none())
-        {
-            return Some(monitor(config, request));
-        }
         if exact || proxied || router_proxy {
+            if access.is_none() && legacy.as_ref().is_none_or(|a| a.password.is_none()) {
+                return Some(monitor(config, request));
+            }
             let Some(password) = legacy
                 .as_ref()
                 .filter(|_| exact && local_proxy && !setup)
@@ -399,42 +405,29 @@ fn restrict(
 
     // Only the explicit any-network mode extends full panel rights beyond
     // LAN. Its login and origin checks below also cover the settings APIs.
-    if setup
-        && (!config.control_enabled
-            || !any
-                && (proxied
-                    || local_proxy && config.keenetic
-                    || !warp::panel_host(config, request, stream)))
-    {
+    if setup && (!config.control_enabled || !any && !panel_host) {
         return Some(denied());
     }
-    let mut peer = None;
-    // Use the actual TCP peer consistently for keyed sessions, even when a
-    // proxy supplies forwarding headers only on some of the requests.
-    if let Some(stream) = stream {
-        let (Ok(client), Ok(local)) = (stream.peer_addr(), stream.local_addr()) else {
-            return Some(denied());
-        };
-        let (ip, local) = (client.ip().to_canonical(), local.ip().to_canonical());
-        peer = Some(ip);
-        if !any && !local_proxy {
-            // An SSTP address can share the LAN prefix. A newly installed
-            // allowlist must also take precedence over a cached LAN decision.
-            if let Some(value) = vpn_access(access.as_ref(), ip) {
-                if setup || !warp::panel_host(config, request, Some(stream)) || !private_ip(local) {
-                    return Some(denied());
-                }
-                request.remote = true;
-                return check_access(config, request, value, peer);
-            }
-            if !same_lan(config, ip, local) {
-                if vpn_monitor(config, access.as_ref(), ip, local)
-                    && warp::panel_host(config, request, Some(stream))
-                {
-                    return Some(monitor(config, request));
-                }
+    // Forwarding headers never determine which peer gets a VPN session.
+    let peer = endpoints.map(|(ip, _)| ip);
+    if !any
+        && !local_proxy
+        && let Some((ip, local)) = endpoints
+    {
+        // An SSTP address can share the LAN prefix. The list takes precedence.
+        if let Some(value) = vpn_access(access.as_ref(), ip) {
+            if setup || !panel_host || !private_ip(local) {
                 return Some(denied());
             }
+            request.remote = true;
+            return check_access(config, request, value, peer);
+        }
+        if !same_lan(config, ip, local) {
+            return Some(if access.is_none() {
+                monitor(config, request)
+            } else {
+                denied()
+            });
         }
     }
     // A proxy can be a LAN peer even with no forwarding headers. Apply
@@ -538,15 +531,6 @@ fn require_login(
 }
 
 // Only after checking the configured VPN list and ruling out a LAN client.
-// Never infer a VPN address from any of the forwarded headers.
-fn vpn_monitor(config: &Config, access: Option<&Value>, peer: IpAddr, local: IpAddr) -> bool {
-    cfg!(feature = "keenetic")
-        && config.keenetic
-        && access.is_none()
-        && private_ip(peer)
-        && private_ip(local)
-}
-
 fn private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
@@ -1141,34 +1125,72 @@ pub(super) fn legacy_fixture(config: &Config) {
     .unwrap();
 }
 
-#[cfg(feature = "keenetic")]
 #[test]
-fn vpn_monitor_is_private_and_never_relaxes_an_explicit_policy() {
-    let mut config = Config {
-        keenetic: true,
-        ..Config::default()
-    };
-    let policy = json!({"networks":"10.8.0.2","without_key":true});
-    for (peer, local) in [
-        ("10.8.0.3", "192.168.1.1"),
-        ("100.72.0.2", "172.20.0.1"),
-        ("fd42:abcd::2", "fd42::1"),
-    ] {
-        let (peer, local) = (peer.parse().unwrap(), local.parse().unwrap());
-        assert!(vpn_monitor(&config, None, peer, local));
-        assert!(!vpn_monitor(&config, Some(&policy), peer, local));
+fn remote_monitor_uses_the_same_read_only_routes_on_all_networks() {
+    let root =
+        std::env::temp_dir().join(format!("r2o-view-{}", hex::encode(random::<8>().unwrap())));
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    for keenetic in [true, false] {
+        let config = Config {
+            keenetic,
+            openwrt: !keenetic,
+            control_enabled: true,
+            manager_root: root.clone(),
+            live_path: root.join("live"),
+            ..Config::default()
+        };
+        let request = |target: &str, peer: &str, local: &str, host: &str, extra: &str| {
+            let raw = format!("{target} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n");
+            let mut req = Request::parse(raw.as_bytes()).unwrap();
+            let endpoints = (peer.parse().unwrap(), local.parse().unwrap());
+            restrict(&config, &mut req, host == local, Some(endpoints)).expect("remote request")
+        };
+        for (peer, local, host, headers) in [
+            ("10.8.0.3", "192.168.1.1", "192.168.1.1", ""),
+            ("100.72.0.2", "172.20.0.1", "router", ""),
+            ("fd42:abcd::2", "fd42::1", "[fd42::1]:8090", ""),
+            ("2001:db8:1::2", "2001:db8:2::1", "[2001:db8:2::1]", ""),
+            ("198.51.100.5", "192.168.1.1", "203.0.113.1:8080", ""),
+            ("10.8.0.3", "192.168.1.1", "vpn.example.org", ""),
+            (
+                "192.168.1.2",
+                "192.168.1.1",
+                "192.168.1.1",
+                "X-Forwarded-For: 10.8.0.3\r\n",
+            ),
+            ("127.0.0.1", "127.0.0.1", "127.0.0.1", ""),
+        ] {
+            let send = |target| request(target, peer, local, host, headers);
+            assert_eq!(send("GET /").status, 200);
+            assert_eq!(send("GET /assets/panel.js").status, 200);
+            let status = send("GET /api/status");
+            assert_eq!(status.status, 200);
+            let data: Value = serde_json::from_slice(&status.body).unwrap();
+            assert_eq!(data["snapshot"]["monitor_only"], true);
+            assert_eq!(data["snapshot"]["controls_enabled"], false);
+            for path in [
+                "GET /api/panel/access",
+                "GET /api/diagnostics",
+                "POST /api/control/start",
+                "POST /api/panel/access",
+                "POST /api/panel/rci-token",
+            ] {
+                assert_eq!(send(path).status, 403, "{peer} {path}");
+            }
+        }
+        let status = |ip| request("GET /api/status", ip, "192.168.1.1", "192.168.1.1", "");
+        let path = access_path(&config);
+        r2o_write_config_atomically(
+            &path,
+            br#"{"networks":"10.8.0.2","without_key":true}"#,
+            None,
+            "fixture",
+        )
+        .unwrap();
+        assert_eq!(status("10.8.0.3").status, 403);
+        std::fs::remove_file(path).unwrap();
     }
-    let lan = "192.168.1.1".parse().unwrap();
-    let wan = "198.51.100.1".parse().unwrap();
-    assert!(!vpn_monitor(&config, None, wan, lan));
-    assert!(!vpn_monitor(&config, None, lan, wan));
-    config.keenetic = false;
-    assert!(!vpn_monitor(
-        &config,
-        None,
-        "10.8.0.3".parse().unwrap(),
-        lan
-    ));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

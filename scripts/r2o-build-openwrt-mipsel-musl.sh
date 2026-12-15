@@ -82,6 +82,9 @@ cargo +"$NIGHTLY" -Z build-std=std,panic_abort build \
     "$@" --exclude r2o-panel --release --locked --target "$TARGET"
 # OpenWrt MIPSEL использует страницы по 4 КиБ и тот же предел при сборке пакетов.
 PANEL_RUSTFLAGS="${CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS:-} -Clink-arg=-Wl,-z,max-page-size=4096"
+# Пороги встраивания MIR для компактной панели на GCC/musl MIPSEL.
+# Проверены с мониторингом на nightly-2026-10-17. При смене nightly сверять размер ELF.
+PANEL_RUSTFLAGS="$PANEL_RUSTFLAGS -Zinline-mir-threshold=100 -Zinline-mir-hint-threshold=150"
 # Этот ABI ставится только на OpenWrt. Общие с Keenetic ABI сохраняют KeenDNS.
 CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS="$PANEL_RUSTFLAGS" \
     sh "$SCRIPT_DIR/r2o-build-panel-compact.sh" "$NIGHTLY" "$TARGET" --no-default-features

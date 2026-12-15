@@ -69,6 +69,7 @@ pub struct Config {
     pub mode: String,
     pub panel_listen: String,
     pub keenetic: bool,
+    pub openwrt: bool,
     pub version: String,
     pub commit: String,
     pub built: String,
@@ -130,6 +131,7 @@ impl Default for Config {
             mode: "observe".into(),
             panel_listen: "127.0.0.1:8090".into(),
             keenetic: false,
+            openwrt: false,
             version: "dev".into(),
             commit: String::new(),
             built: String::new(),
@@ -1266,20 +1268,9 @@ fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
     // Build the overview from counters, not a redacted copy of a live report.
     // Unknown fields, host names, configuration and per-process IDs stay private.
     let mut snapshot = if monitor {
-        json!({
-            "monitor_only":true, "controls_enabled":false, "mode":config.mode,
-            "engine_running":engine_pid.is_some(), "controller_running":controller_running,
-            "live_fresh":live_fresh
-        })
+        json!({"monitor_only":true})
     } else {
-        let mut snapshot = snapshot(
-            config,
-            linked,
-            have_catalog,
-            live_fresh,
-            engine_pid.is_some(),
-            controller_running,
-        );
+        let mut snapshot = snapshot(config, linked, have_catalog);
         let meta_searches: Vec<_> = knowledge["searches"]
             .as_array()
             .into_iter()
@@ -1294,9 +1285,18 @@ fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
             })
             .take(20)
             .collect();
-        snapshot["meta_protection"]["searches"] = json!(meta_searches);
+        snapshot["meta_protection"]["searches"] = Value::Array(meta_searches);
         snapshot
     };
+    snapshot["mode"] = Value::String(config.mode.clone());
+    for (name, value) in [
+        ("controls_enabled", !monitor && config.control_enabled),
+        ("engine_running", engine_pid.is_some()),
+        ("controller_running", controller_running),
+        ("live_fresh", live_fresh),
+    ] {
+        snapshot[name] = Value::Bool(value);
+    }
     snapshot["cpu_history"] = config
         .cpu_history
         .lock()
@@ -1324,27 +1324,22 @@ fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
                     && row["phase"] != "подтверждено, смотрим живой трафик"
             })
             .count();
-        let mut counters = json!({"linked":linked,"active_searches":active,"measurements":{}});
-        for name in ["confirms", "probes_used", "client_unfit"] {
-            if knowledge[name].is_number() {
-                counters[name] = knowledge[name].clone();
-            }
-        }
-        for name in [
-            "limit",
-            "active",
-            "cpu_usage_pct",
-            "busiest_core_usage_pct",
-            "scheduler_cpu_reserve_pct",
-            "free_pct",
-            "discovery_queued",
-            "worker_threads_finishing",
-        ] {
-            let value = &knowledge["measurements"][name];
-            if value.is_number() {
-                counters["measurements"][name] = value.clone();
-            }
-        }
+        let mut counters = numeric_fields(&knowledge, &["confirms", "probes_used", "client_unfit"]);
+        counters["linked"] = Value::Bool(linked);
+        counters["active_searches"] = active.into();
+        counters["measurements"] = numeric_fields(
+            &knowledge["measurements"],
+            &[
+                "limit",
+                "active",
+                "cpu_usage_pct",
+                "busiest_core_usage_pct",
+                "scheduler_cpu_reserve_pct",
+                "free_pct",
+                "discovery_queued",
+                "worker_threads_finishing",
+            ],
+        );
         knowledge = counters;
     }
     let mut result = serde_json::Map::new();
@@ -1355,6 +1350,16 @@ fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
         result.insert("catalog_unchanged".into(), Value::Bool(unchanged));
     }
     json_response(200, &Value::Object(result))
+}
+
+fn numeric_fields(source: &Value, names: &[&str]) -> Value {
+    let mut fields = serde_json::Map::new();
+    for &name in names {
+        if let Value::Number(number) = &source[name] {
+            fields.insert(name.into(), Value::Number(number.clone()));
+        }
+    }
+    Value::Object(fields)
 }
 
 fn merge_live_snapshot(primary: &mut Value, extra: &mut Value, use_extra_catalog: bool) {
@@ -2079,14 +2084,7 @@ fn unavailable_knowledge() -> (Value, Option<String>, bool) {
     )
 }
 
-fn snapshot(
-    config: &Config,
-    linked: bool,
-    have_catalog: bool,
-    live_fresh: bool,
-    engine_running: bool,
-    controller_running: bool,
-) -> Value {
+fn snapshot(config: &Config, linked: bool, have_catalog: bool) -> Value {
     let now = OffsetDateTime::now_utc();
     let taken = now
         .format(&Rfc3339)
@@ -2218,20 +2216,46 @@ fn snapshot(
         }
     }
     meta["disabled_products"] = json!(r2o_core::meta::disabled_products(&config.state_dir));
-    json!({
-        "taken":taken,"version":config.version,"commit":config.commit,"built":config.built,"dirty":config.dirty,
-        "config_path":config.config_path,"config_exists":config.config_exists,"mode":config.mode,"panel_listen":config.panel_listen,
-        "controls_enabled":config.control_enabled,"control_state":action,"catalog_available":have_catalog,"live_fresh":live_fresh,
-        "engine_running":engine_running,"controller_running":controller_running,"telegram_enabled":tg_enabled || tg_mtproto,
-        "telegram_transparent_enabled":tg_enabled, "telegram_mtproto_enabled":tg_mtproto,
-        "telegram_configured":tg_configured,"telegram_running":tg_running,"telegram_status":tg_status,"telegram_port":config.tg_port,"telegram_stats":read_telegram_stats(&config.telegram_stats_path),
-        "state_dir":config.state_dir,"state_dir_note":state_dir_note(&config.state_dir),"queue_num":config.queue_num,
-        "unknown_keys":config.unknown_keys,"started_at":started,"uptime_seconds":uptime,"stages":stages,"absent":absent,
-        "meta_protection":meta,
-        "telegram_diagnostics":telegram_diagnostics_snapshot(config),
-        "telegram_cf_proxy":proxy_settings,"telegram_worker_count":worker_domains.as_ref().map(Vec::len),
+    let mut snapshot = json!({
+        "config_path":config.config_path, "state_dir":config.state_dir,
+        "unknown_keys":config.unknown_keys,
+        "stages":stages,"absent":absent,
+        "telegram_worker_count":worker_domains.as_ref().map(Vec::len),
         "telegram_worker_domains":worker_domains
-    })
+    });
+    for (name, value) in [
+        ("config_exists", config.config_exists),
+        ("dirty", config.dirty),
+        ("catalog_available", have_catalog),
+        ("telegram_enabled", tg_enabled || tg_mtproto),
+        ("telegram_transparent_enabled", tg_enabled),
+        ("telegram_mtproto_enabled", tg_mtproto),
+        ("telegram_configured", tg_configured),
+        ("telegram_running", tg_running),
+    ] {
+        snapshot[name] = Value::Bool(value);
+    }
+    for (name, value) in [
+        ("version", &config.version),
+        ("commit", &config.commit),
+        ("built", &config.built),
+        ("panel_listen", &config.panel_listen),
+    ] {
+        snapshot[name] = Value::String(value.clone());
+    }
+    snapshot["taken"] = taken.into();
+    snapshot["started_at"] = started.into();
+    snapshot["uptime_seconds"] = uptime.into();
+    snapshot["control_state"] = action.into();
+    snapshot["state_dir_note"] = state_dir_note(&config.state_dir).into();
+    snapshot["queue_num"] = config.queue_num.into();
+    snapshot["meta_protection"] = meta;
+    snapshot["telegram_port"] = config.tg_port.into();
+    snapshot["telegram_status"] = tg_status.into();
+    snapshot["telegram_stats"] = read_telegram_stats(&config.telegram_stats_path).into();
+    snapshot["telegram_diagnostics"] = telegram_diagnostics_snapshot(config);
+    snapshot["telegram_cf_proxy"] = proxy_settings.into();
+    snapshot
 }
 
 fn meta_check_stage(raw: &[u8], pid: u32) -> Option<&'static str> {
@@ -2526,14 +2550,6 @@ fn https_origin(origin: &str, host: &str) -> bool {
     origin.strip_prefix("https://").is_some_and(|authority| {
         authority.eq_ignore_ascii_case(host.strip_suffix(":443").unwrap_or(host))
     })
-}
-
-fn local_proxy_connection(stream: &TcpStream) -> bool {
-    let (Ok(peer), Ok(local)) = (stream.peer_addr(), stream.local_addr()) else {
-        return false;
-    };
-    let peer = peer.ip().to_canonical();
-    peer.is_loopback() || peer == local.ip().to_canonical()
 }
 
 #[derive(Debug)]
@@ -3859,7 +3875,7 @@ mod http_tests {
     use std::time::Instant;
 
     #[test]
-    fn keendns_proxy_any_network_handles_rewritten_requests_only_when_enabled() {
+    fn router_proxy_separates_monitoring_from_full_remote_access() {
         use sha2::{Digest, Sha256};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let backend = listener.local_addr().unwrap().to_string();
@@ -3870,7 +3886,8 @@ mod http_tests {
         let root = std::env::temp_dir().join(format!("r2o-proxy-{}", hex::encode(nonce)));
         fs::create_dir_all(root.join("state")).unwrap();
         let config = Config {
-            keenetic: true,
+            keenetic: cfg!(feature = "keenetic"),
+            openwrt: !cfg!(feature = "keenetic"),
             panel_listen: backend.clone(),
             live_path: root.join("live"),
             mode: "off".into(),
@@ -3908,14 +3925,13 @@ mod http_tests {
         let page = "X-R2O-Origin: https://r2o.home.keenetic.pro\r\n";
         let post = "POST /api/control/start";
         let status = "GET /api/status";
-        let default_status = if cfg!(feature = "keenetic") { 200 } else { 403 };
-        assert_eq!(send(status, &backend, ip, "").status, default_status);
+        assert_eq!(send(status, &backend, ip, "").status, 200);
         assert_eq!(send("GET /api/update", &backend, "", "").status, 200);
         assert_eq!(
             send("GET /", &backend, "Sec-Fetch-Site: none\r\n", "").status,
-            default_status
+            200
         );
-        if cfg!(feature = "keenetic") {
+        {
             for host in [public, &backend] {
                 for proxy in [ip, ""] {
                     assert_eq!(send("GET /", host, proxy, "").status, 200);
@@ -4123,7 +4139,7 @@ mod http_tests {
             403
         );
         access("null");
-        assert_eq!(send(status, &backend, &headers, "").status, default_status);
+        assert_eq!(send(status, &backend, &headers, "").status, 200);
         assert_eq!(send(post, &backend, &headers, "").status, 403);
         assert_eq!(send(post, &backend, page, "").status, 403);
         fs::remove_dir_all(root).unwrap();

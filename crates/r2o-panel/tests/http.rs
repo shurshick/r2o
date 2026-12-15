@@ -2044,7 +2044,7 @@ fn remote_openwrt_ignores_legacy_keendns_settings() {
     assert_eq!(post.status, 404);
     assert_eq!(fs::read_to_string(&legacy).unwrap(), "invalid");
     let proxied = b"GET /api/status HTTP/1.1\r\nHost: router.local\r\nX-Real-IP: 192.0.2.1\r\n\r\n";
-    assert_eq!(handle_request(&config, proxied).status, 403);
+    assert_monitor(&handle_request(&config, proxied));
 }
 
 #[test]
@@ -2109,6 +2109,14 @@ fn remote_access_requires_explicit_consent_and_private_ranges() {
     assert_eq!(fs::read_to_string(settings).unwrap(), "null");
 }
 
+fn assert_monitor(response: &r2o_panel::server::Response) {
+    assert_eq!(response.status, 200);
+    let status: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(status["snapshot"]["monitor_only"], true);
+    assert_eq!(status["snapshot"]["controls_enabled"], false);
+    assert!(status["knowledge"].get("boxes").is_none());
+}
+
 #[test]
 fn remote_any_network_requires_explicit_consent_key_and_matching_origin() {
     let temp = TempDir::new();
@@ -2139,7 +2147,9 @@ fn remote_any_network_requires_explicit_consent_key_and_matching_origin() {
         );
         handle_request(cfg, req.as_bytes())
     };
-    assert_eq!(get(&config, host, "/", &cloudflare).status, 403);
+    assert_eq!(get(&config, host, "/", &cloudflare).status, 200);
+    assert_monitor(&get(&config, host, "/api/status", &cloudflare));
+    assert_eq!(get(&config, host, path, &cloudflare).status, 403);
     for invalid in [
         json!({"any_network":true,"accept_risk":true}),
         json!({"any_network":true,"confirm":word}),
@@ -2304,7 +2314,8 @@ fn remote_any_network_requires_explicit_consent_key_and_matching_origin() {
         "POST {path} HTTP/1.1\r\nHost: router.local\r\nOrigin: http://router.local\r\nCookie: {local_cookie}\r\nContent-Type: application/json\r\n\r\n{{\"disable\":true}}"
     );
     assert_eq!(handle_request(&local, disable.as_bytes()).status, 200);
-    assert_eq!(get(&config, host, "/api/status", &headers).status, 403);
+    assert_monitor(&get(&config, host, "/api/status", &headers));
+    assert_eq!(get(&config, host, path, &headers).status, 403);
     assert_eq!(get(&config, "router.local", "/api/status", "").status, 200);
     for broken in ["{", r#"{"any_network":true}"#, r#"{"any_network":false}"#] {
         fs::write(&file, broken).unwrap();
@@ -2476,16 +2487,19 @@ fn remote_change_login_keeps_proxy_access_until_explicit_disable() {
     assert_eq!(handle_request(&restarted, raw.as_bytes()).status, 200);
     for token in ["", &remote] {
         let page = proxy("GET /", token, "");
-        assert_eq!(page.status, 403);
+        assert_eq!(page.status, 200);
         assert!(page.content_type.starts_with("text/html"));
         assert!(
             page.headers
                 .iter()
                 .any(|(key, value)| key == "Cache-Control" && value == "no-store")
         );
-        assert!(String::from_utf8_lossy(&page.body).contains("Проверить снова"));
+        assert_eq!(
+            proxy("POST /api/panel/access", token, &disable.to_string()).status,
+            403
+        );
         let api = proxy("GET /api/status", token, "");
-        assert_eq!(api.status, 403);
+        assert_monitor(&api);
         assert!(api.content_type.starts_with("application/json"));
     }
     assert_eq!(
@@ -2493,6 +2507,9 @@ fn remote_change_login_keeps_proxy_access_until_explicit_disable() {
         200
     );
     assert_eq!(action("", &change).status, 409);
+    let closed = proxy("GET /", "", "");
+    assert_eq!(closed.status, 403);
+    assert!(String::from_utf8_lossy(&closed.body).contains("Проверить снова"));
 }
 
 #[test]
@@ -2580,7 +2597,8 @@ fn remote_without_key_is_explicit_persistent_and_still_checks_origin() {
         true
     );
     assert_eq!(proxy_post(&config, path, r#"{"disable":true}"#).status, 200);
-    assert_eq!(request("GET /api/status", "").status, 403);
+    assert_monitor(&request("GET /api/status", ""));
+    assert_eq!(request("GET /api/panel/access", "").status, 403);
     let protected =
         json!({"any_network":true,"without_key":false,"accept_risk":true,"confirm":"ПОДТВЕРЖДАЮ"});
     assert_eq!(
