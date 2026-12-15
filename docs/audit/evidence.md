@@ -5691,6 +5691,20 @@ handshake удаляет такую привязку из коробки без 
 
 Публикация приложения и право управления разделены по [Quick Tunnel из Zapret Wiki](https://vzvbllsxjz.zapret.moe/cloudflare-quick-tunnel), [KeenDNS](https://support.keenetic.com/peak/kn-2710/en/15884-remote-access-to-local-network-resources-with-dns.html) и [SSTP](https://support.keenetic.com/runner-4g/kn-2211/en/19090-sstp-vpn-server.html). В [SmartDNS Manager v0.9.13](https://github.com/shurshick/SmartDNS_Manager/blob/554c72abbc83a332f672382ea7ba857c0006066f/manager/src/server.c#L287-L304) режим прокси снимает привязку к локальному адресу при сохранении проверки источника команд. В R2O для просмотра действует отдельный список разрешённых запросов на сервере согласно [рекомендациям OWASP](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html).
 
+<a id="ev-panel-full-access"></a>
+
+### Полное управление из любых сетей · 15 декабря 2026
+
+[Находка PANEL-UI](findings.md#panel-ui) · база `e29f052` · исправление `079a0bd`.
+
+На ПК через HTTPS-прокси с заменой `Host` и удалением `Origin` в режиме `any_network` после входа по ключу работали команды диагностики. При этом `GET` для `/api/panel/access`, `/api/panel/keendns` и `/api/panel/rci-token` возвращал `403`. Сервер проверял локальность настроек до применения полного доступа. Интерфейс требовал сначала выключить полный доступ для перехода на список VPN, что сразу лишало удалённого пользователя прав на сохранение списка.
+
+- После исправления в Chromium три запроса вернули `200` по HTTP и HTTPS с ключом, а также через HTTPS без ключа. В интерфейсе добавлен и удалён тестовый токен RCI. После выключения режима через тот же прокси команды получили `403`, остался обзор. При отдельном переходе в режим VPN сохранён список и получен новый ключ, настройки через прежний прокси стали недоступны.
+- В Rust проверены отсутствие сеанса, чужой источник команды, смена способа входа, неверный список VPN, атомарная замена режима, закрытие доступа для старой cookie и отсутствие значения токена в ответе. На ПК прошли 67 тестов панели, 13 профильных проверок без стандартных функций сборки, 9 тестов Node, `browser.cjs`, два сценария отката и проверки описания выпуска. Пять тестов с Unix-сокетами исключены из локального прогона из-за `EPERM`.
+- В QEMU проверены HTTP и `--self-check` для MIPS LE и BE на 24Kc, ARM64 и OpenWrt MIPSEL. Сценарий включал смену ключевого входа на вход без ключа, отключение режима и замену на список VPN. На сборках Keenetic проверены запись и удаление токена. Размер панели OpenWrt MIPSEL составил 1 096 432 байта при лимите 1 100 000. Проверки с реальным KeenDNS и клиентом SSTP на оборудовании не проводились.
+
+Источники — [Quick Tunnel из Zapret Wiki](https://vzvbllsxjz.zapret.moe/cloudflare-quick-tunnel), [KeenDNS](https://support.keenetic.com/peak/kn-2710/en/15884-remote-access-to-local-network-resources-with-dns.html), [SSTP](https://support.keenetic.com/runner-4g/kn-2211/en/19090-sstp-vpn-server.html) и [OWASP](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html). Способ доставки запроса отделён от прав в панели. Проверки сеанса и источника команды распространяются и на изменение прав.
+
 <a id="ev-sources"></a>
 
 ## Происхождение записей
