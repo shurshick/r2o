@@ -16421,7 +16421,11 @@ struct R2oSynProbe {
     trial_id: [u8; 16],
     plan_id: [u8; 16],
     flow_key: [u8; r2o_core::control::KEY_LEN],
+    /// Ключ выбора кандидата (`сервер|имя|форма|профиль`) для статистики.
     host: String,
+    /// Строковый endpoint, под которым проба записана в датапате; по нему
+    /// же её нужно удалять. Для именованных целей отличается от `host`.
+    probe_host: String,
     family: u8,
     port: u16,
     shape: u8,
@@ -23064,14 +23068,71 @@ fn r2o_rtc_websocket_peer(
         return None;
     }
     let host = std::str::from_utf8(hello.host.as_deref()?).ok()?;
-    let client_is_low = hello.tcp_client_is_low?;
-    let (client, server) = flow_socket_addresses(&hello.key, client_is_low);
+    let (low, high) = flow_socket_addresses(&hello.key, true);
+    let candidates = match hello.tcp_client_is_low {
+        Some(true) => [Some((low, high)), None],
+        Some(false) => [Some((high, low)), None],
+        None => [Some((low, high)), Some((high, low))],
+    };
+    candidates
+        .into_iter()
+        .flatten()
+        .find_map(|(client, server)| {
+            let (std::net::SocketAddr::V4(client), std::net::SocketAddr::V4(server)) =
+                (client, server)
+            else {
+                return None;
+            };
+            if !r2o_core::tls::is_discord_rtc_websocket(host.as_bytes(), server.port()) {
+                return None;
+            }
+            // В событии ClientHello с видимым SNI сторона клиента обычно не
+            // передаётся. Тогда сервер однозначно отличается портом RTC; если
+            // клиентский эфемерный порт случайно попал в список, сторону не угадываем.
+            if hello.tcp_client_is_low.is_none()
+                && r2o_core::tls::is_discord_rtc_websocket_port(client.port())
+            {
+                return None;
+            }
+            Some((*client.ip(), server))
+        })
+}
+
+/// Клиент IPv4 для SYN к RTC WebSocket Discord. Для порта 443 адрес
+/// сверяется с известными endpoint'ами `*.discord.media` из каталога,
+/// чтобы не ставить голосовую привязку на произвольный HTTPS.
+#[cfg(unix)]
+fn r2o_rtc_syn_peer(
+    event: &r2o_core::control::R2oTcpSynEvent,
+    catalog: &Catalog,
+) -> Option<(std::net::Ipv4Addr, std::net::SocketAddrV4)> {
+    if event.key[0] != 4 {
+        return None;
+    }
+    let (client, server) = flow_socket_addresses(&event.key, event.client_is_low);
     let (std::net::SocketAddr::V4(client), std::net::SocketAddr::V4(server)) = (client, server)
     else {
         return None;
     };
-    r2o_core::tls::is_discord_rtc_websocket(host.as_bytes(), server.port())
-        .then_some((*client.ip(), server))
+    if !client.ip().is_private() || !r2o_core::tls::is_discord_rtc_websocket_port(server.port()) {
+        return None;
+    }
+    let known = server.port() != 443
+        || catalog.boxes.iter().any(|box_record| {
+            box_record.bindings.iter().any(|binding| {
+                binding.kind == "name"
+                    && r2o_core::tls::is_discord_rtc_websocket(
+                        binding.target.as_bytes(),
+                        server.port(),
+                    )
+                    && binding
+                        .endpoint
+                        .parse::<std::net::SocketAddr>()
+                        .ok()
+                        .is_some_and(|endpoint| endpoint.ip() == std::net::IpAddr::V4(*server.ip()))
+            })
+        });
+    known.then_some((*client.ip(), server))
 }
 
 /// Серверный endpoint из потока Discord IP Discovery для дикой
@@ -33902,7 +33963,7 @@ impl ControlClient {
                             let (reply, receiver) = std::sync::mpsc::sync_channel(1);
                             let _ = self.service_http_search_command(
                                 HttpSearchCommand::DeleteProbe {
-                                    host: probe.host.clone(),
+                                    host: probe.probe_host.clone(),
                                     shape: probe.shape,
                                     family: probe.family,
                                     port: probe.port,
@@ -38707,6 +38768,26 @@ impl ControlClient {
                 if frame.kind == EVENT_R2O_TCP_SYN {
                     let event = decode_r2o_tcp_syn(&frame)
                         .map_err(|error| format!("событие первого SYN: {error}"))?;
+                    if ipv6 != Some(true)
+                        && let Some((client, server)) = discovery
+                            .as_ref()
+                            .and_then(|(_, catalog, _, _)| r2o_rtc_syn_peer(&event, catalog))
+                    {
+                        let now = std::time::Instant::now();
+                        rtc_media_clients.insert(client, now);
+                        match self.ensure_r2o_rtc_wildcard_trial(&mut r2o_voice_trials, client, now)
+                        {
+                            Ok(true) => println!(
+                                "предварительный Discord discovery-план {} поставлен по SYN RTC WebSocket {} до ClientHello и первого UDP Discovery",
+                                client, server
+                            ),
+                            Ok(false) => {}
+                            Err(error) => eprintln!(
+                                "предварительный Discord discovery-план {} по SYN RTC WebSocket не установлен: {error}",
+                                client
+                            ),
+                        }
+                    }
                     if let Some((_, catalog, path, _)) = &mut discovery {
                         let _ = self.r2o_install_syn_probe(
                             &event,
@@ -40071,6 +40152,7 @@ impl ControlClient {
             plan_id: prepared.plan_id,
             flow_key: event.key,
             host: choice_key,
+            probe_host: host,
             family: event.key[0],
             port: client.port(),
             shape: 0,
@@ -70978,6 +71060,7 @@ group_block_proven: false,
                 plan_id: pending[0].plan_id,
                 flow_key: event(first, port).key,
                 host: pending[0].host.clone(),
+                probe_host: pending[0].probe_host.clone(),
                 family: 4,
                 port,
                 shape: 0,
@@ -71419,6 +71502,7 @@ group_block_proven: false,
             plan_id: [0x77; 16],
             flow_key: key,
             host: "198.51.100.80:443".into(),
+            probe_host: "198.51.100.80:443".into(),
             family: 4,
             port: 51_776,
             shape: 0,
@@ -71488,6 +71572,7 @@ group_block_proven: false,
                 "198.51.100.80:443".parse().unwrap(),
             ),
             host: host.clone(),
+            probe_host: "198.51.100.80:443".into(),
             family: 4,
             port: 51_777,
             shape: 0,
@@ -81723,7 +81808,22 @@ group_block_proven: false,
             ))
         );
         assert!(super::r2o_rtc_websocket_peer(&hello(b"example.com", Some(true), 443)).is_none());
-        assert!(super::r2o_rtc_websocket_peer(&hello(b"weu.discord.media", None, 443)).is_none());
+        // Обычный ClientHello с SNI приходит без стороны клиента: сервер
+        // определяется по порту RTC, как в полевом событии.
+        assert_eq!(
+            super::r2o_rtc_websocket_peer(&hello(b"weu.discord.media", None, 443)),
+            Some((
+                Ipv4Addr::new(192, 0, 2, 10),
+                "198.51.100.20:443".parse().unwrap()
+            ))
+        );
+        assert_eq!(
+            super::r2o_rtc_websocket_peer(&hello(b"c-fra21-a3c67ffd.discord.media", None, 2096)),
+            Some((
+                Ipv4Addr::new(192, 0, 2, 10),
+                "198.51.100.20:2096".parse().unwrap()
+            ))
+        );
         assert!(
             super::r2o_rtc_websocket_peer(&hello(b"weu.discord.media", Some(true), 444)).is_none()
         );
@@ -81739,6 +81839,72 @@ group_block_proven: false,
                 Ipv4Addr::new(192, 0, 2, 10),
                 "198.51.100.20:443".parse().unwrap()
             ))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rtc_websocket_syn_recognizes_known_443_and_other_rtc_ports() {
+        use std::net::Ipv4Addr;
+
+        let catalog = Catalog::parse(
+            br#"{"boxes":[{"id":"box","created":"2026-10-18T00:00:00Z","updated":"2026-10-18T00:00:00Z","plans":[],"bindings":[{"kind":"name","target":"weu.discord.media","endpoint":"136.81.7.34:443","plan_id":"11111111111111111111111111111111","level":3,"confirmed":"2026-10-18T00:00:00Z","successes":1,"enabled":true,"transport":6,"family":4,"shape":1,"verified_by":1,"input":1}]}]}"#,
+        )
+        .unwrap();
+        let syn = |client: [u8; 4], client_port: u16, server: &str| {
+            let server: std::net::SocketAddr = server.parse().unwrap();
+            let mut key = [0; r2o_core::control::KEY_LEN];
+            key[0] = 4;
+            key[1..5].copy_from_slice(&client);
+            key[17..21].copy_from_slice(
+                &server
+                    .ip()
+                    .to_string()
+                    .parse::<Ipv4Addr>()
+                    .unwrap()
+                    .octets(),
+            );
+            key[33..35].copy_from_slice(&client_port.to_be_bytes());
+            key[35..37].copy_from_slice(&server.port().to_be_bytes());
+            key[37] = 6;
+            r2o_core::control::R2oTcpSynEvent {
+                key,
+                client_is_low: true,
+            }
+        };
+        assert_eq!(
+            super::r2o_rtc_syn_peer(
+                &syn([192, 168, 1, 216], 50_000, "136.81.7.34:443"),
+                &catalog
+            ),
+            Some((
+                Ipv4Addr::new(192, 168, 1, 216),
+                "136.81.7.34:443".parse().unwrap()
+            ))
+        );
+        assert!(
+            super::r2o_rtc_syn_peer(
+                &syn([192, 168, 1, 216], 50_000, "198.51.100.2:443"),
+                &catalog
+            )
+            .is_none()
+        );
+        assert_eq!(
+            super::r2o_rtc_syn_peer(
+                &syn([192, 168, 1, 216], 50_001, "162.159.137.234:2096"),
+                &catalog
+            ),
+            Some((
+                Ipv4Addr::new(192, 168, 1, 216),
+                "162.159.137.234:2096".parse().unwrap()
+            ))
+        );
+        assert!(
+            super::r2o_rtc_syn_peer(
+                &syn([192, 168, 1, 216], 50_002, "198.51.100.2:444"),
+                &catalog
+            )
+            .is_none()
         );
     }
 

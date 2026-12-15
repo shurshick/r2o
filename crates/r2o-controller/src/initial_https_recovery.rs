@@ -145,6 +145,7 @@ mod tests {
             plan_id: [2; 16],
             flow_key: key,
             host: endpoint.to_string(),
+            probe_host: endpoint.to_string(),
             family: 4,
             port: 50_000,
             shape: 0,
