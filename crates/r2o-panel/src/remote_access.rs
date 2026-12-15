@@ -797,7 +797,7 @@ fn settings(
                 None => Ok(()),
             })
         } else {
-            r2o_write_config_atomically(&access_path(config), b"null", None, "disable")
+            disable_access(config)
         };
         if result.is_err() {
             return error(500, "Не удалось выключить доступ");
@@ -922,8 +922,18 @@ pub(crate) fn access_status(config: &Config) -> io::Result<()> {
     Ok(())
 }
 
+fn disable_access(config: &Config) -> io::Result<()> {
+    r2o_write_config_atomically(&access_path(config), b"null", None, "disable")
+}
+
+pub(crate) enum AccessChange {
+    Key,
+    WithoutKey,
+    Off,
+}
+
 // Local CLI only. Never use an unsafe file as the source for recovery.
-pub(crate) fn recover_access(config: &Config) -> io::Result<String> {
+pub(crate) fn change_access(config: &Config, change: AccessChange) -> io::Result<Option<String>> {
     let path = access_path(config);
     #[cfg(unix)]
     if !trusted_state(&path) {
@@ -938,8 +948,18 @@ pub(crate) fn recover_access(config: &Config) -> io::Result<String> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    save_access(config, json!({"any_network":true}), false)?
-        .ok_or_else(|| io::Error::other("не удалось создать ключ"))
+    if matches!(change, AccessChange::Off) {
+        // Only undo the red switch. Never clear a VPN list or a damaged policy.
+        if panel_record(config)?.is_some_and(|v| v["any_network"] == true) {
+            disable_access(config)?;
+        }
+        return Ok(None);
+    }
+    save_access(
+        config,
+        json!({"any_network":true}),
+        matches!(change, AccessChange::WithoutKey),
+    )
 }
 
 pub(super) fn json_input(request: &Request<'_>) -> Option<Map<String, Value>> {

@@ -68,34 +68,61 @@ fn run() -> Result<(), Box<dyn Error>> {
         println!("r2o-panel self-check=ok release={RELEASE} wire={PROTOCOL_VERSION}");
         return Ok(());
     }
-    if args
+    if let Some(cmd @ ("check" | "recover" | "on" | "off")) = args
         .first()
-        .is_some_and(|cmd| cmd == "access-check" || cmd == "access-recover")
+        .and_then(|arg| arg.to_str())
+        .and_then(|arg| arg.strip_prefix("access-"))
     {
+        use r2o_panel::server::AccessChange;
         use std::io::{self, IsTerminal};
-        let mut config = build_config();
+        let mut config = Config::default();
         match &args[1..] {
             [] => {}
             [option, root] if option == "--manager-root" => config.manager_root = root.into(),
             _ => return Err("ожидается только --manager-root DIR".into()),
         }
-        if args[0] == "access-check" {
+        if cmd == "check" {
             return Ok(r2o_panel::server::access_status(&config)?);
         }
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() || !io::stderr().is_terminal()
         {
-            return Err("восстановление требует интерактивного терминала".into());
+            return Err("нужен интерактивный терминал".into());
         }
-        eprintln!(
-            "Вход из любых сетей по новому ключу заменит прежний режим и список VPN. Проверьте защиту прокси и порт WAN. Для подтверждения введите ПОДТВЕРЖДАЮ"
-        );
+        let off = cmd == "off";
+        if off {
+            eprintln!("Выключить полный доступ? Удалённый обзор может остаться.");
+        } else {
+            eprintln!("ВНИМАНИЕ! Полный доступ из любых сетей заменит ключ и список VPN.");
+        }
+        eprintln!("Для подтверждения введите ПОДТВЕРЖДАЮ");
         let mut answer = String::new();
         io::stdin().read_line(&mut answer)?;
         if answer.trim() != "ПОДТВЕРЖДАЮ" {
-            return Err("восстановление отменено".into());
+            return Err("отменено".into());
         }
-        let key = r2o_panel::server::recover_access(&config)?;
-        println!("Новый ключ R2O — {key}");
+        let change = if off {
+            AccessChange::Off
+        } else if cmd == "recover" {
+            AccessChange::Key
+        } else {
+            eprintln!(
+                "Без ключа любой, кто откроет панель, сможет управлять R2O.\nНужен ключ R2O? [Да/нет]"
+            );
+            answer.clear();
+            if io::stdin().read_line(&mut answer)? == 0 {
+                return Err("отменено".into());
+            }
+            match answer.trim() {
+                "" | "да" | "Да" | "ДА" | "y" => AccessChange::Key,
+                "нет" | "Нет" | "НЕТ" | "n" => AccessChange::WithoutKey,
+                _ => return Err("отменено".into()),
+            }
+        };
+        if let Some(key) = r2o_panel::server::change_access(&config, change)? {
+            println!("Новый ключ R2O — {key}");
+        } else {
+            r2o_panel::server::access_status(&config)?;
+        }
         return Ok(());
     }
     if args.first().is_none_or(|arg| arg != "serve") {
@@ -107,6 +134,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut log_path = None;
     let mut cli_overrides = Vec::new();
     let mut explicit_live = false;
+    let mut explicit_telegram_status = false;
+    let mut explicit_telegram_stats = false;
     let mut i = 1;
     while i < args.len() {
         let option = args[i].to_str().ok_or("имя аргумента должно быть UTF-8")?;
@@ -118,26 +147,31 @@ fn run() -> Result<(), Box<dyn Error>> {
             .to_str()
             .ok_or("значение аргумента должно быть UTF-8")?;
         i += 1;
-        match option {
-            "--config" => config.config_path = PathBuf::from(value),
+        let path = match option {
+            "--config" => &mut config.config_path,
             "--live" => {
-                config.live_path = PathBuf::from(value);
                 explicit_live = true;
+                &mut config.live_path
             }
-            "--live-extra" => config.live_extra_paths.push(PathBuf::from(value)),
-            "--assets" => config.asset_dir = PathBuf::from(value),
-            "--health-file" => config.health_path = PathBuf::from(value),
+            "--live-extra" => {
+                config.live_extra_paths.push(PathBuf::from(value));
+                continue;
+            }
+            "--assets" => &mut config.asset_dir,
+            "--health-file" => &mut config.health_path,
             "--listen" => {
                 config.panel_listen = value.into();
                 cli_overrides.push("listen");
+                continue;
             }
             "--mode" => {
                 config.mode = value.into();
                 cli_overrides.push("mode");
+                continue;
             }
             "--state-dir" => {
-                config.state_dir = PathBuf::from(value);
                 cli_overrides.push("state-dir");
+                &mut config.state_dir
             }
             "--queue" => {
                 if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -145,22 +179,28 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
                 config.queue_num = value.parse()?;
                 cli_overrides.push("queue");
+                continue;
             }
-            "--service" => config.service_path = PathBuf::from(value),
-            "--manager" => config.manager_path = PathBuf::from(value),
-            "--manager-root" => config.manager_root = PathBuf::from(value),
-            "--engine-pid" => config.engine_pid_path = PathBuf::from(value),
-            "--engine-pid-fallback" => config.engine_pid_fallback = Some(PathBuf::from(value)),
-            "--controller-pid" => config.controller_pid_path = PathBuf::from(value),
-            "--controller-pid-fallback" => {
-                config.controller_pid_fallback = Some(PathBuf::from(value))
+            "--service" => &mut config.service_path,
+            "--manager" => &mut config.manager_path,
+            "--manager-root" => &mut config.manager_root,
+            "--engine-pid" => &mut config.engine_pid_path,
+            "--engine-pid-fallback" => config.engine_pid_fallback.get_or_insert_default(),
+            "--controller-pid" => &mut config.controller_pid_path,
+            "--controller-pid-fallback" => config.controller_pid_fallback.get_or_insert_default(),
+            "--telegram-pid" => &mut config.telegram_pid_path,
+            "--telegram-status" => {
+                explicit_telegram_status = true;
+                &mut config.telegram_status_path
             }
-            "--telegram-pid" => config.telegram_pid_path = PathBuf::from(value),
-            "--telegram-status" => config.telegram_status_path = PathBuf::from(value),
-            "--telegram-stats" => config.telegram_stats_path = PathBuf::from(value),
-            "--log" => log_path = Some(PathBuf::from(value)),
+            "--telegram-stats" => {
+                explicit_telegram_stats = true;
+                &mut config.telegram_stats_path
+            }
+            "--log" => log_path.get_or_insert_default(),
             _ => return Err(format!("неизвестный параметр: {option}").into()),
-        }
+        };
+        *path = PathBuf::from(value);
     }
     let config_path = config.config_path.clone();
     parse_config(&config_path, &mut config, &cli_overrides)?;
@@ -168,10 +208,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         config.live_path = config.state_dir.join("live.json");
     }
     config.update_state_path = config.manager_root.join("state/update.json");
-    if !args.windows(2).any(|w| w[0] == "--telegram-status") {
+    if !explicit_telegram_status {
         config.telegram_status_path = config.state_dir.join("telegram.status");
     }
-    if !args.windows(2).any(|w| w[0] == "--telegram-stats") {
+    if !explicit_telegram_stats {
         config.telegram_stats_path = config.state_dir.join("telegram.stats.sock");
     }
     if !matches!(config.mode.as_str(), "off" | "observe" | "apply") {
@@ -235,7 +275,7 @@ fn redirect_logs(path: &std::path::Path) -> std::io::Result<()> {
 
 fn usage() {
     println!(
-        "r2o-panel --version | --release-id | --self-check | access-check [--manager-root DIR] | access-recover [--manager-root DIR] | serve [--config FILE] [--live FILE] [--live-extra FILE] [--assets DIR] [--listen HOST:PORT] [--state-dir DIR] [--mode MODE] [--queue N] [--service FILE] [--manager FILE] [--manager-root DIR] [--engine-pid FILE] [--engine-pid-fallback FILE] [--controller-pid FILE] [--controller-pid-fallback FILE] [--telegram-stats PATH] [--log FILE]"
+        "r2o-panel --version | --release-id | --self-check | (access-check|access-recover|access-on|access-off) [--manager-root DIR] | serve [--config FILE] [--live FILE] [--live-extra FILE] [--assets DIR] [--listen HOST:PORT] [--state-dir DIR] [--mode MODE] [--queue N] [--service FILE] [--manager FILE] [--manager-root DIR] [--engine-pid FILE] [--engine-pid-fallback FILE] [--controller-pid FILE] [--controller-pid-fallback FILE] [--telegram-stats PATH] [--log FILE]"
     );
 }
 

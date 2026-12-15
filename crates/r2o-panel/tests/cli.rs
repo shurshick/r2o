@@ -98,8 +98,10 @@ fn access_check_hides_credentials_and_recovery_requires_a_terminal() {
     assert!(result.status.success());
     let text = String::from_utf8_lossy(&result.stdout);
     assert!(text.contains("Требуется ключ") && !text.contains(&digest));
-    assert!(!run("access-recover").status.success());
-    assert_eq!(fs::read_to_string(&file).unwrap(), contents);
+    for cmd in ["access-recover", "access-on", "access-off"] {
+        assert!(!run(cmd).status.success());
+        assert_eq!(fs::read_to_string(&file).unwrap(), contents);
+    }
     fs::set_permissions(&file, fs::Permissions::from_mode(0o777)).unwrap();
     let result = run("access-check");
     assert!(!result.status.success());

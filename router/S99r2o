@@ -32,6 +32,18 @@ INIT=${R2O_INIT:-/opt/etc/init.d/S99r2o}
 PROC=${R2O_PROC:-/proc}
 NFQUEUE_STATUS=${R2O_NFQUEUE_STATUS:-$PROC/net/netfilter/nfnetlink_queue}
 MANAGER=${R2O_MANAGER:-$ROOT/r2o-manager}
+# Восстановление по SSH работает и при ошибке в config или недоступном firewall.
+# Менеджер передаёт терминал активной панели. Ключ не попадает в журнал службы.
+if [ "${1:-}" = panel-access ]; then
+    case "$#:${2:-}" in
+        1:|2:on) access_action=access-on ;;
+        2:status) access_action=access-check ;;
+        2:off) access_action=access-off ;;
+        *) echo "usage: $0 panel-access [on|status|off]" >&2; exit 2 ;;
+    esac
+    exec "$MANAGER" exec --root "$ROOT" --component r2o-panel -- "$access_action" --manager-root "$ROOT"
+fi
+
 RUN=$ROOT/run
 STATE=${STATE_DIR:-$ROOT/state}
 LOG=$ROOT/log
@@ -1664,7 +1676,7 @@ status() {
 }
 
 case "${1:-}" in
-    "") echo "usage: $0 {start|stop|restart|supervise|status|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|ndm-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|exclusions-apply|telegram-enable|telegram-disable|telegram-mtproto-enable|telegram-mtproto-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|log-tick}" >&2; exit 2 ;;
+    "") echo "usage: $0 {start|stop|restart|supervise|status|panel-access|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|ndm-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|exclusions-apply|telegram-enable|telegram-disable|telegram-mtproto-enable|telegram-mtproto-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|log-tick}" >&2; exit 2 ;;
     start)
         if [ -e "$ROOT/state/update-pending.json" ]; then
             "$MANAGER" update-recover --root "$ROOT" || exit 1
@@ -1771,5 +1783,5 @@ case "${1:-}" in
     heal) heal ;;
     tg-heal) telegram_reapply ;;
     tg-stop-rules) "$TG_FIREWALL" stop ;;
-    *) echo "usage: $0 {start|stop|restart|supervise|status|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|ndm-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|exclusions-apply|telegram-enable|telegram-disable|telegram-mtproto-enable|telegram-mtproto-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|log-tick}" >&2; exit 2 ;;
+    *) echo "usage: $0 {start|stop|restart|supervise|status|panel-access|engine-start|engine-stop|engine-restart|settings-restart|reapply|heal|firewall-heal|ndm-heal|flowoffload-ensure|flowoffload-restore|ppe-ensure|ppe-remove|ppe-status|clear-found|exclusions-apply|telegram-enable|telegram-disable|telegram-mtproto-enable|telegram-mtproto-disable|telegram-restart|telegram-check|telegram-check-extended|telegram-reapply|meta-protection-on|meta-protection-off|meta-dns-refresh|lists-refresh|meta-dns-remove|tg-heal|tg-stop-rules|update-check|update-install|update-install-auto|update-auto-on|update-auto-off|log-tick}" >&2; exit 2 ;;
 esac

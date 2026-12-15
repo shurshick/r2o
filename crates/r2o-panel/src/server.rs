@@ -40,7 +40,7 @@ mod policies;
 mod process_memory;
 #[path = "remote_access.rs"]
 mod remote_access;
-pub(crate) use remote_access::{access_status, recover_access};
+pub(crate) use remote_access::{AccessChange, access_status, change_access};
 #[path = "telegram_proxy.rs"]
 mod telegram_proxy;
 #[path = "warp.rs"]
