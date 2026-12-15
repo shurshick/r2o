@@ -1150,10 +1150,18 @@ fn remote_monitor_uses_the_same_read_only_routes_on_all_networks() {
     let root =
         std::env::temp_dir().join(format!("r2o-view-{}", hex::encode(random::<8>().unwrap())));
     std::fs::create_dir_all(root.join("state")).unwrap();
+    std::fs::write(
+        root.join("config"),
+        "TG_ENABLED=0\nTG_MODE=local\nTG_CF_WORKER_DOMAIN=private.example\n",
+    )
+    .unwrap();
     for keenetic in [true, false] {
         let config = Config {
             keenetic,
             openwrt: !keenetic,
+            config_path: root.join("config"),
+            version: "R2O 15.12.2026 (abcdef0)".into(),
+            telegram_pid_path: root.join("absent.pid"),
             control_enabled: true,
             manager_root: root.clone(),
             live_path: root.join("live"),
@@ -1188,8 +1196,16 @@ fn remote_monitor_uses_the_same_read_only_routes_on_all_networks() {
             let data: Value = serde_json::from_slice(&status.body).unwrap();
             assert_eq!(data["snapshot"]["monitor_only"], true);
             assert_eq!(data["snapshot"]["controls_enabled"], false);
+            let snap = &data["snapshot"];
+            assert_eq!(snap["version"], config.version);
+            assert_eq!(snap["telegram_status"], "stopped");
+            assert!(snap.get("telegram_stats").is_none());
+            assert!(snap.get("telegram_worker_domains").is_none());
+            assert!(!String::from_utf8_lossy(&status.body).contains("private.example"));
             for path in [
                 "GET /api/panel/access",
+                "GET /api/telegram/history",
+                "GET /tunnel/stats",
                 "GET /api/diagnostics",
                 "POST /api/control/start",
                 "POST /api/panel/access",

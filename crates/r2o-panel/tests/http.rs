@@ -528,6 +528,84 @@ fn status_reports_configured_release_metadata() {
 
 #[cfg(unix)]
 #[test]
+fn monitor_requests_only_telegram_state_and_whitelists_the_result() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let temp = TempDir::new();
+    let mut config = Config::default();
+    config.version = "R2O 15.12.2026 (abcdef0)".into();
+    config.commit = "private.full.hash".into();
+    config.config_path = temp.file("config");
+    config.manager_root = temp.0.clone();
+    config.telegram_pid_path = temp.file("telegram.pid");
+    config.telegram_status_path = temp.file("telegram.status");
+    config.telegram_stats_path = temp.file("telegram.sock");
+    fs::write(
+        &config.config_path,
+        "TG_MODE=local\nTG_ENABLED=0\nTG_MTPROTO_ENABLED=1\nTG_CF_WORKER_DOMAIN=private.example\n",
+    )
+    .unwrap();
+    fs::write(&config.telegram_pid_path, std::process::id().to_string()).unwrap();
+    fs::write(&config.telegram_status_path, "local\n").unwrap();
+    let read = || {
+        let reply = handle_request(
+            &config,
+            b"GET /api/status HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 10.8.0.2\r\n\r\n",
+        );
+        assert_monitor(&reply);
+        let value: Value = serde_json::from_slice(&reply.body).unwrap();
+        let snap = &value["snapshot"];
+        assert_eq!(snap["version"], config.version);
+        assert!(snap.get("telegram_status").is_some());
+        assert!(!String::from_utf8_lossy(&reply.body).contains("private."));
+        for name in [
+            "telegram_stats",
+            "telegram_diagnostics",
+            "telegram_worker_domains",
+            "telegram_cf_proxy",
+            "telegram_port",
+            "commit",
+            "built",
+        ] {
+            assert!(snap.get(name).is_none(), "{name}");
+        }
+        snap["telegram_status"].clone()
+    };
+    assert!(read().is_null());
+    let listener = UnixListener::bind(&config.telegram_stats_path).unwrap();
+    for state in [
+        "connected",
+        "connecting",
+        "local",
+        "unavailable",
+        "private.example",
+    ] {
+        let value = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut query = [0; 8];
+                stream.read_exact(&mut query).unwrap();
+                assert_eq!(&query, b"monitor\n");
+                writeln!(stream, "{}", json!(state)).unwrap();
+            });
+            read()
+        });
+        if state == "private.example" {
+            assert!(value.is_null());
+        } else {
+            assert_eq!(value, state);
+        }
+    }
+    drop(listener);
+    fs::write(&config.telegram_status_path, "firewall_error\n").unwrap();
+    assert_eq!(read(), "firewall_error");
+    fs::remove_file(&config.telegram_pid_path).unwrap();
+    assert_eq!(read(), "stopped");
+}
+
+#[cfg(unix)]
+#[test]
 fn status_accepts_rust_telegram_stats_snapshot() {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
@@ -1253,6 +1331,22 @@ fn embedded_static_assets_are_an_explicit_extension_without_asset_dir() {
     let temp = TempDir::new();
     let mut config = Config::default();
     config.asset_dir = temp.file("absent-assets");
+    for (name, expected) in [
+        ("manrope-latin.woff2", 200),
+        ("panel.css", 200),
+        ("favicon.svg", 200),
+        ("fonts/manrope-latin.woff2", 404),
+        ("keendns-login.html", 404),
+        ("nested/panel.js", 404),
+        ("../config", 404),
+    ] {
+        let req = format!("GET /assets/{name} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(
+            handle_request(&config, req.as_bytes()).status,
+            expected,
+            "{name}"
+        );
+    }
     let response = handle_request(&config, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert_eq!(response.status, 200);
     assert!(

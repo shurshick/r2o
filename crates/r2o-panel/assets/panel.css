@@ -4296,6 +4296,9 @@ button.metric-card:hover::after { border-color: var(--acc); }
 }
 
 /* До первого снимка и в режиме просмотра показываем только обзор. */
+.monitor-version { margin-inline-start: auto; font: .78rem/1.5 var(--mono); }
+.notice .meta-chip { font: 600 .8rem/1.4 var(--sans); white-space: normal; }
+@media (max-width: 760px) { .monitor-version { margin-inline-start: 0; } }
 [data-monitor] .shell { display: block; max-width: 1280px; margin: auto; padding-bottom: 0; }
 [data-monitor] :is(.rail, .overview-grid, .overview-protection, .mast-actions) { display: none; }
 @media (max-width: 760px) { [data-monitor] .theme-toggle { grid-row: 1; } }

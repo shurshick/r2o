@@ -488,6 +488,35 @@ impl RuntimeStats {
         self.active_connections.load(Ordering::Acquire)
     }
 
+    // The remote overview needs no session details, history or latency samples.
+    #[cfg(any(unix, test))]
+    fn monitor_status(&self) -> &'static str {
+        if !self.listener_ready() {
+            return "connecting";
+        }
+        if self.active_connections() > 0 {
+            return if self
+                .route_sessions
+                .lock()
+                .expect("маршруты заняты")
+                .values()
+                .any(|session| session.snapshot.telegram_response_seen)
+            {
+                "connected"
+            } else {
+                "connecting"
+            };
+        }
+        // As in the full overview, a later success supersedes a route error.
+        if self.last_failure_stage.load(Ordering::Acquire) != 0
+            && self.last_failure_ms.load(Ordering::Acquire)
+                >= self.last_success_ms.load(Ordering::Acquire)
+        {
+            return "unavailable";
+        }
+        "local"
+    }
+
     pub fn set_max_connections(&self, max: usize) {
         self.max_connections.store(max, Ordering::Release);
     }
@@ -1550,6 +1579,12 @@ pub(crate) async fn serve_with_runtime(
             }
             continue;
         }
+        if request == b"monitor\n" {
+            if let Ok(response) = serde_json::to_vec(stats.monitor_status()) {
+                write_socket_response(&mut stream, &response).await;
+            }
+            continue;
+        }
         if request == b"history\n" {
             if let Ok(response) = stats.history_json() {
                 write_socket_response(&mut stream, &response).await;
@@ -2060,6 +2095,32 @@ mod tests {
     }
 
     #[test]
+    fn monitor_status_requires_a_live_telegram_response() {
+        let stats = Arc::new(RuntimeStats::new());
+        assert_eq!(stats.monitor_status(), "connecting");
+        stats.set_listener_ready(true);
+        assert_eq!(stats.monitor_status(), "local");
+        let guard = stats.connection_started();
+        let telemetry = guard.telemetry();
+        telemetry.set_dc(2, false);
+        telemetry
+            .begin_attempt("fallback", "cloudflare_worker")
+            .finish("connected");
+        assert_eq!(stats.monitor_status(), "connecting");
+        telemetry.mark_mtproto_response(Duration::from_millis(20));
+        assert_eq!(stats.monitor_status(), "connected");
+        stats.record_route_failure(3, true, "cloudflare_worker", 4);
+        assert_eq!(stats.monitor_status(), "connected");
+        drop(guard);
+        assert_eq!(stats.monitor_status(), "unavailable");
+        // A past success never makes an idle proxy look connected.
+        stats
+            .last_success_ms
+            .store(u64::MAX, std::sync::atomic::Ordering::Release);
+        assert_eq!(stats.monitor_status(), "local");
+    }
+
+    #[test]
     fn stats_tracks_wss_failures_cooldowns_and_client_latency() {
         let stats = Arc::new(RuntimeStats::new());
         let guard = stats.connection_started();
@@ -2200,6 +2261,10 @@ mod tests {
         }
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        let summary = super::request_socket(&path, b"monitor\n", Duration::from_secs(1), 64)
+            .await
+            .unwrap();
+        assert_eq!(summary, b"\"local\"\n");
         let snapshot = super::read_socket(&path).await.unwrap();
         let snapshot: serde_json::Value = serde_json::from_slice(&snapshot).unwrap();
         assert_eq!(snapshot["listener_ready"], true);

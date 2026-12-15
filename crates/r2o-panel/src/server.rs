@@ -508,135 +508,57 @@ fn panel_asset(config: &Config, request: &Request<'_>) -> Response {
     if request.path == "/" {
         return static_asset(config, request, "index.html", "text/html; charset=utf-8");
     }
-    for (route, file, content_type) in [
-        ("/assets/favicon.svg", "favicon.svg", "image/svg+xml"),
-        ("/assets/meta-marks.png", "meta-marks.png", "image/png"),
+    let Some(name) = request.path.strip_prefix("/assets/") else {
+        return text_response(404, "not found\n");
+    };
+    // Only serve names in the allowlist. Fonts use flat URLs too.
+    const ASSETS: &[(&str, &[&str])] = &[
+        ("image/svg+xml", &["favicon.svg", "refresh-mask.svg"]),
+        ("image/png", &["meta-marks.png"]),
         (
-            "/assets/refresh-mask.svg",
-            "refresh-mask.svg",
-            "image/svg+xml",
-        ),
-        ("/assets/panel.css", "panel.css", "text/css; charset=utf-8"),
-        (
-            "/assets/panel.js",
-            "panel.js",
-            "application/javascript; charset=utf-8",
-        ),
-        (
-            "/assets/marked.js",
-            "marked.js",
-            "application/javascript; charset=utf-8",
-        ),
-        (
-            "/assets/release-markdown.js",
-            "release-markdown.js",
-            "application/javascript; charset=utf-8",
-        ),
-        (
-            "/assets/diagnostics.js",
-            "diagnostics.js",
-            "application/javascript; charset=utf-8",
-        ),
-        (
-            "/assets/telegram-flow.js",
-            "telegram-flow.js",
-            "application/javascript; charset=utf-8",
-        ),
-        (
-            "/assets/telegram-flow-prototype.js",
-            "telegram-flow-prototype.js",
-            "application/javascript; charset=utf-8",
-        ),
-        (
-            "/assets/gsap.js",
-            "gsap.js",
-            "application/javascript; charset=utf-8",
-        ),
-        (
-            "/assets/panel-motion.js",
-            "panel-motion.js",
-            "application/javascript; charset=utf-8",
-        ),
-        (
-            "/assets/supporter-gallery.css",
-            "supporter-gallery.css",
             "text/css; charset=utf-8",
+            &["panel.css", "supporter-gallery.css"],
         ),
         (
-            "/assets/supporter-gallery.js",
-            "supporter-gallery.js",
             "application/javascript; charset=utf-8",
+            &[
+                "panel.js",
+                "marked.js",
+                "release-markdown.js",
+                "diagnostics.js",
+                "telegram-flow.js",
+                "telegram-flow-prototype.js",
+                "gsap.js",
+                "panel-motion.js",
+                "supporter-gallery.js",
+                "supporter-art.js",
+                "supporters.js",
+            ],
         ),
         (
-            "/assets/supporter-art.js",
-            "supporter-art.js",
-            "application/javascript; charset=utf-8",
-        ),
-        (
-            "/assets/supporters.js",
-            "supporters.js",
-            "application/javascript; charset=utf-8",
-        ),
-        ("/assets/onest.woff2", "fonts/onest.woff2", "font/woff2"),
-        ("/assets/jbmono.woff2", "fonts/jbmono.woff2", "font/woff2"),
-        (
-            "/assets/nunito-cyrillic.woff2",
-            "fonts/nunito-cyrillic.woff2",
             "font/woff2",
+            &[
+                "fonts/onest.woff2",
+                "fonts/jbmono.woff2",
+                "fonts/nunito-cyrillic.woff2",
+                "fonts/nunito-latin.woff2",
+                "fonts/manrope-cyrillic.woff2",
+                "fonts/manrope-latin.woff2",
+                "fonts/unbounded-cyrillic.woff2",
+                "fonts/unbounded-latin.woff2",
+                "fonts/unbounded-wordmark.woff2",
+                "fonts/plexmono-cyrillic.woff2",
+                "fonts/plexmono-latin.woff2",
+                "fonts/plexmono-semibold-cyrillic.woff2",
+                "fonts/plexmono-semibold-latin.woff2",
+            ],
         ),
-        (
-            "/assets/nunito-latin.woff2",
-            "fonts/nunito-latin.woff2",
-            "font/woff2",
-        ),
-        (
-            "/assets/manrope-cyrillic.woff2",
-            "fonts/manrope-cyrillic.woff2",
-            "font/woff2",
-        ),
-        (
-            "/assets/manrope-latin.woff2",
-            "fonts/manrope-latin.woff2",
-            "font/woff2",
-        ),
-        (
-            "/assets/unbounded-cyrillic.woff2",
-            "fonts/unbounded-cyrillic.woff2",
-            "font/woff2",
-        ),
-        (
-            "/assets/unbounded-latin.woff2",
-            "fonts/unbounded-latin.woff2",
-            "font/woff2",
-        ),
-        (
-            "/assets/unbounded-wordmark.woff2",
-            "fonts/unbounded-wordmark.woff2",
-            "font/woff2",
-        ),
-        (
-            "/assets/plexmono-cyrillic.woff2",
-            "fonts/plexmono-cyrillic.woff2",
-            "font/woff2",
-        ),
-        (
-            "/assets/plexmono-latin.woff2",
-            "fonts/plexmono-latin.woff2",
-            "font/woff2",
-        ),
-        (
-            "/assets/plexmono-semibold-cyrillic.woff2",
-            "fonts/plexmono-semibold-cyrillic.woff2",
-            "font/woff2",
-        ),
-        (
-            "/assets/plexmono-semibold-latin.woff2",
-            "fonts/plexmono-semibold-latin.woff2",
-            "font/woff2",
-        ),
-    ] {
-        if request.path == route {
-            return static_asset(config, request, file, content_type);
+    ];
+    for &(content_type, files) in ASSETS {
+        for &file in files {
+            if name == file.strip_prefix("fonts/").unwrap_or(file) {
+                return static_asset(config, request, file, content_type);
+            }
         }
     }
     text_response(404, "not found\n")
@@ -1267,10 +1189,8 @@ fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
     };
     // Build the overview from counters, not a redacted copy of a live report.
     // Unknown fields, host names, configuration and per-process IDs stay private.
-    let mut snapshot = if monitor {
-        json!({"monitor_only":true})
-    } else {
-        let mut snapshot = snapshot(config, linked, have_catalog);
+    let mut snapshot = snapshot(config, linked, have_catalog, monitor);
+    if !monitor {
         let meta_searches: Vec<_> = knowledge["searches"]
             .as_array()
             .into_iter()
@@ -1286,8 +1206,8 @@ fn api_status(config: &Config, query: &str, monitor: bool) -> Response {
             .take(20)
             .collect();
         snapshot["meta_protection"]["searches"] = Value::Array(meta_searches);
-        snapshot
-    };
+    }
+    snapshot["version"] = Value::String(config.version.clone());
     snapshot["mode"] = Value::String(config.mode.clone());
     for (name, value) in [
         ("controls_enabled", !monitor && config.control_enabled),
@@ -2084,7 +2004,42 @@ fn unavailable_knowledge() -> (Value, Option<String>, bool) {
     )
 }
 
-fn snapshot(config: &Config, linked: bool, have_catalog: bool) -> Value {
+fn snapshot(config: &Config, linked: bool, have_catalog: bool, monitor: bool) -> Value {
+    let telegram_config = read_regular_file(&config.config_path, BODY_MAX).ok();
+    let (tg_enabled, tg_configured) = telegram_config
+        .as_deref()
+        .map(telegram_config_flags_from_bytes)
+        .unwrap_or_default();
+    let tg_running = pid_path_running(&config.telegram_pid_path).is_some();
+    let tg_mtproto = telegram_config
+        .as_deref()
+        .is_some_and(telegram_mtproto_enabled);
+    let tg_status = telegram_status(config, tg_enabled || tg_mtproto, tg_configured, tg_running);
+    if monitor {
+        // Only accept a known state, even from a legacy or malformed stats socket.
+        let status = match tg_status {
+            "local" | "connecting" | "connected" => {
+                let reply = read_telegram_socket(
+                    &config.telegram_stats_path,
+                    b"monitor\n",
+                    Duration::from_millis(150),
+                    64,
+                );
+                reply
+                    .filter(|s| {
+                        matches!(
+                            s.as_str(),
+                            Some("local" | "connected" | "connecting" | "unavailable")
+                        )
+                    })
+                    .unwrap_or(Value::Null)
+            }
+            _ => tg_status.into(),
+        };
+        let mut snapshot = json!({"monitor_only":true});
+        snapshot["telegram_status"] = status;
+        return snapshot;
+    }
     let now = OffsetDateTime::now_utc();
     let taken = now
         .format(&Rfc3339)
@@ -2104,11 +2059,6 @@ fn snapshot(config: &Config, linked: bool, have_catalog: bool) -> Value {
     } else {
         0
     };
-    let telegram_config = read_regular_file(&config.config_path, BODY_MAX).ok();
-    let (tg_enabled, tg_configured) = telegram_config
-        .as_deref()
-        .map(telegram_config_flags_from_bytes)
-        .unwrap_or_default();
     let proxy_settings = telegram_config
         .as_deref()
         .and_then(|raw| telegram_proxy::Settings::read(raw).ok())
@@ -2116,11 +2066,6 @@ fn snapshot(config: &Config, linked: bool, have_catalog: bool) -> Value {
     let worker_domains = telegram_config
         .as_deref()
         .and_then(|raw| worker_domains_from_bytes(raw).ok());
-    let tg_running = pid_path_running(&config.telegram_pid_path).is_some();
-    let tg_mtproto = telegram_config
-        .as_deref()
-        .is_some_and(telegram_mtproto_enabled);
-    let tg_status = telegram_status(config, tg_enabled || tg_mtproto, tg_configured, tg_running);
     let action = config
         .action
         .lock()
@@ -2236,7 +2181,6 @@ fn snapshot(config: &Config, linked: bool, have_catalog: bool) -> Value {
         snapshot[name] = Value::Bool(value);
     }
     for (name, value) in [
-        ("version", &config.version),
         ("commit", &config.commit),
         ("built", &config.built),
         ("panel_listen", &config.panel_listen),
@@ -3700,22 +3644,16 @@ fn telegram_status(
     if !configured {
         return "not_configured";
     }
-    if !enabled {
+    if !enabled || !running {
         return "stopped";
     }
-    let stored = read_regular_file(&config.telegram_status_path, 64)
-        .ok()
-        .and_then(|raw| {
-            std::str::from_utf8(&raw).ok().map(|value| {
-                value
-                    .trim_end_matches(|byte| matches!(byte, '\r' | '\n' | ' ' | '\t'))
-                    .to_owned()
-            })
-        });
-    if !running {
-        return "stopped";
-    }
-    match stored.as_deref().unwrap_or("") {
+    let stored = read_regular_file(&config.telegram_status_path, 64).ok();
+    match stored
+        .as_deref()
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .unwrap_or("")
+        .trim_ascii_end()
+    {
         "connected" => "connected",
         "connecting" => "connecting",
         "local" => "local",
@@ -3754,7 +3692,7 @@ fn telegram_exchange(
     let deadline = std::time::Instant::now() + timeout;
     let _ = stream.set_write_timeout(Some(Duration::from_millis(1250)));
     stream.write_all(request).ok()?;
-    let mut raw = Vec::with_capacity(2048);
+    let mut raw = Vec::with_capacity(limit.min(2048));
     let mut chunk = [0u8; 4096];
     let mut complete = false;
     while raw.len() < limit {

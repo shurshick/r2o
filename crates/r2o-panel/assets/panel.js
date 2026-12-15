@@ -3078,9 +3078,16 @@
     } else if (this.m && this.m.engine && !this.m.fresh) {
       tone = "warn"; parts = [el(doc, "span", "", "Цифры в обзоре показаны по последнему полученному снимку.")];
     }
-    if (!parts && this.monitorOnly) {
-      tone = "info";
-      parts = [el(doc, "b", "", "Только просмотр."), " Для управления включите «Доступ из любых сетей» в разделе «Система» из домашней сети."];
+    if (this.monitorOnly && this.m && !this.accessDenied) {
+      var snap = this.m.snap;
+      var tg = !this.failed && TG[snap.telegram_status];
+      var badge = el(doc, "span", "meta-chip", "Telegram · " + (tg ? tg.word : "Нет данных"));
+      badge.dataset.tone = tg ? tg.lamp : "idle";
+      if (!parts) {
+        tone = "info";
+        parts = [el(doc, "b", "", "Только просмотр"), "Управление можно включить в «Системе» из домашней сети."];
+      }
+      parts.push(el(doc, "span", "monitor-version", releaseLabel(snap.version)), badge);
     }
     if (!parts) {
       if (n.hidden || n.__closing) return;

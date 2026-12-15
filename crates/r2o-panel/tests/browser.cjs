@@ -2601,9 +2601,25 @@ esac
   // system page must only poll the reduced status on either platform.
   for (const platform of ["keenetic", "openwrt"]) {
     const monitorPort = await freePort();
+    const tgPid = path.join(work, "monitor.pid");
+    const tgConfig = path.join(work, "monitor.config");
+    const tgStatus = path.join(work, "monitor.status");
+    const tgSocket = path.join(work, "monitor.sock");
+    fs.writeFileSync(tgPid, String(process.pid));
+    fs.writeFileSync(tgConfig, "TG_ENABLED=1\nTG_MODE=local\n");
+    fs.writeFileSync(tgStatus, "local\n");
+    const telegram = net.createServer(stream => {
+      stream.once("data", request => {
+        assert.equal(request.toString(), "monitor\n");
+        stream.end('"connected"\n');
+      });
+    });
+    telegram.listen(tgSocket);
+    await once(telegram, "listening");
     const monitor = spawn(panelBinary, [
       "serve", "--listen", `localhost:${monitorPort}`, "--mode", "off",
-      "--manager-root", managerRoot, "--config", configPath, "--live", livePath,
+      "--manager-root", managerRoot, "--config", tgConfig, "--live", livePath,
+      "--telegram-pid", tgPid, "--telegram-status", tgStatus, "--telegram-stats", tgSocket,
       "--assets", path.join(work, "embedded-only"), "--state-dir", work
     ], { env: { ...process.env, R2O_PANEL_PLATFORM: platform } });
     try {
@@ -2611,6 +2627,13 @@ esac
       await call("Emulation.setDeviceMetricsOverride", { width: 360, height: 800, deviceScaleFactor: 1, mobile: true });
       await call("Page.navigate", { url: `http://localhost:${monitorPort}/#diagnostics` });
       await waitFor(() => evaluate(`location.port === "${monitorPort}" && document.getElementById("notice")?.innerText.includes("Только просмотр")`), `обзор через прокси на ${platform}`);
+      const summary = await evaluate(`fetch("/api/status").then(r => r.json()).then(data => data.snapshot)`);
+      assert.equal(summary.telegram_status, "connected");
+      assert.equal(summary.telegram_stats, undefined);
+      assert.equal(await evaluate(`document.querySelector(".monitor-version").innerText.includes(${JSON.stringify(summary.version)}) &&
+        document.querySelector("#notice .meta-chip").innerText === "Telegram · Подключён"`), true);
+      fs.unlinkSync(tgPid);
+      await waitFor(() => evaluate(`document.querySelector("#notice .meta-chip")?.innerText === "Telegram · Остановлен"`), "обновление Telegram без перезагрузки");
       assert.equal(await evaluate(`document.body.scrollWidth <= innerWidth && !document.querySelector(".rail").offsetWidth &&
         document.querySelector("#diagnostics").hidden && !!document.querySelector("#overview-cpu").offsetWidth &&
         !document.querySelector("#engine-actions button, #now a[href], #now .metric-card:is(button,a)")`), true);
@@ -2619,6 +2642,7 @@ esac
       assert.equal(await evaluate(`fetch("/api/control/start", {method:"POST", headers:{"X-R2O-Origin":location.origin}}).then(r => r.status)`), 403);
     } finally {
       monitor.kill();
+      await new Promise(resolve => telegram.close(resolve));
     }
   }
   assert.deepEqual(runtimeErrors, [], `ошибки JavaScript в браузере: ${runtimeErrors.join("; ")}`);
