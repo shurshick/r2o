@@ -41,6 +41,19 @@ Rust-алгоритмы прокси и его тестовые сценарии
 [QR Code generator v1.8.0](https://www.nayuki.io/page/qr-code-generator-library).
 Сохранено уведомление [MIT, Copyright (c) Project Nayuki](docs/licenses/qrcodegen.txt).
 
+## Локальные зависимости Cargo
+
+В [корневом манифесте](Cargo.toml) раздел `[patch.crates-io]` выбирает локальные копии трёх библиотек. Для проверки конкретной сборки сопоставьте [Cargo.lock](Cargo.lock) с манифестами этой ревизии.
+
+| Компонент | Версия в локальной копии | Лицензия по манифесту |
+| --- | --- | --- |
+| [quinn](vendor/quinn/Cargo.toml) | 0.11.12 | [MIT](vendor/quinn/LICENSE-MIT) или [Apache-2.0](vendor/quinn/LICENSE-APACHE) |
+| [quinn-proto](vendor/quinn-proto/Cargo.toml) | 0.11.19 | [MIT](vendor/quinn-proto/LICENSE-MIT) или [Apache-2.0](vendor/quinn-proto/LICENSE-APACHE) |
+| [rustls](vendor/rustls/Cargo.toml) | 0.23.43 | [Apache-2.0](vendor/rustls/LICENSE-APACHE), [ISC](vendor/rustls/LICENSE-ISC) или [MIT](vendor/rustls/LICENSE-MIT) |
+| [tg-ws-proxy-rs](vendor/tg-ws-proxy-rs/R2O.md) | 2.8.2 | [MIT](vendor/tg-ws-proxy-rs/LICENSE) |
+
+[Модуль Telegram](crates/r2o-telegram/Cargo.toml) подключает четвёртую библиотеку напрямую по пути. [Скрипт упаковки](scripts/package-release.sh) кладёт `LICENSE` и `THIRD_PARTY_NOTICES.md` в корень основного архива, тексты лицензий в `router/licenses/`. При наличии подготовленного [списка уведомлений Cargo](scripts/cargo-release-notices.py) он попадает туда как `cargo-licenses.txt.gz`. Ссылки на манифесты в этом документе открываются в дереве исходников.
+
 ## Cloudflare Worker для Telegram
 
 - [`docs/telegram-cloudflare/worker.js`](docs/telegram-cloudflare/worker.js) —
@@ -48,7 +61,7 @@ Rust-алгоритмы прокси и его тестовые сценарии
   путь `telegram/cloudflare/worker.js`, blob `e600ab7fda2092a7d4727e9c682f38c13d4255a4`.
 - Исходник основан на [Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy/blob/main/docs/EN/CfWorker.md), MIT, Copyright (c) 2026 Flowseal.
   Полное уведомление сохранено в самом JS-файле.
-- Скриншоты в [прежнем руководстве](https://github.com/t0fox/r2o/blob/515f4712d900c96c999b422daed9a031da5397f6/docs/telegram-cloudflare/README.md) подключены по исходным ссылкам
+- Скриншоты в [инструкции Worker](docs/telegram-cloudflare/README.md) подключены по исходным ссылкам
   из [руководства Flowseal](https://github.com/Flowseal/tg-ws-proxy/blob/main/docs/RU/CfWorker.md);
   [лицензия источника](https://github.com/Flowseal/tg-ws-proxy/blob/main/LICENSE) — MIT.
 - Worker развёртывается пользователем отдельно; в сборку роутера он не включается.
