@@ -4010,17 +4010,73 @@ mod http_tests {
         ] {
             assert_eq!(send(post, &backend, &format!("{ip}{bad}"), "").status, 403);
         }
-        for path in ["access", "keendns", "rci-token"] {
+        let settings = "POST /api/panel/access";
+        let api = "GET /api/panel/access";
+        let json_headers = format!("{page}Content-Type: application/json\r\n");
+        for host in [public, &backend] {
+            assert_eq!(send(api, host, ip, "").status, 200);
             assert_eq!(
-                send(&format!("POST /api/panel/{path}"), &backend, page, "{}").status,
+                send(
+                    settings,
+                    host,
+                    "Origin: https://other.example\r\n",
+                    r#"{"disable":true}"#
+                )
+                .status,
                 403
             );
         }
+        let rci = "POST /api/panel/rci-token";
+        #[cfg(all(unix, feature = "keenetic"))]
+        {
+            assert_eq!(send("GET /api/panel/keendns", &backend, ip, "").status, 200);
+            let result = send(
+                rci,
+                &backend,
+                &json_headers,
+                r#"{"token":"fixture-secret"}"#,
+            );
+            assert_eq!(result.status, 200);
+            assert!(!String::from_utf8_lossy(&result.body).contains("fixture-secret"));
+            assert_eq!(
+                fs::read_to_string(root.join("state/rci.token")).unwrap(),
+                "fixture-secret"
+            );
+        }
+        assert_eq!(
+            send(
+                settings,
+                &backend,
+                &json_headers,
+                r#"{"networks":"10.8.0.1","accept_risk":true}"#
+            )
+            .status,
+            409
+        );
+        assert_eq!(
+            send(
+                settings,
+                &backend,
+                &json_headers,
+                r#"{"networks":"invalid","accept_risk":true,"replace_any":true}"#
+            )
+            .status,
+            400
+        );
+        assert_eq!(send(api, &backend, ip, "").status, 200);
+        assert_eq!(
+            send(settings, &backend, &json_headers, r#"{"disable":true}"#).status,
+            200
+        );
+        assert_eq!(send(api, &backend, ip, "").status, 403);
         access(
             &json!({"any_network":true, "digest":hex::encode(Sha256::digest(b"test-key"))})
                 .to_string(),
         );
         assert_eq!(send(status, &backend, ip, "").status, 401);
+        for route in [api, settings, rci, "GET /api/panel/keendns"] {
+            assert_eq!(send(route, &backend, &json_headers, "").status, 401);
+        }
         let login = send(
             "POST /api/panel/login",
             &backend,
@@ -4045,6 +4101,27 @@ mod http_tests {
         assert_eq!(send(post, &backend, &plain_hop, "").status, 409);
         let renamed = headers.replace("__Host-r2o-panel=", "r2o-vpn=");
         assert_eq!(send(status, &backend, &renamed, "").status, 401);
+        let auth = format!("{headers}Content-Type: application/json\r\n");
+        assert_eq!(send(api, &backend, &headers, "").status, 200);
+        #[cfg(all(unix, feature = "keenetic"))]
+        {
+            assert_eq!(send(rci, &backend, &auth, r#"{"remove":true}"#).status, 200);
+            assert!(!root.join("state/rci.token").exists());
+        }
+        let switch = r#"{"networks":"10.8.0.2","accept_risk":true,"replace_any":true}"#;
+        let result = send(settings, &backend, &auth, switch);
+        assert_eq!(result.status, 200);
+        let reply: Value = serde_json::from_slice(&result.body).unwrap();
+        assert_eq!(reply["key"].as_str().unwrap().len(), 48);
+        let stored: Value =
+            serde_json::from_slice(&fs::read(root.join("state/panel-access.json")).unwrap())
+                .unwrap();
+        assert_eq!(stored["networks"], "10.8.0.2");
+        assert!(stored.get("any_network").is_none());
+        assert_eq!(
+            send(settings, &backend, &auth, r#"{"disable":true}"#).status,
+            403
+        );
         access("null");
         assert_eq!(send(status, &backend, &headers, "").status, default_status);
         assert_eq!(send(post, &backend, &headers, "").status, 403);

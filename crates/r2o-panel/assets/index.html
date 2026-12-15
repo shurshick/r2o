@@ -858,7 +858,7 @@
             <div>
               <h3 id="external-title">Критически опасные настройки</h3>
               <label for="external-switch">Доступ из любых сетей</label>
-              <p id="external-hint" class="diag-history-note">Управляйте R2O с любого IP по адресу или доменному имени панели. Можно подключиться напрямую, через VPN, KeenDNS, Cloudflare Tunnel или другой прокси. R2O не открывает порты на WAN.</p>
+              <p id="external-hint" class="diag-history-note">Полное управление через VPN, KeenDNS, Cloudflare Tunnel, любой прокси или напрямую. Можно менять все настройки панели, включая ключ и токен RCI. R2O не открывает порты WAN.</p>
               <details class="access-guide">
                 <summary>Как подключить панель через прокси</summary>
                 <p><strong>KeenDNS.</strong> Добавьте веб-приложение в настройках KeenDNS. Выберите сам роутер, протокол HTTP и порт панели (обычно 8090). Разрешите вход нужным пользователям и откройте поддомен по HTTPS.</p>
@@ -915,7 +915,7 @@
       <label class="tg-worker-field" for="rci-value">Токен доступа KeeneticOS
         <input id="rci-value" type="password" placeholder="Вставьте токен" required autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="rci-hint rci-error">
       </label>
-      <p class="tg-worker-note" id="rci-hint">Вводите токен только в доверенной локальной сети. HTTP не шифрует данные. После сохранения токен нельзя посмотреть в панели.</p>
+      <p class="tg-worker-note" id="rci-hint">Используйте HTTPS, VPN или доверенную локальную сеть. HTTP не шифрует токен. После сохранения токен нельзя посмотреть в панели.</p>
     </div>
     <p id="rci-error" class="tg-worker-message" role="alert"></p>
     <div class="tg-worker-footer">
@@ -928,7 +928,7 @@
 <dialog class="tg-worker-dialog sys-danger sys-critical" id="external-dialog" aria-labelledby="external-heading" aria-describedby="external-warning">
   <h2 id="external-heading">Разрешить вход из любых сетей?</h2>
   <form id="external-form" autocomplete="off">
-    <p id="external-warning" class="tg-worker-intro"><strong>Панель может стать доступной из интернета.</strong> Ограничений по IP и домену не будет. Посторонние смогут изменить настройки и нарушить работу роутера, если получат доступ. Защитите вход на стороне прокси и используйте HTTPS или VPN.</p>
+    <p id="external-warning" class="tg-worker-intro"><strong>Панель может стать доступной из интернета.</strong> Каждый, кто войдёт, получит полные права в R2O и сможет изменить ключ, закрыть вам доступ или нарушить работу роутера. Защитите вход на прокси. Используйте HTTPS или VPN.</p>
     <label class="risk-check key-choice" for="external-without-key">
       <input type="checkbox" id="external-without-key" autocomplete="off" aria-describedby="external-key-note">Разрешить вход без ключа R2O
     </label>
@@ -948,7 +948,7 @@
 <dialog class="tg-worker-dialog sys-danger" id="access-dialog" aria-labelledby="access-heading" aria-describedby="access-warning">
   <h2 id="access-heading">Разрешить доступ через VPN?</h2>
   <form id="access-form">
-    <p id="access-warning" class="tg-worker-intro">Введите адрес, который VPN выдал устройству, или подсеть клиентов. Для доступа через доменное имя KeenDNS выберите «Доступ из любых сетей».</p>
+    <p id="access-warning" class="tg-worker-intro">Укажите IP клиента или подсеть VPN. Если включён полный доступ, список заменит его и закроет текущий сеанс. Вход через прокси по списку недоступен.</p>
     <label class="tg-worker-field" for="access-networks">IP или подсеть VPN, по одной записи на строку
       <textarea id="access-networks" aria-describedby="access-error" rows="3" placeholder="10.8.0.2&#10;fd42:abcd::/64" spellcheck="false" maxlength="2048" required></textarea>
     </label>

@@ -1957,7 +1957,7 @@ esac
 
 #[test]
 #[cfg(unix)]
-fn rci_token_is_local_write_only_and_replaceable() {
+fn rci_token_is_write_only_and_replaceable() {
     use std::os::unix::fs::{MetadataExt, symlink};
     let temp = TempDir::new();
     let mut config = Config::default();
@@ -2256,11 +2256,27 @@ fn remote_any_network_requires_explicit_consent_key_and_matching_origin() {
         .status,
         403
     );
-    for local in [path, "/api/panel/keendns", "/api/panel/rci-token"] {
-        assert_eq!(get(&config, host, local, &headers).status, 403);
+    for route in [path, "/api/panel/keendns", "/api/panel/rci-token"] {
+        assert_eq!(get(&config, host, route, forwarded).status, 401);
         assert_eq!(
-            post(&config, local, &origin, &headers, r#"{"disable":true}"#).status,
+            post(&config, route, &origin, forwarded, r#"{"disable":true}"#).status,
+            401
+        );
+        assert_eq!(
+            post(
+                &config,
+                route,
+                "https://other.example.org",
+                &headers,
+                r#"{"disable":true}"#
+            )
+            .status,
             403
+        );
+        // Keenetic-only routes are absent on this platform, just like LAN.
+        assert_eq!(
+            get(&config, host, route, &headers).status,
+            if route == path { 200 } else { 404 }
         );
     }
     let local = make_config();
@@ -2423,14 +2439,17 @@ fn remote_change_login_keeps_proxy_access_until_explicit_disable() {
     let local = cookie(proxy_post(&config, "/api/panel/login", &login));
     assert_eq!(action("", &change).status, 401);
     assert_eq!(
-        proxy("POST /api/panel/access", &local, &change.to_string()).status,
-        403
+        proxy("POST /api/panel/access", "", &change.to_string()).status,
+        401
     );
     let mut invalid = change.clone();
     invalid["confirm"] = json!("нет");
     assert_eq!(action(&local, &invalid).status, 403);
     assert_eq!(proxy("GET /api/status", "", "").status, 401);
-    assert_eq!(action(&local, &change).status, 200);
+    assert_eq!(
+        proxy("POST /api/panel/access", &local, &change.to_string()).status,
+        200
+    );
     assert_eq!(action("", &change).status, 409);
     assert_eq!(proxy("GET /api/status", "", "").status, 200);
     assert_eq!(
@@ -2439,7 +2458,7 @@ fn remote_change_login_keeps_proxy_access_until_explicit_disable() {
         json!({"any_network":true,"without_key":true})
     );
     change["without_key"] = json!(false);
-    let response = action("", &change);
+    let response = proxy("POST /api/panel/access", "", &change.to_string());
     assert_eq!(response.status, 200);
     let fresh: Value = serde_json::from_slice(&response.body).unwrap();
     assert_ne!(fresh["key"], data["key"]);
@@ -2546,8 +2565,11 @@ fn remote_without_key_is_explicit_persistent_and_still_checks_origin() {
     let origin = "Origin: https://panel.example.org\r\n";
     assert_eq!(request(change, origin).status, 200);
     for route in [path, "/api/panel/keendns", "/api/panel/rci-token"] {
-        assert_eq!(request(&format!("GET {route}"), "").status, 403);
-        assert_eq!(request(&format!("POST {route}"), origin).status, 403);
+        assert_eq!(
+            request(&format!("GET {route}"), "").status,
+            if route == path { 200 } else { 404 }
+        );
+        assert_eq!(request(&format!("POST {route}"), "").status, 403);
     }
     let local = handle_request(
         &config,

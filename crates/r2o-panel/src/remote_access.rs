@@ -336,7 +336,8 @@ fn restrict(
         Ok(value) => value,
         Err(_) => return Some(denied()),
     };
-    let any = access.as_ref().is_some_and(|v| v["any_network"] == true);
+    let full_access = access.as_ref().filter(|v| v["any_network"] == true);
+    let any = full_access.is_some();
     let proxied = proxy_header
         || public_host && (stream.is_some() || any)
         || !any
@@ -396,13 +397,14 @@ fn restrict(
         }
     }
 
-    // Decide whether management is local before accepting a different Host
-    // (NAT or a TLS terminator), regardless of the login setting.
+    // Only the explicit any-network mode extends full panel rights beyond
+    // LAN. Its login and origin checks below also cover the settings APIs.
     if setup
-        && (proxied
-            || !config.control_enabled
-            || local_proxy && config.keenetic
-            || !warp::panel_host(config, request, stream))
+        && (!config.control_enabled
+            || !any
+                && (proxied
+                    || local_proxy && config.keenetic
+                    || !warp::panel_host(config, request, stream)))
     {
         return Some(denied());
     }
@@ -415,7 +417,7 @@ fn restrict(
         };
         let (ip, local) = (client.ip().to_canonical(), local.ip().to_canonical());
         peer = Some(ip);
-        if (!any || setup) && !local_proxy {
+        if !any && !local_proxy {
             // An SSTP address can share the LAN prefix. A newly installed
             // allowlist must also take precedence over a cached LAN decision.
             if let Some(value) = vpn_access(access.as_ref(), ip) {
@@ -437,16 +439,13 @@ fn restrict(
     }
     // A proxy can be a LAN peer even with no forwarding headers. Apply
     // the selected login policy to every connection, including LAN.
-    if any {
+    if let Some(value) = full_access {
         // Forwarding headers describe individual hops, not the browser's
         // scheme. Their presence, contents and order never grant access.
         if !host.is_some_and(valid_authority) {
             return Some(denied());
         }
-        let Some(value) = access.as_ref() else {
-            return Some(denied());
-        };
-        request.any_network = !setup;
+        request.any_network = true;
         request.https_proxy = proxied;
         request.remote = true;
         let reply = check_access(config, request, value, peer);
@@ -527,13 +526,14 @@ fn require_login(
             "panel.css",
             "text/css; charset=utf-8",
         )),
-        ("GET", "/api/status") if request.any_network => {
-            error(401, "Войдите в панель").header("X-R2O-Panel", "key")
+        route => {
+            let login = error(401, "Войдите в панель");
+            match route {
+                ("GET", "/api/status") if request.any_network => login.header("X-R2O-Panel", "key"),
+                ("GET", "/api/update") => login.header("X-R2O-Panel", "login-required"),
+                _ => login,
+            }
         }
-        ("GET", "/api/update") => {
-            error(401, "Войдите в панель").header("X-R2O-Panel", "login-required")
-        }
-        _ => error(401, "Войдите в панель"),
     })
 }
 
@@ -794,6 +794,13 @@ fn settings(
         return error(400, "Некорректные настройки доступа");
     };
     let mut sessions = config.remote_sessions.lock().expect("сеансы панели");
+    // The policy used to authenticate this request must still be current.
+    let Ok(current) = panel_record(config) else {
+        return denied();
+    };
+    if current.as_ref() != expected {
+        return error(409, "Режим изменился. Обновите страницу.");
+    }
     if input.len() == 1 && input.get("disable") == Some(&Value::Bool(true)) {
         let result = if legacy {
             Access::load(config).and_then(|access| match access {
@@ -827,48 +834,47 @@ fn settings(
         Some(Value::Bool(flag)) => flag,
         _ => return denied(),
     };
-    let any = match input.get("any_network") {
+    let (any, replace_any) = match input.get("any_network") {
         Some(Value::Bool(true))
             if input.len() == 3
                 && input.get("confirm").and_then(Value::as_str) == Some("ПОДТВЕРЖДАЮ") =>
         {
-            true
+            (true, false)
         }
-        None if input.len() == 2 => false,
+        None if input.len() == 2 => (false, false),
+        // Replace full access with a validated VPN list in one write.
+        // Disabling it first would lock the remote administrator out.
+        None if request.any_network
+            && !change_login
+            && input.len() == 3
+            && input.get("replace_any") == Some(&Value::Bool(true)) =>
+        {
+            (false, true)
+        }
         _ => return denied(),
     };
-    let Ok(current) = panel_record(config) else {
-        return denied();
-    };
     if change_login {
-        // The LAN request has already passed authentication for "expected".
-        // Recheck under the session lock, then replace the record in one write.
         if !any
-            || current.as_ref() != expected
-            || !expected.is_some_and(|old| {
-                old["any_network"] == true && (old["without_key"] == true) != without_key
-            })
+            || !request.any_network
+            || expected.is_some_and(|old| (old["without_key"] == true) == without_key)
         {
-            return error(409, "Настройки входа изменились. Обновите страницу.");
+            return error(409, "Режим изменился. Обновите страницу.");
         }
-    } else if current.is_some() {
-        return error(409, "Сначала выключите действующий режим доступа");
+    } else if current.is_some() && !replace_any {
+        return error(409, "Режим доступа уже включён");
     }
     let stored = if any {
         json!({"any_network":true})
     } else {
-        let Some(networks) = input
+        let networks = input
             .get("networks")
             .and_then(Value::as_str)
-            .filter(|s| allowed(s).is_some())
-        else {
-            return error(
-                400,
-                "Укажите частные IPv4, IPv6 ULA или подсети VPN по одной на строку",
-            );
+            .unwrap_or_default();
+        let Some(ranges) = allowed(networks) else {
+            return error(400, "Укажите IP или подсеть VPN, по одному на строку");
         };
-        if admin.is_some_and(|ip| allowed(networks).is_some_and(|ranges| ranges.contains(ip))) {
-            return error(400, "Исключите свой локальный адрес из списка клиентов VPN");
+        if !replace_any && admin.is_some_and(|ip| ranges.contains(ip)) {
+            return error(400, "Уберите свой IP из списка VPN");
         }
         json!({"networks":networks})
     };
@@ -1212,7 +1218,10 @@ fn vpn_key_and_cookie_are_scoped_to_the_allowed_peer() {
     assert!(!authenticated(&config, &req, &key, Some(other)));
     assert!(!authenticated(&config, &req, &key, None));
     let disable = Request::parse(b"POST /api/panel/access HTTP/1.1\r\nHost: router\r\nOrigin: http://router\r\nContent-Type: application/json\r\n\r\n{\"disable\":true}").unwrap();
-    assert_eq!(settings(&config, &disable, None, None).status, 200);
+    assert_eq!(
+        settings(&config, &disable, None, saved().as_ref()).status,
+        200
+    );
     assert!(!authenticated(&config, &req, &key, Some(peer)));
     std::fs::remove_dir_all(&config.manager_root).unwrap();
 }

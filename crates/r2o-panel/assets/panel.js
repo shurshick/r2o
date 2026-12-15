@@ -7266,16 +7266,17 @@
     function render(data) {
       access.hidden = false;
       toggle.checked = external.disabled = !!data.enabled && !data.any_network;
-      external.checked = toggle.disabled = !!data.any_network;
+      external.checked = !!data.any_network;
+      toggle.disabled = false;
       note.toggleAttribute("data-keyless", toggle.checked && data.without_key === true);
       externalNote.toggleAttribute("data-keyless", external.checked && data.without_key === true);
       changeLogin.hidden = !external.checked;
       changeLogin.textContent = data.without_key ? "Включить ключ R2O" : "Отключить только ключ";
       note.textContent = toggle.checked ?
         (data.without_key ? "Вход без ключа · " : "Вход по ключу · ") + data.networks.split("\n").join(", ") :
-        external.checked ? "Чтобы указать список IP, выключите доступ из любых сетей." : "Выключено";
+        external.checked ? "Переход на список IP отключит полный доступ. Добавьте свой адрес в VPN, чтобы сохранить управление." : "Выключено";
       externalNote.textContent = external.checked ?
-        (data.without_key ? "Включено без ключа. Любой, кто откроет панель, сможет менять настройки." : "Ключ R2O нужен во всех сетях, в том числе дома. Чтобы убрать запрос ключа и сохранить управление, нажмите «Отключить только ключ».") :
+        (data.without_key ? "Без ключа. Любой, кто откроет панель, получит полное управление." : "Ключ R2O нужен во всех сетях, в том числе дома.") :
         toggle.checked ? "Сначала выключите доступ по списку IP." : data.keenetic ? "Без других настроек через KeenDNS и VPN доступен только обзор." : "Выключено";
     }
     function bindAccess(prefix, button, popup, field, message) {
@@ -7288,13 +7289,13 @@
       function updateKeyChoice() {
         if (changing) {
           keyNote.textContent = withoutKey.checked ?
-            "Доступ через KeenDNS и другие прокси сохранится. Прежний ключ перестанет действовать. Любой, кто откроет панель, сможет менять настройки без ключа." :
-            "Доступ из любых сетей сохранится. R2O выдаст новый ключ и запросит его при следующем входе, в том числе из домашней сети.";
+            "Прежний ключ перестанет действовать. Любой, кто откроет панель, получит полное управление." :
+            "Сохраните новый ключ. Он потребуется во всех сетях, в том числе дома.";
           submit.textContent = withoutKey.checked ? "Отключить ключ" : "Создать ключ";
           return;
         }
         keyNote.textContent = !withoutKey.checked ? regularNote : any ?
-          "Любой, кто откроет панель, сможет менять настройки и запускать обновления без ключа." :
+          "Любой, кто откроет панель, сможет изменить все настройки без ключа." :
           "Все устройства из указанных сетей смогут менять настройки без ключа.";
         submit.textContent = withoutKey.checked ? "Включить без ключа" : regularAction;
       }
@@ -7334,7 +7335,7 @@
         result.hidden = true;
         error.textContent = "";
         dialog.setAttribute("aria-describedby", "access-warning");
-        get("access-heading").textContent = "Разрешить доступ через VPN?";
+        get("access-heading").textContent = external.checked ? "Заменить полный доступ списком VPN?" : "Разрешить доступ через VPN?";
         validate();
         popup.showModal();
       }
@@ -7363,6 +7364,7 @@
         try {
           var params = any ? { any_network: true, accept_risk: true, confirm: field.value } :
             { networks: field.value.trim(), accept_risk: true };
+          if (!any && external.checked) params.replace_any = true;
           if (changing) params.change_login = true;
           if (changing || withoutKey.checked) params.without_key = withoutKey.checked;
           var data = await api("access", params);

@@ -2545,9 +2545,13 @@ esac
     await evaluate(`document.querySelector('#keendns-login-password').value = ${JSON.stringify(secret)};
       document.querySelector('#keendns-login-form button').click()`);
     await waitFor(() => evaluate(`${anySwitch}?.checked && !${anySwitch}.disabled`).catch(() => false), "локальный вход с ключом");
-    assert.equal(await evaluate("document.querySelector('#access-switch').disabled"), true);
+    assert.equal(await evaluate("document.querySelector('#access-switch').disabled"), false);
   }
   await loginWithKey(anyKey);
+  await evaluate("document.querySelector('#access-switch').click()");
+  assert.equal(await evaluate("document.querySelector('#access-dialog').open && document.querySelector('#access-heading').textContent.includes('Заменить')"), true);
+  await evaluate("document.querySelector('#access-cancel').click()");
+  assert.equal(await evaluate(`${anySwitch}.checked`), true);
   const authButton = "document.querySelector('#external-auth')";
   assert.equal(await evaluate(`${authButton}.offsetWidth > 0 && ${authButton}.textContent.includes("Отключить")`), true);
   await evaluate(`${authButton}.click()`);
