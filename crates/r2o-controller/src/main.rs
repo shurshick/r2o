@@ -30,7 +30,7 @@ use r2o_controller::discovery::r2o_load_ipv4_cidrs;
 #[cfg(unix)]
 use r2o_controller::discovery::{R2oCidrCache, excluded_host, r2o_ru_ip};
 #[cfg(unix)]
-use r2o_controller::discovery::{excluded, load_exclusions, prune_excluded};
+use r2o_controller::discovery::{excluded, explicitly_excluded, load_exclusions, prune_excluded};
 use r2o_controller::domain::normalize;
 #[cfg(unix)]
 use r2o_controller::ech::{R2oEchDnsAnswer, R2oEchDnsContext};
@@ -16523,6 +16523,9 @@ fn r2o_first_syn_google(ip: std::net::IpAddr) -> bool {
 /// блокировки.
 #[cfg(unix)]
 fn r2o_is_ru_target(host: &str, endpoint: &str) -> bool {
+    if r2o_cdn_node_cluster(host).is_some() {
+        return false;
+    }
     r2o_is_ru_host(host) || r2o_endpoint_ip(endpoint).is_some_and(r2o_ru_ip)
 }
 
@@ -16761,6 +16764,80 @@ fn r2o_video_neighbor_syn_candidate(
                 continue;
             };
             let score = (binding.level, binding.successes, binding.confirmed);
+            if best.as_ref().is_none_or(|(current, _)| score > *current) {
+                best = Some((score, prepared));
+            }
+        }
+    }
+    best.map(|(_, prepared)| prepared)
+}
+
+/// Подтверждённый план любого узла видеосети для уже известного по ClientHello
+/// имени из кластера `rN---sn-...`/`rrN---sn-...`. Нужен, когда узел оказался
+/// в российской подсети и обычный sibling-поиск не нашёл соседа того же
+/// кластера; план всё равно проверяется реальным обменом на цели.
+#[cfg(unix)]
+fn r2o_video_cdn_syn_candidate(
+    catalog: &Catalog,
+    target: &r2o_controller::discovery::DiscoveryTarget,
+) -> Option<PreparedCandidate> {
+    let target_cluster = r2o_cdn_node_cluster(&target.host)?;
+    let target_shape = control::r2o_link_shape_tcp_base(target.shape);
+    let target_profile = target.tcp_profile();
+    let (network, prefix) = r2o_endpoint_network(r2o_endpoint_ip(&target.endpoint)?);
+    let mut best: Option<((u8, u8, u8, i32, i64), PreparedCandidate)> = None;
+    for box_record in &catalog.boxes {
+        for binding in &box_record.bindings {
+            if !binding.enabled
+                || binding.kind != "name"
+                || binding.recheck_since.is_some()
+                || !binding.ech_origin.is_empty()
+                || !(binding.level >= 3
+                    || binding.level == 2 && binding.verified_by != R2O_VERBY_REPLAY_HANDSHAKE)
+                || r2o_endpoint_ip(&binding.endpoint).is_none()
+                || binding.transport != 6
+                || binding.family != target.family
+                || (target_profile != 0
+                    && !r2o_controller::discovery::binding_matches_tcp_profile(
+                        binding,
+                        target_profile,
+                    ))
+            {
+                continue;
+            }
+            let Some(binding_cluster) = r2o_cdn_node_cluster(&binding.target) else {
+                continue;
+            };
+            if !group_shape_fits(
+                control::r2o_link_shape_tcp_base(binding.shape),
+                target_shape,
+            ) {
+                continue;
+            }
+            let Ok(endpoint) = binding.endpoint.parse::<std::net::SocketAddr>() else {
+                continue;
+            };
+            let same_network = (endpoint.is_ipv4() && target.family == 4
+                || endpoint.is_ipv6() && target.family == 6)
+                && r2o_endpoint_network(endpoint.ip()) == (network, prefix);
+            let Some(plan) = box_record.plans.iter().find(|plan| {
+                plan.enabled
+                    && plan.id == binding.plan_id
+                    && plan.proto == "tls"
+                    && plan.text.len() < 4096
+            }) else {
+                continue;
+            };
+            let Ok(prepared) = PreparedCandidate::prepare(&plan.text, Some(target.shape)) else {
+                continue;
+            };
+            let score = (
+                u8::from(same_network),
+                u8::from(binding_cluster == target_cluster),
+                binding.level as u8,
+                binding.successes,
+                binding.confirmed,
+            );
             if best.as_ref().is_none_or(|(current, _)| score > *current) {
                 best = Some((score, prepared));
             }
@@ -37129,7 +37206,12 @@ impl ControlClient {
                     }
                     .map_err(|error| format!("событие наблюдения QUIC: {error}"))?;
                     let (client, server) = flow_socket_addresses(&event.key, event.client_is_low);
-                    if excluded(server.ip())
+                    let quic_cdn = quic_hello_names
+                        .get(&event.key)
+                        .and_then(|(name, _)| name.as_deref())
+                        .and_then(r2o_cdn_node_cluster)
+                        .is_some();
+                    if (excluded(server.ip()) && !quic_cdn)
                         || quic_hello_names
                             .get(&event.key)
                             .and_then(|(name, _)| name.as_deref())
@@ -39934,9 +40016,7 @@ impl ControlClient {
         catalog: &Catalog,
         server: std::net::SocketAddr,
     ) -> Option<r2o_controller::discovery::DiscoveryTarget> {
-        if r2o_ru_ip(server.ip()) {
-            return None;
-        }
+        let ru_endpoint = r2o_ru_ip(server.ip());
         let endpoint = server.to_string();
         let family = if server.is_ipv4() { 4 } else { 6 };
         let mut best: Option<(i32, i32, r2o_controller::discovery::DiscoveryTarget)> = None;
@@ -39945,6 +40025,7 @@ impl ControlClient {
                 if !binding.enabled
                     || binding.endpoint != endpoint
                     || r2o_is_ru_host(&binding.target)
+                    || (ru_endpoint && r2o_cdn_node_cluster(&binding.target).is_none())
                     || binding.kind != "name"
                     || binding.level < 2
                     || binding.verified_by == R2O_VERBY_REPLAY_HANDSHAKE
@@ -40075,7 +40156,7 @@ impl ControlClient {
         for slot in candidates.iter_mut() {
             *slot = None;
         }
-        if excluded(server.ip()) {
+        if explicitly_excluded(server.ip()) {
             return false;
         }
         // Имя уже известно из DNS/ClientHello: российский хост не получает
@@ -40084,6 +40165,15 @@ impl ControlClient {
         let cached_target = hello_cache
             .target_for_endpoint(server, now)
             .or_else(|| Self::r2o_stored_endpoint_target(catalog, server));
+        let google = r2o_first_syn_google(server.ip());
+        let video_neighbor_candidate = (google || r2o_ru_ip(server.ip()))
+            .then(|| r2o_video_neighbor_syn_candidate(catalog, server))
+            .flatten();
+        let ru_video_bypass = r2o_ru_ip(server.ip()) && video_neighbor_candidate.is_some();
+        let cdn_node_target = cached_target
+            .as_ref()
+            .is_some_and(|target| r2o_cdn_node_cluster(&target.host).is_some());
+        let allow_ru_plan = cdn_node_target || ru_video_bypass;
         if let Some(target) = cached_target.as_ref()
             && (target.is_excluded() || r2o_is_ru_target(&target.host, &target.endpoint))
         {
@@ -40093,17 +40183,26 @@ impl ControlClient {
             );
             return false;
         }
+        if cdn_node_target || ru_video_bypass {
+            println!(
+                "SYN {server}: узел видеосети {} в подсети {}/24 или /64 получает план несмотря на российский адрес",
+                cached_target
+                    .as_ref()
+                    .map_or("", |target| target.host.as_str()),
+                server.ip()
+            );
+        }
         // Прямой HTTPS в .ru/.рф уже подтверждён: SYN-проба до SNI не нужна.
-        if r2o_ru_direct_ip(server.ip()) {
+        if r2o_ru_direct_ip(server.ip()) && !allow_ru_plan {
             return false;
         }
         // При отключённом строгом исключении РФ сохраняем старый режим:
         // без спекулятивной пробы до SNI, с проверкой после ClientHello.
-        if r2o_ru_ip(server.ip()) {
+        if r2o_ru_ip(server.ip()) && !allow_ru_plan {
             println!("SYN {server}: российская сеть, временная endpoint-проба не ставится");
             return false;
         }
-        if r2o_ru_skip_ip(server.ip()) {
+        if r2o_ru_skip_ip(server.ip()) && !allow_ru_plan {
             println!(
                 "SYN {server}: РФ-хост раскрыт ранним preflight, временная endpoint-проба не ставится"
             );
@@ -40125,10 +40224,10 @@ impl ControlClient {
             return false;
         }
         let host = server.to_string();
-        let google = r2o_first_syn_google(server.ip());
-        let video_neighbor_candidate = google
-            .then(|| r2o_video_neighbor_syn_candidate(catalog, server))
-            .flatten();
+        let video_cdn_candidate = cached_target
+            .as_ref()
+            .filter(|target| r2o_cdn_node_cluster(&target.host).is_some())
+            .and_then(|target| r2o_video_cdn_syn_candidate(catalog, target));
         let exact_candidate = (!google)
             .then(|| {
                 cached_target
@@ -40167,7 +40266,7 @@ impl ControlClient {
             (!exact_selected && sibling_candidate.is_none() && group_candidate.is_none())
                 .then(|| r2o_rtc_media_syn_candidate(catalog, event.key[0], server.port()))
                 .flatten()
-                .filter(|_| video_neighbor_candidate.is_none());
+                .filter(|_| video_neighbor_candidate.is_none() && video_cdn_candidate.is_none());
         let group_host = cached_target.as_ref().map(|target| {
             format!(
                 "{}|{}|{}|{}",
@@ -40196,6 +40295,8 @@ impl ControlClient {
             match choices.get(&choice_key) {
                 Some(choice) => choice.confirmed.unwrap_or(choice.next),
                 None if exact_selected => 0,
+                None if video_cdn_candidate.is_some() => 0,
+                None if video_neighbor_candidate.is_some() => 0,
                 None if group_candidate.is_some() => R2O_SYN_GROUP_CANDIDATE,
                 None if sibling_candidate.is_some() => R2O_SYN_SIBLING_CANDIDATE,
                 None if rtc_media_candidate.is_some() => 0,
@@ -40223,12 +40324,15 @@ impl ControlClient {
         let group_selected = index == R2O_SYN_GROUP_CANDIDATE && group_candidate.is_some();
         let sibling_selected = index == R2O_SYN_SIBLING_CANDIDATE && sibling_candidate.is_some();
         let video_neighbor_selected = index == 0 && video_neighbor_candidate.is_some();
+        let video_cdn_selected = index == 0 && video_cdn_candidate.is_some();
         if exact_selected && let Some(slot) = candidates.get_mut(0) {
             *slot = exact_candidate;
         } else if index == 0
             && let Some(slot) = candidates.get_mut(0)
         {
-            if let Some(candidate) = video_neighbor_candidate {
+            if video_cdn_selected && let Some(candidate) = video_cdn_candidate {
+                *slot = Some(candidate);
+            } else if let Some(candidate) = video_neighbor_candidate {
                 *slot = Some(candidate);
             } else if let Some(candidate) = rtc_media_candidate {
                 *slot = Some(candidate);
@@ -40280,7 +40384,7 @@ impl ControlClient {
         // Установка синхронна: по её завершении ответ уже отправлен либо канал закрыт.
         let ack = receiver.try_recv();
         println!(
-            "SYN {server}: временная endpoint-проба #{index} source_port={} group={group_selected} sibling={sibling_selected} google={google} video_neighbor={video_neighbor_selected} ack={ack:?}",
+            "SYN {server}: временная endpoint-проба #{index} source_port={} group={group_selected} sibling={sibling_selected} google={google} video_neighbor={video_neighbor_selected} video_cdn={video_cdn_selected} ack={ack:?}",
             client.port()
         );
         if result.is_err() || !matches!(&ack, Ok(Ok(Some(ack))) if ack.ok) {

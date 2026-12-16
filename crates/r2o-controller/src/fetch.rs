@@ -5357,8 +5357,9 @@ fn trim_ascii(mut value: &[u8]) -> &[u8] {
 }
 
 fn resolve_target(options: &FetchOptions) -> Result<SocketAddr, String> {
+    let cdn_node = crate::discovery::cdn_node_cluster(&options.name).is_some();
     if let Some(ip) = options.ip {
-        if crate::discovery::excluded(ip) {
+        if crate::discovery::excluded(ip) && !cdn_node {
             return Err("Адрес исключён из Discovery".into());
         }
         return Ok(SocketAddr::new(ip, options.port));
@@ -5366,7 +5367,7 @@ fn resolve_target(options: &FetchOptions) -> Result<SocketAddr, String> {
     (options.name.as_str(), options.port)
         .to_socket_addrs()
         .map_err(|error| format!("имя {} не разрешилось: {error}", options.name))?
-        .find(|addr| !crate::discovery::excluded(addr.ip()))
+        .find(|addr| !crate::discovery::excluded(addr.ip()) || cdn_node)
         .ok_or_else(|| format!("для имени {} не найден адрес", options.name))
 }
 

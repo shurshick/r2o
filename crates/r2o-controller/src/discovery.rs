@@ -142,6 +142,36 @@ pub fn excluded(ip: IpAddr) -> bool {
         .is_some_and(|list| list.contains(ip) || list.domains.skip_ru && r2o_ru_ip(ip))
 }
 
+/// Явное исключение пользователем, без правила «не трогать российские сети».
+pub fn explicitly_excluded(ip: IpAddr) -> bool {
+    USER_CIDRS.get().is_some_and(|list| list.contains(ip))
+}
+
+pub fn explicitly_excluded_host(host: &str) -> bool {
+    USER_CIDRS
+        .get()
+        .is_some_and(|list| list.domains.contains(host))
+}
+
+/// Метка кластера CDN видеосерверов из имени `rN---sn-...` / `rrN---sn-...`.
+/// Узлы таких кластеров могут находиться в российских сетях, но остаются
+/// частью внешнего видеосервиса и требуют обычного обхода DPI.
+pub fn cdn_node_cluster(host: &str) -> Option<&str> {
+    let label = host.split('.').next()?;
+    let (prefix, cluster) = label.split_once("---")?;
+    let digits = prefix
+        .strip_prefix("rr")
+        .or_else(|| prefix.strip_prefix('r'))?;
+    (!digits.is_empty()
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+        && cluster.starts_with("sn-")
+        && cluster.len() > 3
+        && cluster
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'))
+    .then_some(cluster)
+}
+
 pub fn excluded_host(host: &str) -> bool {
     USER_CIDRS
         .get()
@@ -1089,6 +1119,7 @@ pub fn resolve_unspecified_endpoint_with<F>(
 where
     F: FnMut(&str, u16, u8) -> Result<Vec<IpAddr>, String>,
 {
+    let cdn_node = cdn_node_cluster(&target.host).is_some();
     if excluded_host(&target.host) || excluded_endpoint(&target.host) {
         return Err("Цель исключена из Discovery".into());
     }
@@ -1097,7 +1128,7 @@ where
         // классификатор с собственной причиной.
         return Ok(target.clone());
     };
-    if excluded(address.ip()) {
+    if excluded(address.ip()) && !cdn_node {
         return Err("Адрес исключён из Discovery".into());
     }
     if !address.ip().is_unspecified() {
@@ -1107,10 +1138,9 @@ where
         return Ok(target.clone());
     }
     let addresses = resolve(&target.host, address.port(), target.family)?;
-    let Some(resolved) = addresses
-        .into_iter()
-        .find(|ip| ip.is_ipv4() == (target.family == 4) && !ip.is_unspecified() && !excluded(*ip))
-    else {
+    let Some(resolved) = addresses.into_iter().find(|ip| {
+        ip.is_ipv4() == (target.family == 4) && !ip.is_unspecified() && (!excluded(*ip) || cdn_node)
+    }) else {
         return Err(format!(
             "dial tcp: {}: нет IPv{} адреса",
             target.host, target.family
@@ -1196,6 +1226,15 @@ impl DiscoveryTarget {
     }
 
     pub fn is_excluded(&self) -> bool {
+        if explicitly_excluded_host(&self.host)
+            || r2o_core::cidr::endpoint_ip(&self.endpoint).is_some_and(explicitly_excluded)
+            || r2o_core::cidr::endpoint_ip(&self.host).is_some_and(explicitly_excluded)
+        {
+            return true;
+        }
+        if cdn_node_cluster(&self.host).is_some() {
+            return false;
+        }
         excluded_host(&self.host)
             || excluded_endpoint(&self.endpoint)
             || excluded_endpoint(&self.host)
@@ -1978,7 +2017,14 @@ pub fn bind_confirmed(
     endpoint: &str,
     fingerprint: Option<&Fingerprint>,
 ) -> Result<(), String> {
-    if excluded_host(target) || excluded_endpoint(endpoint) || excluded_endpoint(target) {
+    let cdn = cdn_node_cluster(target).is_some();
+    let explicit = explicitly_excluded_host(target)
+        || r2o_core::cidr::endpoint_ip(endpoint).is_some_and(explicitly_excluded)
+        || r2o_core::cidr::endpoint_ip(target).is_some_and(explicitly_excluded);
+    if explicit
+        || excluded_host(target)
+        || (!cdn && (excluded_endpoint(endpoint) || excluded_endpoint(target)))
+    {
         return Err("Адрес исключён из каталога".into());
     }
     if box_id.is_empty() || box_id.len() >= 40 {
@@ -2789,7 +2835,14 @@ fn add_confirmed_quic_binding(
     source_text: &str,
     now: i64,
 ) -> Result<String, String> {
-    if excluded_host(target) || excluded_endpoint(target) || excluded_endpoint(endpoint) {
+    let cdn = cdn_node_cluster(target).is_some();
+    let explicit = explicitly_excluded_host(target)
+        || r2o_core::cidr::endpoint_ip(endpoint).is_some_and(explicitly_excluded)
+        || r2o_core::cidr::endpoint_ip(target).is_some_and(explicitly_excluded);
+    if explicit
+        || excluded_host(target)
+        || (!cdn && (excluded_endpoint(target) || excluded_endpoint(endpoint)))
+    {
         return Err("Цель исключена из каталога".into());
     }
     let canonical = canonical_plan_text(source_text)?;

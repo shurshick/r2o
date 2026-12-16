@@ -654,9 +654,8 @@ impl Catalog {
         list: &r2o_core::cidr::Cidrs,
         ru: Option<&r2o_core::cidr::Cidrs>,
     ) -> Result<usize, CatalogError> {
-        let address = |value: &str| {
-            list.contains_endpoint(value) || ru.is_some_and(|net| net.contains_endpoint(value))
-        };
+        let explicit = |value: &str| list.contains_endpoint(value);
+        let ru_address = |value: &str| ru.is_some_and(|net| net.contains_endpoint(value));
         let mut removed = 0;
         let mut names = HashSet::new();
         let scope = |b: &Binding| {
@@ -670,8 +669,15 @@ impl Catalog {
         };
         for record in &mut self.boxes {
             record.bindings.retain(|b| {
-                if !address(&b.endpoint) && !address(&b.target) && !list.domains.excludes(&b.target)
-                {
+                // Узлы видеосетей в российских подсетях — часть внешнего
+                // сервиса; правило «не трогать российские сети» к ним не
+                // применяется, но явное исключение пользователя сохраняется.
+                let cdn = crate::discovery::cdn_node_cluster(&b.target).is_some();
+                let excluded = explicit(&b.endpoint)
+                    || explicit(&b.target)
+                    || list.domains.excludes(&b.target)
+                    || (!cdn && (ru_address(&b.endpoint) || ru_address(&b.target)));
+                if !excluded {
                     return true;
                 }
                 removed += 1;
