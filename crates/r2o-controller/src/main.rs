@@ -81853,7 +81853,7 @@ group_block_proven: false,
                 .iter()
                 .any(|candidate| candidate.plan_text == text && !candidate.group_plan)
         );
-        let (replay, replay_text) = test_video_catalog(2);
+        let (replay, replay_text) = test_video_catalog(super::R2O_VERBY_REPLAY_HANDSHAKE);
         assert!(
             matching_sibling_recovery_candidates(&replay, &target)
                 .iter()
