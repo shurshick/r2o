@@ -6869,6 +6869,27 @@ fn r2o_same_service_brand(left: &str, right: &str) -> bool {
     !left.is_empty() && left == right
 }
 
+/// Метка CDN-кластера из имени узла вида `r5---sn-...host` или
+/// `rr1---sn-...host`. Одинаковые `sn-...` у разных зон (`googlevideo.com`
+/// и `c.youtube.com`) указывают на один кластер видеосерверов, поэтому
+/// подтверждённый план такого соседа можно проверить первым.
+#[cfg(unix)]
+fn r2o_cdn_node_cluster(host: &str) -> Option<&str> {
+    let label = host.split('.').next()?;
+    let (prefix, cluster) = label.split_once("---")?;
+    let digits = prefix
+        .strip_prefix("rr")
+        .or_else(|| prefix.strip_prefix('r'))?;
+    (!digits.is_empty()
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+        && cluster.starts_with("sn-")
+        && cluster.len() > 3
+        && cluster
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'))
+    .then_some(cluster)
+}
+
 #[cfg(unix)]
 fn matching_sibling_recovery_candidates(
     catalog: &Catalog,
@@ -7389,6 +7410,7 @@ fn select_sibling_recovery_candidates(
     }
     let target_shape = control::r2o_link_shape_tcp_base(target.shape);
     let target_profile = target.tcp_profile();
+    let target_cluster = r2o_cdn_node_cluster(&target.host);
     let observations = catalog
         .domain_state
         .as_ref()
@@ -7401,7 +7423,6 @@ fn select_sibling_recovery_candidates(
     for box_record in &catalog.boxes {
         for binding in &box_record.bindings {
             if !binding.enabled
-                || binding.level < 3
                 || binding.recheck_since.is_some()
                 || binding.kind != "name"
                 || !binding.ech_origin.is_empty()
@@ -7411,6 +7432,17 @@ fn select_sibling_recovery_candidates(
             let Ok(name) = normalize(&binding.target) else {
                 continue;
             };
+            let same_cdn_cluster =
+                target_cluster.is_some() && target_cluster == r2o_cdn_node_cluster(&name);
+            // Один успешный обмен на узле того же кластера уже достаточен
+            // для проверки соседа; replay-рукопожатие без клиента — нет.
+            let level_fits = binding.level >= 3
+                || (same_cdn_cluster
+                    && binding.level == 2
+                    && binding.verified_by != R2O_VERBY_REPLAY_HANDSHAKE);
+            if !level_fits {
+                continue;
+            }
             let binding_shape = control::r2o_link_shape_tcp_base(binding.shape);
             if early_rtc && (binding_shape != target_shape || !name.ends_with(".discord.media")) {
                 continue;
@@ -7442,7 +7474,9 @@ fn select_sibling_recovery_candidates(
                     || (voice_suffix
                         && binding_shape == SHAPE_MODERN
                         && r2o_is_ech_shape(target_shape));
-                if !(voice_suffix || same_registrable || same_brand) || !shape_fits {
+                if !(voice_suffix || same_registrable || same_brand || same_cdn_cluster)
+                    || !shape_fits
+                {
                     continue;
                 }
             }
@@ -7534,7 +7568,7 @@ fn select_sibling_recovery_candidates(
             let score = (
                 u8::from(target_shape_fits),
                 u8::from(target_observation.is_some()),
-                u8::from(same_registrable || name == target.host),
+                u8::from(same_registrable || name == target.host || same_cdn_cluster),
                 source,
                 r2o_verified_by_rank(binding.verified_by),
                 binding.successes.max(0) as u32,
@@ -16662,6 +16696,77 @@ fn r2o_sibling_syn_candidate(
     matching_sibling_recovery_candidates(catalog, target)
         .into_iter()
         .find_map(|candidate| candidate.prepared)
+}
+
+/// Сетевая часть адреса для поиска соседнего узла: IPv4 /24, IPv6 /64.
+#[cfg(unix)]
+fn r2o_endpoint_network(address: std::net::IpAddr) -> (std::net::IpAddr, u8) {
+    match address {
+        std::net::IpAddr::V4(address) => {
+            let mut octets = address.octets();
+            octets[3] = 0;
+            (std::net::IpAddr::V4(std::net::Ipv4Addr::from(octets)), 24)
+        }
+        std::net::IpAddr::V6(address) => {
+            let mut octets = address.octets();
+            octets[8..].fill(0);
+            (std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets)), 64)
+        }
+    }
+}
+
+/// План уже подтверждённого видеосервера из той же подсети, что и адрес
+/// первого SYN. На YouTube один кластер GGC обычно занимает соседние адреса
+/// /24, поэтому новый эпизодический узел получает рабочий pad64-план ещё до
+/// ClientHello, а не после долгого перебора.
+#[cfg(unix)]
+fn r2o_video_neighbor_syn_candidate(
+    catalog: &Catalog,
+    server: std::net::SocketAddr,
+) -> Option<PreparedCandidate> {
+    if server.port() != 443 {
+        return None;
+    }
+    let (network, prefix) = r2o_endpoint_network(server.ip());
+    let mut best: Option<((i32, i32, i64), PreparedCandidate)> = None;
+    for box_record in &catalog.boxes {
+        for binding in &box_record.bindings {
+            if !binding.enabled
+                || binding.kind != "name"
+                || binding.recheck_since.is_some()
+                || r2o_cdn_node_cluster(&binding.target).is_none()
+                || !(binding.level >= 3
+                    || binding.level == 2 && binding.verified_by != R2O_VERBY_REPLAY_HANDSHAKE)
+            {
+                continue;
+            }
+            let Ok(endpoint) = binding.endpoint.parse::<std::net::SocketAddr>() else {
+                continue;
+            };
+            if endpoint.port() != 443
+                || endpoint.is_ipv4() != server.is_ipv4()
+                || r2o_endpoint_network(endpoint.ip()) != (network, prefix)
+            {
+                continue;
+            }
+            let Some(plan) = box_record.plans.iter().find(|plan| {
+                plan.enabled
+                    && plan.id == binding.plan_id
+                    && plan.proto == "tls"
+                    && plan.text.len() < 4096
+            }) else {
+                continue;
+            };
+            let Ok(prepared) = PreparedCandidate::prepare(&plan.text, Some(SHAPE_MODERN)) else {
+                continue;
+            };
+            let score = (binding.level, binding.successes, binding.confirmed);
+            if best.as_ref().is_none_or(|(current, _)| score > *current) {
+                best = Some((score, prepared));
+            }
+        }
+    }
+    best.map(|(_, prepared)| prepared)
 }
 
 /// Подтверждённый план медиаузла `*.discord.media` для первого SYN: до
@@ -37629,34 +37734,67 @@ impl ControlClient {
                             std::io::stdout().flush()?;
                             continue;
                         }
-                        if let Some((worker, catalog, _, _)) = &mut discovery {
+                        if let Some((worker, catalog, _, mark)) = &mut discovery {
                             let has_solution =
                                 r2o_controller::discovery::has_usable_binding(catalog, &target)
                                     || r2o_controller::discovery::has_covering_binding(
                                         catalog, &target,
                                     );
                             if event.planned {
-                                let queued = self.r2o_queue_tcp_suspect(
-                                    worker,
-                                    target.clone(),
-                                    r2o_discovery_suspect_signal(2, 0, 0, 0, 0),
-                                    if has_solution {
-                                        R2oSuspectQueueMode::ConfirmedFailure
-                                    } else {
-                                        R2oSuspectQueueMode::Normal
-                                    },
-                                    event.planned,
-                                    &mut https_probe,
-                                );
-                                println!(
-                                    "повтор ClientHello под планом поставил {} на проверку: {}",
-                                    target.host,
-                                    if queued {
-                                        "задача поставлена"
-                                    } else {
-                                        worker.admission_block.reason()
-                                    }
-                                );
+                                let family_queued = if !has_solution {
+                                    let candidates =
+                                        matching_sibling_recovery_candidates(catalog, &target);
+                                    !candidates.is_empty()
+                                        && !worker
+                                            .active
+                                            .contains_key(&r2o_discovery_task_key(&target))
+                                        && family_recovery.as_mut().is_some_and(|family| {
+                                            family.queue(
+                                                target.clone(),
+                                                candidates,
+                                                *mark,
+                                                false,
+                                                worker.family_client_hello_or_capture(
+                                                    &target,
+                                                    || {
+                                                        self.r2o_capture_client_shape(&target)
+                                                            .ok()
+                                                            .flatten()
+                                                    },
+                                                ),
+                                            )
+                                        })
+                                } else {
+                                    false
+                                };
+                                if family_queued {
+                                    println!(
+                                        "повтор ClientHello под планом: для {} поставлена семейная проверка",
+                                        target.host
+                                    );
+                                } else {
+                                    let queued = self.r2o_queue_tcp_suspect(
+                                        worker,
+                                        target.clone(),
+                                        r2o_discovery_suspect_signal(2, 0, 0, 0, 0),
+                                        if has_solution {
+                                            R2oSuspectQueueMode::ConfirmedFailure
+                                        } else {
+                                            R2oSuspectQueueMode::Normal
+                                        },
+                                        event.planned,
+                                        &mut https_probe,
+                                    );
+                                    println!(
+                                        "повтор ClientHello под планом поставил {} на проверку: {}",
+                                        target.host,
+                                        if queued {
+                                            "задача поставлена"
+                                        } else {
+                                            worker.admission_block.reason()
+                                        }
+                                    );
+                                }
                             } else if has_solution {
                                 println!(
                                     "повтор ClientHello без плана для {} не создаёт задачу: каталог уже содержит применимое решение",
@@ -39988,6 +40126,9 @@ impl ControlClient {
         }
         let host = server.to_string();
         let google = r2o_first_syn_google(server.ip());
+        let video_neighbor_candidate = google
+            .then(|| r2o_video_neighbor_syn_candidate(catalog, server))
+            .flatten();
         let exact_candidate = (!google)
             .then(|| {
                 cached_target
@@ -40025,7 +40166,8 @@ impl ControlClient {
         let rtc_media_candidate =
             (!exact_selected && sibling_candidate.is_none() && group_candidate.is_none())
                 .then(|| r2o_rtc_media_syn_candidate(catalog, event.key[0], server.port()))
-                .flatten();
+                .flatten()
+                .filter(|_| video_neighbor_candidate.is_none());
         let group_host = cached_target.as_ref().map(|target| {
             format!(
                 "{}|{}|{}|{}",
@@ -40080,13 +40222,17 @@ impl ControlClient {
         }
         let group_selected = index == R2O_SYN_GROUP_CANDIDATE && group_candidate.is_some();
         let sibling_selected = index == R2O_SYN_SIBLING_CANDIDATE && sibling_candidate.is_some();
+        let video_neighbor_selected = index == 0 && video_neighbor_candidate.is_some();
         if exact_selected && let Some(slot) = candidates.get_mut(0) {
             *slot = exact_candidate;
         } else if index == 0
-            && let Some(candidate) = rtc_media_candidate
             && let Some(slot) = candidates.get_mut(0)
         {
-            *slot = Some(candidate);
+            if let Some(candidate) = video_neighbor_candidate {
+                *slot = Some(candidate);
+            } else if let Some(candidate) = rtc_media_candidate {
+                *slot = Some(candidate);
+            }
         }
         if let Some(slot) = candidates.get_mut(R2O_SYN_SIBLING_CANDIDATE) {
             *slot = sibling_candidate;
@@ -40134,7 +40280,7 @@ impl ControlClient {
         // Установка синхронна: по её завершении ответ уже отправлен либо канал закрыт.
         let ack = receiver.try_recv();
         println!(
-            "SYN {server}: временная endpoint-проба #{index} source_port={} group={group_selected} sibling={sibling_selected} google={google} ack={ack:?}",
+            "SYN {server}: временная endpoint-проба #{index} source_port={} group={group_selected} sibling={sibling_selected} google={google} video_neighbor={video_neighbor_selected} ack={ack:?}",
             client.port()
         );
         if result.is_err() || !matches!(&ack, Ok(Ok(Some(ack))) if ack.ok) {
@@ -81515,6 +81661,114 @@ group_block_proven: false,
         assert_eq!(
             matching_sibling_recovery_candidates(&catalog, &target).len(),
             2
+        );
+    }
+
+    #[cfg(unix)]
+    fn test_video_catalog(verified_by: u8) -> (Catalog, String) {
+        use r2o_controller::catalog::{Binding, BoxRecord, Plan};
+        let text = r2o_controller::r2o_fallback::plan(0, SHAPE_MODERN, 0).unwrap();
+        let id =
+            r2o_controller::discovery::stable_plan_id_for_text(4, SHAPE_MODERN, &text).unwrap();
+        let plan = Plan {
+            id: id.clone(),
+            proto: "tls".into(),
+            text: text.clone(),
+            added: 1,
+            successes: 3,
+            enabled: true,
+        };
+        let binding = Binding {
+            kind: "name".into(),
+            target: "rr4---sn-5go7yner.c.youtube.com".into(),
+            plan_id: id,
+            level: 2,
+            confirmed: 1,
+            successes: 1,
+            enabled: true,
+            endpoint: "74.125.110.169:443".into(),
+            transport: 6,
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+            verified_by,
+            ..Binding::default()
+        };
+        let catalog = Catalog {
+            boxes: vec![BoxRecord {
+                id: "box-1".into(),
+                plans: vec![plan],
+                bindings: vec![binding],
+                ..BoxRecord::default()
+            }],
+            ..Catalog::default()
+        };
+        (catalog, text)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cdn_cluster_label_и_сеть_адреса_выделяются() {
+        assert_eq!(
+            super::r2o_cdn_node_cluster("rr4---sn-5go7yner.c.youtube.com"),
+            Some("sn-5go7yner")
+        );
+        assert_eq!(
+            super::r2o_cdn_node_cluster("r5---sn-u14g55-c3.googlevideo.com"),
+            Some("sn-u14g55-c3")
+        );
+        assert_eq!(super::r2o_cdn_node_cluster("www.youtube.com"), None);
+        assert_eq!(
+            super::r2o_cdn_node_cluster("rr---sn-empty.googlevideo.com"),
+            None
+        );
+        assert_eq!(
+            super::r2o_endpoint_network("74.125.110.166".parse().unwrap()),
+            ("74.125.110.0".parse().unwrap(), 24)
+        );
+        assert_eq!(
+            super::r2o_endpoint_network("2001:db8:1:2:3:4:5:6".parse().unwrap()),
+            ("2001:db8:1:2::".parse().unwrap(), 64)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn video_cluster_sibling_and_neighbor_plan_are_selected() {
+        let (catalog, text) = test_video_catalog(1);
+        let target = r2o_controller::discovery::DiscoveryTarget {
+            host: "r5---sn-5go7yner.googlevideo.com".into(),
+            endpoint: "74.125.110.170:443".into(),
+            family: 4,
+            shape: SHAPE_MODERN,
+            tcp_profile: 2,
+        };
+        let candidates = matching_sibling_recovery_candidates(&catalog, &target);
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| candidate.plan_text == text && !candidate.group_plan)
+        );
+        let (replay, replay_text) = test_video_catalog(2);
+        assert!(
+            matching_sibling_recovery_candidates(&replay, &target)
+                .iter()
+                .all(|candidate| candidate.plan_text != replay_text)
+        );
+        assert!(
+            super::r2o_video_neighbor_syn_candidate(
+                &catalog,
+                "74.125.110.166:443".parse().unwrap()
+            )
+            .is_some()
+        );
+        assert!(
+            super::r2o_video_neighbor_syn_candidate(&catalog, "74.125.111.1:443".parse().unwrap())
+                .is_none()
+        );
+        assert!(
+            super::r2o_video_neighbor_syn_candidate(&replay, "74.125.110.166:443".parse().unwrap())
+                .is_none()
         );
     }
 
